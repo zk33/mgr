@@ -16,11 +16,16 @@ STATE = hc.BASE / "supervisor"
 REFS = Path(__file__).resolve().parents[1] / "skills/mgr-supervisor/references"
 APPROVALS = STATE / "approvals.json"
 MAIN = "refs/remotes/origin/main"
-ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+DIRECTIVE_ID = re.compile(r"D-\d{8}-\d{3,}")
+ID = re.compile(r"(?!D-\d{8}-\d{3,}$)[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 REPO = re.compile(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+")
 SCENES = {"spec_choice", "rare_case", "repeated_failure", "pending_issue",
           "llm_unavailable", "pr_closed", "completion", "other"}
 FIXED = {"must_stop", "merge_approval", "goal", "cost", "outside", "cli_prompt", "fault"}
+
+
+def state_lock():
+    return hc.file_lock(STATE / "state.lock")
 
 
 def require(condition, cause="invalid"):
@@ -128,6 +133,12 @@ def init(path):
     config = dict(home=root, repo=repo, roots={})
     home_check(config, True)
     require(revision(root, MAIN), "missing_main")
+    with state_lock():
+        return register(config)
+
+
+def register(config):
+    root, repo = config["home"], config["repo"]
     old = load(CONFIG, {})
     for name in ("portfolio.json", "README.md"):
         target = Path(root) / name
@@ -151,7 +162,12 @@ def link(config, key, path):
     require(repo != config["repo"] and common != home_check(config))
     for other, folder in config["roots"].items():
         if other != key:
-            require(common != clone(folder)[2], "duplicate")
+            try:
+                other_common = clone(folder)[2]
+            except hc.ERRORS:
+                # The approved portfolio is validated separately when it is read.
+                continue
+            require(common != other_common, "duplicate")
     config["roots"][key] = root
     write(CONFIG, config)
     return dict(root=root, repo=repo)
@@ -239,10 +255,26 @@ def fetch(root, key, minutes, force=False):
     return last
 
 
+def working_changes(root):
+    # Both reset --keep and read-tree replace the index. A third version
+    # present only in the index cannot be recovered from the working tree.
+    def paths(*options):
+        names = git(root, "diff", *options, "--name-only", "-z", "--no-renames")
+        return set(names.split("\0")) - {""}
+
+    staged, unstaged = paths("--cached"), paths()
+    require(staged.isdisjoint(unstaged), "local_changes")
+    return staged | unstaged
+
+
 def source(project):
     result = blob(project["root"], MAIN, project["goal_path"])
     require(text(result), "missing")
     return result
+
+
+def source_id(project, body):
+    return digest(json.dumps([binding(project), body]))
 
 
 def binding(project):
@@ -261,6 +293,10 @@ class Portfolio:
         self.root = self.approved = None
         self.latest = None
         self.pending = set()
+        self.closing = set()
+        self._read()
+
+    def _read(self):
         try:
             self.approvals = load(APPROVALS, {})
             self.config = load(CONFIG, {})
@@ -304,6 +340,11 @@ class Portfolio:
                     error=self.error or fetch_info.get("error"))
 
     def refresh(self, key="home", force=False):
+        with hc.file_lock(STATE / "fetch" / (key + ".lock")):
+            require(self.config == load(CONFIG), "changed")
+            return self._refresh(key, force)
+
+    def _refresh(self, key, force):
         root = self.root if key == "home" else self.projects[key]["root"]
         if key == "home":
             home_check(self.config)
@@ -322,6 +363,8 @@ class Portfolio:
 
     def goal(self, key):
         p = self.project(key)
+        if key in self.closing:
+            return "missing", None, None
         if self.error:
             return ("unapproved" if self.error == "unapproved" else "missing"), None, None
         body = ""
@@ -346,10 +389,12 @@ class Portfolio:
     def diff(self, key):
         if key:
             p = self.project(key)
-            old = self.approvals.get(key, {}).get("current", {}).get("text", "")
+            require("goal_path" in p)
+            entry = self.approvals.get(key, {})
+            old = entry.get("current", {}).get("text", "") if entry.get("binding") == binding(p) else ""
             new = source(p)
             result = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True)))
-            return {"from": digest(old) if old else None, "to": digest(new), "diff": result}
+            return {"from": source_id(p, old) if old else None, "to": source_id(p, new), "diff": result}
         require(self.latest)
         if self.approved:
             result = git(self.root, "diff", "--no-ext-diff", self.approved, self.latest, "--")
@@ -376,16 +421,14 @@ class Portfolio:
         require((head == self.approved and self.unpushed) or
                 git(root, "merge-base", "--is-ancestor", head, self.latest, optional=True) is not None,
                 "local_commits")
-        # reset --keep resets the index. Don't discard a staged-only version.
-        staged = git(root, "diff", "--cached", "--name-only", "-z", "--no-renames").split("\0")
-        unstaged = git(root, "diff", "--name-only", "-z", "--no-renames").split("\0")
-        require(not (set(staged) & set(unstaged) - {""}), "local_changes")
+        working_changes(root)
         require(git(root, "reset", "--keep", self.latest, optional=True) is not None, "local_changes")
 
     def approve(self, args):
         require(text(args.quote))
         if args.id == "home":
-            require(self.latest and args.sha == self.latest and not args.next and not args.file)
+            require(args.sha and not args.next and not args.file)
+            require(self.latest and args.sha == self.latest, "changed")
             if self.approved:
                 changed = git(self.root, "diff", "--name-only", "-z", "--no-renames",
                               self.approved, self.latest, "--")
@@ -393,11 +436,18 @@ class Portfolio:
             projects = snapshot(self.config, self.latest)[0]
             self.align_main()
             return self.record(self.latest, args.quote, projects, False)
-        require(not self.error and not args.sha and args.next == bool(args.file))
+        require(not self.error and args.next == bool(args.file) and args.next != bool(args.sha))
+        require(args.id in self.projects and "goal_path" in self.projects[args.id], "changed")
         p = self.project(args.id)
-        require("goal_path" in p)
-        body = args.file.read_bytes().decode() if args.next else source(p)
-        require(text(body))
+        if args.next:
+            body = args.file.read_bytes().decode()
+            require(text(body))
+        else:
+            try:
+                body = source(p)
+            except hc.ERRORS:
+                require(False, "changed")
+            require(args.sha == source_id(p, body), "changed")
         entry = self.approvals.setdefault(args.id, {})
         if entry.get("binding") != binding(p):
             entry.clear()
@@ -406,10 +456,10 @@ class Portfolio:
         if not args.next:
             entry.pop("next", None)
         write(APPROVALS, self.approvals)
-        return dict(approved=digest(body), pushed=None)
+        return dict(approved=source_id(p, body), pushed=None)
 
-    def save(self, quote):
-        require(text(quote) and self.error in (None, "unapproved"))
+    def save_base(self):
+        require(self.error in (None, "unapproved"))
         home_check(self.config, True)
         require(not self.refresh(force=True).get("error"), "fetch_failed")
         root = self.root
@@ -418,12 +468,13 @@ class Portfolio:
             self.unpushed and self.approved == head and
             git(root, "merge-base", "--is-ancestor", latest, head, optional=True) is not None)), "behind")
         require(not self.approved or self.approved == head, "behind")
+        return head, latest
+
+    def candidate(self, head):
+        root = self.root
         # Check staged, unstaged and untracked paths before touching the index.
-        paths = set()
-        for command in (("diff", "--name-only", "-z", "--no-renames"),
-                        ("diff", "--cached", "--name-only", "-z", "--no-renames"),
-                        ("ls-files", "--others", "--exclude-standard", "-z")):
-            paths.update(git(root, *command).split("\0"))
+        paths = working_changes(root)
+        paths.update(git(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0"))
         paths.discard("")
         require(all(allowed(name) for name in paths), "unexpected_file")
         require(all(not (Path(root) / name).is_symlink() for name in paths), "unexpected_file")
@@ -436,6 +487,27 @@ class Portfolio:
             tree = git(root, "write-tree", index=index).strip()
         changed = git(root, "diff", "--name-only", "-z", "--no-renames", head, tree, "--")
         require(all(allowed(n) for n in changed.split("\0") if n), "unexpected_file")
+        return tree, bool(changed)
+
+    def draft(self):
+        head, _ = self.save_base()
+        tree, _ = self.candidate(head)
+        snapshot(self.config, tree)
+        diff = git(self.root, "diff", "--no-ext-diff", "--no-textconv", head, tree, "--")
+        return {"from": head, "to": tree, "diff": diff}
+
+    def save(self, target, quote, retry):
+        if retry:
+            require(not target and quote is None and self.approved and self.unpushed)
+        else:
+            require(text(target) and text(quote))
+        root = self.root
+        head, latest = self.save_base()
+        if retry:
+            require(head == self.approved, "changed")
+            return self.publish(head, latest)
+        tree, changed = self.candidate(head)
+        require(tree == target, "changed")
         projects = snapshot(self.config, tree)[0]
         if changed:
             commit = git(root, "commit-tree", tree, "-p", head, "-m", "Update portfolio",
@@ -443,7 +515,14 @@ class Portfolio:
             git(root, "update-ref", "refs/heads/main", commit, head)
             head = commit
             git(root, "read-tree", head)
-        self.record(head, quote, projects, head != latest)
+        with state_lock():
+            require(self.config == load(CONFIG), "changed")
+            self.approvals = load(APPROVALS, {})
+            self.record(head, quote, projects, head != latest)
+        return self.publish(head, latest)
+
+    def publish(self, head, latest):
+        root = self.root
         if head == latest:
             return dict(approved=head, pushed=True)
         home_check(self.config, True)
@@ -452,7 +531,9 @@ class Portfolio:
                          "push", "origin", head + ":refs/heads/main", optional=True) is not None
         except hc.Failure:
             pushed = False
-        self.approvals["home"]["unpushed"] = not pushed
-        write(APPROVALS, self.approvals)
+        with state_lock():
+            approvals = load(APPROVALS)
+            require(self.config == load(CONFIG) and approvals["home"]["sha"] == head, "changed")
+            approvals["home"]["unpushed"] = not pushed
+            write(APPROVALS, approvals)
         return dict(approved=head, pushed=pushed)
-

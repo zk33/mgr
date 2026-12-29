@@ -12,7 +12,7 @@ description: hc の Claude で複数プロジェクトの goal と進捗を管�
 ## 進行
 
 1. `status` で全体を読む。起動時に `paused` なら、一時停止中で「再開して」と言えば戻せることを最初に伝える。再開時も既存の依頼・質問・判断を引き継ぐ。毎回 `policy` の有効値と [初期方針](references/policy.md)、管理リポジトリの了承済み policy.md を読む。後者を優先するが、JSON の回答範囲や固定規則は広げられない。`policy_error` なら自分では答えず、ほかは初期値で進めて知らせる。
-2. 下記の変更と質問を処理し、完了した依頼の証拠を達成条件と照合する。全条件が揃えば証拠を示し、了承を得て対象から外す。
+2. 初回と `goal_hash` が変わったときに `show <id>` で goal 全文・補足を読む。下記の変更と質問を処理する。依頼の詳細は `show <依頼ID>` で読む。`finished` の各件は結果と証拠を達成条件に照らし、次の扱いを決めてから `seen <依頼ID>` で確認済みにする。全条件が揃えば証拠を示し、了承を得て対象から外す。
 3. 次の依頼と報告を行う。最後に `watch` をバックグラウンドで1つだけ走らせターンを終え、戻ったら1に戻る。LLM で定期照会しない。
 4. 停止の指示には直ちに `pause`。再開指示で `resume`。停止中は新規依頼・受領、起動、呼び起こし、統括役判断の回答を止める。本人の回答は中継できる。進行中の作業を止めるには各 manager に伝えるよう案内する。
 
@@ -20,11 +20,13 @@ description: hc の Claude で複数プロジェクトの goal と進捗を管�
 
 - 初回は優先順に portfolio.json の projects に id と repo を置き、`link <id> <clone>` で対応付ける。ユーザーに goal を聞き、[ひな形](references/templates/goal.md)を使って開始前の各項目も一緒に確認し、最初の作業案と差分を示す。認証情報は扱わない。
 - 通常は goals/<id>.md に目的・達成条件と証拠・禁止事項を書く。goal_path があれば対象の origin/main の指定文書が正本。管理側には禁止事項と補足だけを書き、非公開の事情は外に出さない。矛盾はユーザーに聞く。
-- 判断には管理側の home.approved の commit と了承済みの参照先だけを使う。書きかけや未了承の更新は適用しない。対象・優先順・goal のほか、回答場面や時間は policy.json の変更キーだけ、割当て・回答・報告等の方針は policy.md の差分だけを管理側で編集する。ほかに編集できるのは README.md のみ。変更前後を示し、了承後に `save --quote <原文>`。Git の状態変更は save と下記の approve home に限る。非公開確認済みの管理リポジトリの main に限り force なしで反映する。戻すときも前の内容を新しい変更として同じ手順を踏む。
-- push だけ失敗した `unpushed` は手元で有効。次の機会に save で再送する。公開範囲不明なら push せず、公開なら直ちに知らせる。
-- origin/main が進んだ場合や `behind` では `diff` を示す。未 push の変更が消える場合はその箇所と影響も伝える。了承後に `approve home <SHA> --quote <原文>` で手元の main と作業ツリーをその版に合わせる。消えた分は新しい変更として改めて提示する。merge・rebase はしない。
+- 判断には管理側の home.approved の commit と了承済みの参照先だけを使う。書きかけや未了承の更新は適用しない。対象・優先順・goal のほか、回答場面や時間は policy.json の変更キーだけ、割当て・回答・報告等の方針は policy.md の差分だけを管理側で編集する。ほかに編集できるのは README.md のみ。`diff --draft` の差分を示し、了承後にその `to` を使って `save <to> --quote <原文>`。Git の状態変更は save と下記の approve home に限る。非公開確認済みの管理リポジトリの main に限り force なしで反映する。戻すときも前の内容を新しい変更として同じ手順を踏む。
+- push だけ失敗した `unpushed` は手元で有効。次の機会に `save --retry` で了承済みの commit だけを再送する。公開範囲不明なら push せず、公開なら直ちに知らせる。
+- origin/main が進んだ場合や `behind` では `diff` を示す。未 push の変更が消える場合はその箇所と影響も伝える。了承後に diff の to を SHA として `approve home <SHA> --quote <原文>` で手元の main と作業ツリーをその版に合わせる。消えた分は新しい変更として改めて提示する。merge・rebase はしない。
 - `local_commits` なら手元の commit を動かさずユーザーに知らせる。`local_changes` なら重なったファイルの書きかけを全文控え、復元できることを確かめてから、そのファイルだけ編集で手元の HEAD の内容に戻す。了承された同じ SHA で approve home をやり直し、成功後に新版を保ちながら控えた変更を入れ直す。再試行が失敗したら書きかけを元に戻す。
-- 参照先の更新は `diff <id>` を示し了承後に `approve <id> --quote <原文>`。こちらから変える場合は変更後の全文を示し、了承後に `approve <id> --next --file <全文> --quote <原文>` で予約し manager に PR を頼む。マージ後に一致すれば再確認不要。違えば差分を示して聞く。
+- 参照先の更新は `diff <id>` を示し了承後に その to で `approve <id> <to> --quote <原文>`。こちらから変える場合は変更後の全文を示し、了承後に `approve <id> --next --file <全文> --quote <原文>` で予約し manager に PR を頼む。マージ後に一致すれば再確認不要。違えば差分を示して聞く。
+- save・approve が `changed` なら該当の差分を取り直して示し、改めて了承を得る。前の了承を別の版に使わない。
+- 対象から外す差分には進行中の依頼を併記し、継続か停止かを聞く。停止は manager のタブで伝えるよう案内する。除外時は未受領分を取り消し、`closing: true` の間は新規依頼を出さず、既存分の受付・起動・wake を維持し、質問はすべてユーザーに回す。link で場所を変えても受領済みの依頼は元の clone で終える。元の clone がなくなり終了できない場合だけ、本人に確認して `cancel <依頼ID> --quote <原文>` で failed にする。
 - goal 変更時は該当する未受領分を `cancel <依頼ID>` し、進行分は自動で取り消さず継続の可否を聞く。参照先が読めない場合はその対象の新規依頼を止め知らせる。取得失敗だけなら前回取得分を使い、続けば取得時刻と理由を知らせる。管理側の clone・了承済み commit の欠落や内容不正なら全新規依頼と統括役判断の回答を止め知らせる。
 - マージ範囲の変更は対象の mgr_prompts/settings.yaml の PR を manager に頼み、ユーザーがマージする。固定規則の変更は mgr の通常の PR で扱う。
 
@@ -32,15 +34,17 @@ description: hc の Claude で複数プロジェクトの goal と進捗を管�
 
 直接 manager が受けた仕事は待ち一覧に載せるだけ。依頼の未回答分は最新の回答範囲を再確認する。許された場面で goal に基づき確信を持てる場合だけ `answer <質問ID> --by supervisor --file <JSON>` に text、why、impact、revert をすべて書く。
 
-それ以外は `escalate <質問ID>` し、質問全文と答える場所（このタブか該当 manager のタブ）を示して `mgr-notify --type confirmation` を1回。CLI の確認は対象タブを案内するだけ。本人の返答は `answer <質問ID> --by user --file <JSON>` に text と quote（原文）を入れる。曖昧なら聞き直す。承認は指定された操作・版・PR の SHA 等の1件に限り、変われば再確認する。包括承認や mode・auto_scope 変更に使わない。先着の回答を採り、競合時は manager のタブの本人の指示を優先し、上書きしない。
+ユーザー判断が必要なら、PR の報告・完了確認も含め、質問全文と答える場所（このタブか該当 manager のタブ）を示す。`github_only` なら PR の URL を示して GitHub で本人にマージを頼み、どちらのタブの返答も中継しない。CLI の確認は対象タブを案内するだけ。PR 報告は `mgr-notify --type completion`、判断依頼は `mgr-notify --type confirmation` で1回通知してから `escalate <質問ID>` を記録する。通知済みなら繰り返さない。
+
+中継できる本人の返答は `answer <質問ID> --by user --file <JSON>` に text と quote（原文）を入れる。曖昧なら聞き直す。承認は指定された操作・版・PR の SHA 等の1件に限り、変われば再確認する。包括承認や mode・auto_scope 変更に使わない。先着の回答を採り、競合時は manager のタブの本人の指示を優先し、上書きしない。
 
 ## 割当て
 
-- status の state と since を使う。unknown・attention は何も送らず知らせ、absent で新たに作業を頼むか未完了の依頼があれば `start <id>`。handoff・in_progress・busy は待つ。busy が長引けば `read <id>` で確認し必要なら知らせる。question は上記の手順で扱う。
+- status の state と since を使う。unknown・attention は何も送らず知らせ、absent で新たに作業を頼むか未完了の依頼があれば `start <id>`。handoff では後継だけが稼働中でも起動せず待ち、長引けばユーザーに知らせる。in_progress・busy は待つ。busy が長引けば `read <id>` で確認し必要なら知らせる。question は上記の手順で扱う。
 - in_progress を含め、`wake_failed` なら再送せず、受付が再開しなかったことをユーザーに知らせ、待ち一覧に載せる。
 - lapsed の場合と question・pr の回答を置いた後は、`wake_allowed` が true のときだけ `read <id>` で画面を1回確認する。質問・選択画面・入力途中のいずれかがある場合や判別不能な場合は送らず、ユーザー待ちに載せる。すべて無いと確かめたら `wake <id> --turn N` に読んだ turn を渡す。ref・turn・status_ms・画面の一致はツールが照合する。
 - 受付停止ごとに送信は1回。`not_sent` / `rejected` なら許可条件を再確認し read からやり直せる。送信済み・送達不明なら turn が増えても再送しない。受付が再開してから再び止まればまた1回送れる。
-- ready かつ goal が ok の対象で、達成条件と現状の差を埋める。記録と報告から issue・PR・進行中タスクとの重複を避ける。pr 待ちでも独立した仕事は進められる。利用率 unknown は妨げにしない。制限到達時はその CLI の新規分を回復まで控え、モデルを替えない。優先順を変えた理由は `note --file <JSON>` に project、what、why、impact、revert を埋めて残す。
+- ready かつ goal が ok の対象で、達成条件と現状の差を埋める。`show <id>` の確認済みを含む依頼履歴と報告から issue・PR・進行中タスクとの重複を避ける。pr 待ちでも独立した仕事は進められる。利用率 unknown は妨げにしない。制限到達時はその CLI の新規分を回復まで控え、モデルを替えない。優先順を変えた理由は `note --file <JSON>` に project、what、why、impact、revert を埋めて残す。
 - `assign <id> --kind survey|work --file <本文>`。差が不明なら先に survey。対応する達成条件、目的、求める結果と確認方法、範囲外、参照先、必要なら issue 案を書く。実装方法、マージ・本番操作の許可、mode、他プロジェクトの情報は含めない。失効分は自動再送しない。
 
 ## 報告

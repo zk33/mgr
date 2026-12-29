@@ -1,5 +1,6 @@
 """Exercise both CLIs with disposable Git remotes, fake gh/hc and a private clock."""
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -94,6 +95,7 @@ class Sandbox(unittest.TestCase):
             path.chmod(0o755)
         self.control = self.repo("control")
         self.repo("project")
+        self.guards = {}
         self.state = self.home / "state/mgr/supervisor"
         self.plain("t1")
         self.plain("t2")
@@ -125,7 +127,10 @@ class Sandbox(unittest.TestCase):
         self.goal.write_text(GOAL)
 
     def save(self, **kwargs):
-        return self.invoke("save", "--quote", "yes", **kwargs)
+        rc, draft = self.invoke("diff", "--draft", rc=None)
+        if rc:
+            self.assertEqual(kwargs.get("rc"), rc, draft)
+        return self.invoke("save", draft.get("to", "0"*40), "--quote", "yes", **kwargs)
 
     def setup_manager(self, me="t2", folder=None):
         p = subprocess.run([TOOLS / "mgr-hc", "adopt"], env=dict(self.env, HC_TERMINAL_ID=me),
@@ -137,8 +142,13 @@ class Sandbox(unittest.TestCase):
         self.observed = self.state / "observations" / (sid + ".json")
 
     def ready(self, me="t2"):
-        put(self.lease, dict(ref=me + "@" + str(self.term(me)["created_ms"]),
-                             at=portfolio.stamp(), token="fake"))
+        ref = me + "@" + str(self.term(me)["created_ms"])
+        put(self.lease, dict(ref=ref, at=portfolio.stamp(), token="fake"))
+        if me not in self.guards:
+            guard = self.lease.with_suffix("." + ref + ".lock").open("a")
+            self.addCleanup(guard.close)
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.guards[me] = guard
         self.edit(me, status={"state": "working"})
 
     def boot(self):
@@ -151,6 +161,8 @@ class Sandbox(unittest.TestCase):
         return self.invoke("assign", key, "--kind", "work", "--file", self.file, **kwargs)
 
     def waiting(self, me="t2"):
+        if me in self.guards:
+            self.guards.pop(me).close()
         p = subprocess.Popen([TOOLS / "mgr-hc", "directive", "wait"], cwd=self.root,
                              env=dict(self.env, HC_TERMINAL_ID=me), text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -320,7 +332,7 @@ class TestPortfolio(Sandbox):
         goal.write_text("original")
         self.commit(self.root)
         self.assertEqual(self.project()["goal"], "unapproved")
-        self.invoke("approve", "a", "--quote", "ok")
+        self.invoke("approve", "a", self.invoke("diff", "a")["to"], "--quote", "ok")
         self.assertEqual(self.project()["goal"], "ok")
         self.file.write_text("next")
         self.invoke("approve", "a", "--next", "--file", self.file, "--quote", "ok")
@@ -540,7 +552,7 @@ class TestDirectives(Sandbox):
             replies = list(pool.map(lambda _: self.assign(rc=None)[0], range(2)))
         self.assertEqual(sorted(replies), [0, 1])
         self.assign("b")
-        self.assertEqual(len(self.invoke("status")["directives"]), 2)
+        self.assertEqual(sum(len(p["directives"]) for p in self.invoke("status")["projects"]), 2)
         self.assertFalse(self.calls("hc", "send"))
 
     def test_supervisor_replacement(self):
@@ -641,8 +653,13 @@ class TestDirectives(Sandbox):
         for state in ("received", "question", "pr", "done", "failed"):
             self.mgr("update", key, "--state", state, rc=1)
         pr = self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/1",
-                      "--sha", "1234567", "--decisions", "[]")
-        self.assertIn("1234567", pr["questions"][0]["target"])
+                      "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
+        question = pr["questions"][0]
+        self.assertIn(self.git(self.root, "rev-parse", "HEAD"), question["target"])
+        self.assertFalse(question["github_only"])
+        put(self.file, dict(text="merge", quote="yes"))
+        self.answer(question["id"], "user")
+        self.assertEqual(self.receive()["event"], "answer")
         self.assertEqual(self.receive()["pr_state"], "merged")
         path = self.state / "directives" / (key + ".json")
         put(path, dict(read(path), supervisor_ref="t5@5"))
@@ -708,7 +725,7 @@ class TestRecovery(Sandbox):
         self.assign(rc=1)
         (self.root / "goal.md").write_text("approved")
         self.commit(self.root)
-        self.invoke("approve", "a", "--quote", "ok")
+        self.invoke("approve", "a", self.invoke("diff", "a")["to"], "--quote", "ok")
         item = self.assign()
         (self.root / "goal.md").write_text("changed")
         self.commit(self.root)
@@ -761,3 +778,338 @@ class TestRecovery(Sandbox):
         self.mgr("stop")
         self.assertEqual(json.loads(p.communicate(timeout=6)[0])["event"], "stopped")
 
+
+class TestReviewFixes(Sandbox):
+    def test_dead_receiver(self):
+        self.boot()
+        self.lease.unlink()
+        proc = self.waiting()
+        end = time.monotonic() + 10
+        while not self.lease.exists():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(.1)
+        proc.terminate()
+        proc.communicate(timeout=5)
+        self.assertNotEqual(self.project()["state"], "ready")
+        self.assertEqual(self.mgr("stop")["event"], "stopped")
+        self.assertFalse(self.lease.exists())
+        self.assertEqual(self.mgr("stop")["event"], "stopped")
+
+    def test_manager_identity_and_handoff(self):
+        key = self.accepted()
+        qid = self.mgr("ask", key, "--scene", "must_stop", "--target", "example",
+                       "--file", self.file)["question_id"]
+        put(self.file, dict(text="ok", quote="ok"))
+        self.edit("t2", pid=-1)
+        self.mgr("answer", qid, "--file", self.file, rc=1)
+        self.assertIsNone(self.project()["questions"][0]["answer"])
+        self.plain("t3", labels=self.term("t2")["labels"])
+        self.edit("t2", state="finished")
+        pending = dict(manager_ref="t2@2", handoff=dict(old_ref="t2@2", successor_ref="t3@3",
+                                                       state="offered"))
+        put(self.record, pending)
+        self.invoke("start", "a", rc=1)
+        self.assertEqual(read(self.record), pending)
+        self.assertFalse(self.calls("hc", "run"))
+        self.assertEqual(self.project()["state"], "handoff")
+        self.edit("t3", state="finished")
+        self.assertEqual(self.project()["state"], "absent")
+        self.invoke("start", "a")
+
+    def test_reopen_busy(self):
+        key = self.accepted()
+        self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/5",
+                 "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
+        self.ready()
+        other = self.assign()
+        self.mgr("update", key, "--state", "accepted", "--task", "example", rc=1)
+        self.assertEqual(self.mgr("show", key)["state"], "pr")
+        self.invoke("cancel", other["id"])
+        self.mgr("update", key, "--state", "accepted", "--task", "example")
+        # A pre-existing inconsistent inbox must not start another task.
+        from mgr_directives import Inbox
+        inbox = object.__new__(Inbox)
+        inbox.portfolio = portfolio.Portfolio.__new__(portfolio.Portfolio)
+        inbox.portfolio.error = None
+        self.assertIsNone(inbox.poll([dict(state="accepted", questions=[]), other], None, True, True, {}))
+
+    def test_unused_link(self):
+        self.setup_home()
+        old = self.repo("old")
+        self.invoke("link", "old", old)
+        old.rename(self.home / "moved")
+        self.invoke("link", "next", self.repo("next"))
+        self.invoke("link", "duplicate", self.root, rc=1)
+
+    def test_watch_own_actions(self):
+        self.boot()
+        self.invoke("watch")
+        path = self.state / "watch.json"
+        def pending():
+            with patch.object(sup, "WATCH", path):
+                return sup.changes(self.invoke("status"))
+        first = self.assign()
+        self.assertFalse(pending())
+        self.invoke("cancel", first["id"])
+        self.assertFalse(pending())
+        key = self.assign()["id"]
+        self.lease.unlink()
+        self.receive()
+        self.mgr("update", key, "--state", "accepted", "--task", "example")
+        q = self.ask(key)["question_id"]
+        self.assertTrue(pending())
+        self.invoke("escalate", q)
+        self.assertFalse(pending())
+        put(self.file, dict(text="ok", quote="ok"))
+        self.answer(q, "user")
+        self.assertFalse(pending())
+
+    def test_limit_reset_once(self):
+        sample = dict(used_percent=99, resets_at=portfolio.stamp(20))
+        summary = dict(home={}, report=dict(due=False), paused=False, directives=[], projects=[],
+                       usage={"claude": dict(windows=[sample])})
+        with patch.object(sup, "WATCH", self.home / "watch"), patch("mgr_portfolio.time.time") as clock:
+            clock.return_value = 10
+            sup.changes(summary)
+            sample.update(used_percent=100)
+            self.assertFalse(sup.changes(summary))
+            sample.update(used_percent=None)
+            self.assertFalse(sup.changes(summary))
+            clock.return_value = 20
+            self.assertEqual([c["kind"] for c in sup.changes(summary)], ["usage"])
+            self.assertFalse(sup.changes(summary))
+
+    def test_fetch_does_not_hold_locks(self):
+        self.boot()
+        tool = self.bin / "git"
+        tool.write_text(tool.read_text().replace('echo "$*" >> "$HOME/network"', '''
+            touch "$HOME/fetching"
+            while ! test -e "$HOME/release"; do sleep .1; done'''))
+        with ThreadPoolExecutor(3) as pool:
+            future = pool.submit(self.mgr, "list")
+            try:
+                deadline = time.monotonic() + 10
+                while not (self.home / "fetching").exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.1)
+                self.assertTrue(pool.submit(self.invoke, "pause").result(timeout=4)["paused"])
+                self.assertEqual(pool.submit(self.project).result(timeout=6)["state"], "ready")
+                self.assertFalse(future.done())
+            finally:
+                (self.home / "release").touch()
+            self.assertTrue(future.result()["enrolled"])
+
+
+    def test_slow_pr_discards_stale_result(self):
+        key = self.accepted()
+        self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/5",
+                 "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
+        tool = self.bin / "gh"
+        tool.write_text(tool.read_text().replace('then echo', '''then
+touch "$HOME/checking"
+while ! test -e "$HOME/release"; do sleep .1; done
+echo'''))
+        proc = self.waiting()
+        try:
+            end = time.monotonic() + 10
+            while not (self.home / "checking").exists():
+                self.assertLess(time.monotonic(), end)
+                time.sleep(.1)
+            self.mgr("update", key, "--state", "accepted", "--task", "example")
+        finally:
+            (self.home / "release").touch()
+        end = time.monotonic()+10
+        while not self.lease.exists():
+            self.assertIsNone(proc.poll())
+            self.assertLess(time.monotonic(), end)
+            time.sleep(.1)
+        self.mgr("stop")
+        self.assertEqual(json.loads(proc.communicate(timeout=6)[0])["event"], "stopped")
+        self.assertNotIn("pr_state", self.mgr("show", key))
+
+
+class TestApprovalAndLifecycle(Sandbox):
+    def test_reused_supervisor_address(self):
+        self.boot()
+        self.edit("t1", created_ms=99, labels={})
+        self.invoke("resume", rc=1)
+        self.assertNotEqual(self.invoke("open")["address"], "t1")
+        self.plain("t4")
+        self.invoke("adopt", me="t4")
+        self.assertEqual(read(self.state / "current.json")["refs"], ["t1@1", "t4@4"])
+        self.edit("t2", created_ms=100)
+        self.assertEqual(self.project()["state"], "unknown")
+
+    def test_save_preserves_index_only_version(self):
+        self.setup_home()
+        head = self.save()["approved"]
+        self.goal.write_text(GOAL + "draft")
+        tree = self.invoke("diff", "--draft")["to"]
+        self.goal.write_text(GOAL + "staged")
+        self.git(self.control, "add", "goals/a.md")
+        self.goal.write_text(GOAL + "draft")
+        approvals = read(self.state / "approvals.json")
+        for args in (("diff", "--draft"), ("save", tree, "--quote", "ok")):
+            self.assertEqual(self.invoke(*args, rc=1)["cause"], "local_changes")
+            self.assertEqual(self.git(self.control, "show", ":goals/a.md"), GOAL + "staged")
+            self.assertEqual(self.goal.read_text(), GOAL + "draft")
+            self.assertEqual(self.git(self.control, "rev-parse", "HEAD"), head)
+            self.assertEqual(read(self.state / "approvals.json"), approvals)
+
+    def test_exact_draft_and_retry(self):
+        self.setup_home()
+        draft = self.invoke("diff", "--draft")
+        self.assertIn("goals/a.md", draft["diff"])
+        self.goal.write_text(GOAL + "new")
+        original = self.git(self.control, "rev-parse", "HEAD")
+        self.assertEqual(self.invoke("save", draft["to"], "--quote", "yes", rc=1)["cause"], "changed")
+        self.assertEqual(self.git(self.control, "rev-parse", "HEAD"), original)
+        self.assertFalse(read(self.state / "approvals.json"))
+        (self.home / "fail-push").touch()
+        accepted = self.save()["approved"]
+        (self.home / "fail-push").unlink()
+        self.goal.write_text(GOAL + "draft")
+        (self.home / "public").touch()
+        self.invoke("save", "--retry", rc=1)
+        (self.home / "public").unlink()
+        self.assertTrue(self.invoke("save", "--retry")["pushed"])
+        self.assertEqual(self.git(self.control, "rev-parse", "HEAD"), accepted)
+        self.assertEqual(self.git(self.home / "remotes/control", "rev-parse", "main"), accepted)
+        self.assertEqual(self.goal.read_text(), GOAL + "draft")
+        self.assertEqual(self.git(self.control, "show", "HEAD:goals/a.md"), GOAL + "new")
+
+    def test_source_binding(self):
+        self.spec["goal_path"] = "goal.md"
+        self.setup_home()
+        self.goal.write_text("## してはいけないこと\nexample")
+        self.save()
+        (self.root / "goal.md").write_text("A")
+        (self.root / "other.md").write_text("B")
+        self.commit(self.root)
+        first = self.invoke("diff", "a")["to"]
+        (self.root / "goal.md").write_text("B")
+        self.commit(self.root)
+        self.assertEqual(self.invoke("approve", "a", first, "--quote", "ok", rc=1)["cause"], "changed")
+        second = self.invoke("diff", "a")["to"]
+        put(self.portfolio, dict(projects=[dict(self.spec, goal_path="other.md")]))
+        self.save()
+        self.assertEqual(self.invoke("approve", "a", second, "--quote", "ok", rc=1)["cause"], "changed")
+        self.assertNotIn("a", read(self.state / "approvals.json"))
+        self.assertEqual(self.invoke("link", "D-20260101-001", self.root, rc=1)["cause"], "invalid")
+
+    def test_closing_and_seen(self):
+        key = self.accepted()
+        put(self.portfolio, dict(projects=[]))
+        self.save()
+        self.assertTrue(self.project()["closing"])
+        self.assertTrue(self.mgr("list")["closing"])
+        self.assign(rc=1)
+        q = self.ask(key)
+        self.assertEqual(q["answerer"], "user")
+        self.assertEqual(self.invoke("status")["waiting_user"][0]["question"]["id"], q["question_id"])
+        put(self.file, dict(CHOICE, text="ok", quote="ok"))
+        self.answer(q["question_id"], rc=1)
+        self.answer(q["question_id"], "user")
+        self.assertEqual(self.receive()["event"], "answer")
+        self.mgr("update", key, "--state", "done", "--note", "proof", "--decisions", "[]")
+        self.assertEqual(self.mgr("wait", rc=1)["cause"], "not_enrolled")
+        result = self.invoke("status")
+        self.assertEqual(result["projects"], [])
+        self.assertEqual(result["finished"][0]["id"], key)
+        self.assertNotIn("body", result["finished"][0])
+        self.invoke("seen", key)
+        self.assertFalse(self.invoke("status")["finished"])
+        self.assertEqual(self.invoke("show", key)["state"], "done")
+
+    def test_relink_with_open_work(self):
+        key = self.accepted()
+        other = self.home / "alternate"
+        self.git(self.home, "clone", str(self.home / "remotes/project"), str(other))
+        self.git(other, "remote", "set-url", "origin", "https://github.com/example/project")
+        self.invoke("link", "a", other)
+        self.assertEqual(self.project()["root"], str(self.root))
+        self.assertTrue(self.mgr("list")["closing"])
+        self.mgr("update", key, "--state", "done", "--note", "proof", "--decisions", "[]")
+        self.assertEqual(self.project()["root"], str(other))
+        self.assertFalse(self.mgr("list")["enrolled"])
+
+    def test_closing_question_and_missing_clone(self):
+        key = self.accepted()
+        self.ask(key)
+        put(self.portfolio, dict(projects=[]))
+        sha = self.commit(self.control)
+        self.invoke("approve", "home", sha, "--quote", "ok")
+        self.assertEqual(self.project()["questions"][0]["answerer"], "user")
+        self.invoke("cancel", key, "--quote", "stop", rc=1)
+        self.root.rename(self.home / "removed")
+        self.invoke("cancel", key, rc=1)
+        self.assertEqual(self.invoke("cancel", key, "--quote", "stop")["state"], "failed")
+
+    def test_summary_size_and_reopen(self):
+        key = self.accepted()
+        item = self.invoke("show", key)
+        self.assertEqual(self.invoke("show", "a")["goal_text"], GOAL)
+        self.assertNotIn("body", self.project()["directives"][0])
+        self.assertNotIn("goal_text", self.project())
+        self.assertNotIn("directives", self.invoke("status"))
+        self.mgr("update", key, "--state", "failed", "--note", "why", "--decisions", "[]")
+        self.edit("t1", state="finished")
+        self.plain("t3")
+        self.invoke("adopt", me="t3")
+        self.assertEqual(self.invoke("status")["finished"][0]["id"], key)
+        self.invoke("seen", key, me="t3")
+        for i in range(100):
+            uid = f"D-20000101-{i+1:03d}"
+            put(self.state / "directives" / (uid + ".json"),
+                dict(item, id=uid, state="done", seen=portfolio.stamp(), body="secret"*100))
+        for result in (self.invoke("status"), self.invoke("watch", me="t3")):
+            self.assertFalse(result["finished"])
+            self.assertNotIn("D-20000101-", json.dumps(result))
+            self.assertNotIn("secret", json.dumps(result))
+        self.assertEqual(len(self.invoke("show", "a", me="t3")["directives"]), 101)
+
+    def test_github_only_and_issue(self):
+        key = self.accepted()
+        args = ("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/3",
+                "--decisions", "[]")
+        self.mgr(*args, "--sha", "0"*40, rc=1)
+        settings = self.root / "mgr_prompts/settings.yaml"
+        settings.parent.mkdir()
+        settings.write_text("auto_scope: pr")
+        self.git(self.root, "add", ".")
+        self.git(self.root, "commit", "-m", "settings")
+        sha = self.git(self.root, "rev-parse", "HEAD")
+        issue = "https://github.com/example/project/issues/2"
+        self.mgr(*args, "--sha", sha, "--issue", issue.replace("project", "other"), rc=1)
+        d = self.mgr(*args, "--sha", sha, "--issue", issue)
+        self.assertEqual(d["issue"], issue)
+        q = d["questions"][0]
+        self.assertTrue(q["github_only"])
+        put(self.file, dict(text="yes", quote="yes"))
+        self.assertEqual(self.answer(q["id"], "user", rc=1)["cause"], "github_only")
+        self.assertEqual(self.mgr("answer", q["id"], "--file", self.file, rc=1)["cause"], "github_only")
+        put(self.portfolio, dict(projects=[]))
+        self.save()
+        self.assertTrue(self.mgr("list")["closing"])
+        self.assertEqual(self.receive()["pr_state"], "merged")
+        self.mgr("update", key, "--state", "done", "--note", "proof", "--decisions", "[]")
+
+    def test_escalation_does_not_notify_again(self):
+        key = self.accepted()
+        q = self.ask(key)["question_id"]
+        self.invoke("escalate", q)
+        self.invoke("pause")
+        self.edit("t1", state="finished")
+        path = self.state / "directives" / (key + ".json")
+        item = read(path)
+        item["questions"][0]["at"] = portfolio.stamp(time.time()-700)
+        put(path, item)
+        p = self.waiting()
+        end = time.monotonic() + 10
+        while not self.lease.exists():
+            self.assertIsNone(p.poll())
+            self.assertLess(time.monotonic(), end)
+            time.sleep(.1)
+        self.mgr("stop")
+        self.assertEqual(json.loads(p.communicate(timeout=6)[0])["event"], "stopped")
+        self.assertNotIn("unattended", read(path)["questions"][0])

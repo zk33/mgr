@@ -65,4 +65,3 @@ if __name__ == "__main__":
     with hc.file_lock(STATE / "usage.lock"):
         write(CLAUDE, dict(limits=rates, observed=stamp()))
     print(" ".join(f"{w['minutes']}m {w['used_percent']}%" for w in windows(rates, stamp())["windows"]))
-

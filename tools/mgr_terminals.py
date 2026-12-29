@@ -1,4 +1,5 @@
 """Local hc identities, receiver leases, and supervisor observations."""
+import fcntl
 import os
 from pathlib import Path
 import shlex
@@ -11,7 +12,7 @@ CURRENT = STATE / "current.json"
 WAKE = "統括役からの受付再開の確認です。受付可能な場合だけ mgr-hc directive wait を再開してください。"
 
 
-def live(reference):
+def live(reference, *, reused_is_absent=False):
     if not reference:
         return None
     require(hc.REF.fullmatch(reference), "identity")
@@ -21,6 +22,8 @@ def live(reference):
         if e.data.get("cause") == "not_found":
             return None
         raise
+    if reused_is_absent and hc.ref(t) != reference:
+        return None
     require(hc.ref(t) == reference, "identity")
     return t if t["state"] == "live" else None
 
@@ -40,7 +43,7 @@ def verified(reference):
 
 
 def supervisor():
-    t = live(current())
+    t = live(current(), reused_is_absent=True)
     if t:
         require((t.get("labels") or {}).get("mgr.kind") == "supervisor" and not t.get("parent"), "identity")
     return None if t and hc.at_shell(t) else t
@@ -97,6 +100,22 @@ def receiver(space):
     return STATE / "receivers" / (space.sid + ".json")
 
 
+def guard_path(space, ref):
+    return STATE / "receivers" / (space.sid + "." + ref + ".lock")
+
+
+def waiter_alive(space, ref):
+    guard = guard_path(space, ref)
+    try:
+        with guard.open("r") as fd:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
 def fresh(lease, ref):
     return bool(lease and ref and lease["ref"] == ref and not lease.get("stop")
                 and 0 <= age(lease["at"]) <= 90)
@@ -109,22 +128,26 @@ def terminal_state(space):
         return None, False, [], 0
     data = hc.record(space.path)
     manager = live(data["manager_ref"])
+    offer = data.get("handoff") or {}
+    handoff = offer.get("state") == "offered"
     if not manager:
-        return None, False, [], 0
+        successor = live(offer["successor_ref"]) if handoff else None
+        if successor:
+            require(space.owns(successor) and successor["labels"]["mgr.kind"] == "manager", "identity")
+        return None, bool(successor), [], 0
     require(space.owns(manager) and manager["labels"]["mgr.kind"] == "manager", "identity")
     if hc.at_shell(manager):
-        return None, False, [], 0
-    handoff = (data.get("handoff") or {}).get("state") == "offered"
+        return None, handoff, [], 0
     states = [hc.status(t) for t in members if t["labels"]["mgr.kind"] == "persona"
               or hc.status(t) in ("blocked", "error")]
     return manager, handoff, states, states.count("working")
 
 
 def classify(manager, offered, states, directives, receiving, stopped):
-    if not manager:
-        return "absent"
     if offered:
         return "handoff"
+    if not manager:
+        return "absent"
     if {"blocked", "error"}.intersection([hc.status(manager), *states]):
         return "attention"
     if any(d["state"] == "question" for d in directives):
@@ -152,7 +175,7 @@ def wait_started(space):
 
 
 class Observation:
-    def __init__(self, space, items):
+    def __init__(self, space, items, sample=None):
         self.path = observation_path(space)
         self.data = load(self.path, {})
         self.manager = None
@@ -161,10 +184,11 @@ class Observation:
         self.can_wake = False
         self.wake_failed = False
         try:
-            t, offered, states, self.working = terminal_state(space)
+            t, offered, states, self.working = sample or terminal_state(space)
             self.manager = t
             self.reference = hc.ref(t) if t else None
-            receiving = fresh(load(receiver(space)), self.reference)
+            lease = load(receiver(space))
+            receiving = fresh(lease, self.reference) and waiter_alive(space, self.reference)
             signature = [self.reference, t["turn"], t.get("status_ms")] if t else None
             if not t or hc.status(t) not in ("idle", "done") or receiving:
                 signature = None
@@ -220,9 +244,12 @@ class Observation:
 
 
 def start(space):
+    if space.path.exists():
+        handoff = hc.record(space.path).get("handoff") or {}
+        if handoff.get("state") == "offered":
+            require(not live(handoff["successor_ref"]), "offered")
     with hc.common_lock():
         name = space.next_name(space.managers())
         t = space.launch(name, "manager", space.root, ["claude", "/mgr"])
         hc.save(space.path, dict(manager_ref=hc.ref(t)))
     return dict(ref=hc.ref(t))
-

@@ -4,13 +4,40 @@ from pathlib import Path
 import re
 
 import mgr_hc as hc
-from mgr_portfolio import STATE, SCENES, FIXED, age, load, parse, require, stamp, text, write
+from mgr_portfolio import MAIN, STATE, SCENES, FIXED, age, git, load, parse, require, revision, stamp, text, write
 
 FILES = STATE / "directives"
 ACTIVE = {"sent", "received", "accepted", "question"}
 OPEN = ACTIVE | {"pr"}
+FINISHED = {"done", "failed", "declined", "expired"}
 DECISIONS = STATE / "decisions.json"
 FIELDS = ("what", "why", "impact", "revert")
+
+
+def summary(item):
+    keys = ("id", "project", "state", "kind", "condition", "task", "issue", "pr", "note")
+    return dict({k: item.get(k) for k in keys}, since=item["history"][-1]["at"])
+
+
+def records():
+    for path in sorted(FILES.glob("*.json")):
+        item = load(path)
+        require(path.stem == item["id"])
+        yield item
+
+
+def include_closing(portfolio):
+    for d in records():
+        if d["state"] not in OPEN or d["state"] == "sent":
+            continue
+        key = d["project"]
+        project = portfolio.projects.get(key, {})
+        if project.get("root") == d["root"] and project.get("repo") == d.get("repo"):
+            continue
+        # Keep the old receiver addressable until all its work is finished.
+        portfolio.closing.add(key)
+        portfolio.projects[key] = dict(id=key, root=d["root"], repo=d["repo"], supplement=None)
+    return portfolio
 
 
 def fields(obj, names):
@@ -33,7 +60,7 @@ def assign(project, body, goal_hash, supervisor, manager):
     prefix = datetime.now().strftime("D-%Y%m%d-")
     number = max((int(f.stem[len(prefix):]) for f in FILES.glob(prefix + "*.json")), default=0) + 1
     condition = next((line for line in body.splitlines() if "達成条件" in line), None)
-    item = dict(id=prefix + f"{number:03d}", project=project["id"], root=project["root"],
+    item = dict(id=prefix + f"{number:03d}", project=project["id"], repo=project["repo"], root=project["root"],
                 condition=condition, goal_hash=goal_hash, kind=project["kind"], body=body,
                 supervisor_ref=supervisor, receiver_ref=manager, task=None, issue=None,
                 pr=None, note=None, decisions=[], questions=[], history=[])
@@ -42,12 +69,12 @@ def assign(project, body, goal_hash, supervisor, manager):
     return item
 
 
-def ask(item, scene, body, target, policy, merge=False):
+def ask(item, scene, body, target, policy, merge=False, github_only=False):
     require(scene in SCENES | FIXED and text(body))
     require(scene not in {"must_stop", "merge_approval"} or text(target))
     require(item["state"] == ("pr" if merge else "accepted"), "transition")
     qid = f'{item["id"]}-Q{len(item["questions"])+1}'
-    q = dict(id=qid, scene=scene, target=target, body=body, answer=None, at=stamp(),
+    q = dict(id=qid, scene=scene, target=target, body=body, answer=None, at=stamp(), github_only=github_only,
              answerer="supervisor" if scene in policy["supervisor_answers"] else "user")
     item["questions"].append(q)
     if not merge:
@@ -74,6 +101,7 @@ def decision(data, project, by, pr=None):
 
 
 def answer(item, q, args, policy, direct):
+    require(not q.get("github_only"), "github_only")
     by = "user" if direct else args.by
     if not direct:
         require(q["scene"] != "cli_prompt", "local_only")
@@ -100,6 +128,10 @@ def update(item, args, policy):
                    "pr": {"done", "failed", "accepted"}}
     state = args.state
     require(state in transitions.get(item["state"], set()), "transition")
+    if args.issue is not None:
+        require(state in ("accepted", "pr", "done", "failed") and re.fullmatch(
+            re.escape("https://github.com/" + item["repo"]) + r"/issues/[1-9][0-9]*", args.issue, re.I))
+        item["issue"] = args.issue
     if state == "accepted":
         require(text(args.task))
         item["task"] = args.task
@@ -108,7 +140,11 @@ def update(item, args, policy):
     if state == "pr":
         require(text(args.pr) and re.fullmatch(r"https://github\.com/[^/]+/[^/]+/pull/[0-9]+", args.pr)
                 and text(args.sha) and re.fullmatch("[0-9a-fA-F]{7,64}", args.sha))
-        item.update(pr=args.pr, sha=args.sha)
+        sha = revision(item["root"], args.sha)
+        require(sha and sha.startswith(args.sha.lower()), "missing_sha")
+        changes = git(item["root"], "diff", "--no-renames", "--name-only", "-z", MAIN + "..." + sha, "--")
+        github_only = "mgr_prompts/settings.yaml" in changes.split("\0")
+        item.update(pr=args.pr, sha=sha)
         item.pop("pr_state", None)
     if state in ("pr", "done", "failed"):
         require(args.decisions is not None)
@@ -121,8 +157,9 @@ def update(item, args, policy):
     item["note"] = args.note
     move(item, state)
     if state == "pr":
-        target = item["pr"] + " " + args.sha
-        ask(item, "merge_approval", f"{target} をマージしますか？\n{args.note or ''}", target, policy, True)
+        target = item["pr"] + " " + item["sha"]
+        ask(item, "merge_approval", f"{target} をマージしますか？\n{args.note or ''}", target, policy, merge=True,
+            github_only=github_only)
     else:
         save(item)
     return item
@@ -157,14 +194,24 @@ def show_report(items, hours):
     return summary
 
 
+def pr_version(item):
+    return (item["id"], item["root"], item["pr"], item["sha"], item["history"][-1]["at"])
+
+
+def check_pr(item):
+    try:
+        status = hc.request("gh", "pr", "view", item["pr"], "--json", "state")
+        return status["state"].lower()
+    except hc.ERRORS:
+        return None
+
+
 class Inbox:
     def __init__(self, portfolio):
         self.portfolio = portfolio
         self.items = []
         self.goals = {}
-        for path in sorted(FILES.glob("*.json")):
-            d = load(path)
-            require(path.stem == d["id"])
+        for d in records():
             if d["state"] == "sent":
                 if age(d["history"][-1]["at"]) >= portfolio.policy["expire_minutes"] * 60:
                     move(d, "expired")
@@ -176,7 +223,7 @@ class Inbox:
                         move(d, "cancelled")
                         save(d)
             for q in pending(d):
-                allowed = q["scene"] in portfolio.policy["supervisor_answers"]
+                allowed = d["project"] not in portfolio.closing and q["scene"] in portfolio.policy["supervisor_answers"]
                 q["answerer"] = "supervisor" if allowed and not (
                     q.get("escalated") or q.get("unattended")) else "user"
             self.items.append(d)
@@ -189,7 +236,7 @@ class Inbox:
     def for_root(self, root):
         return [d for d in self.items if d["root"] == root]
 
-    def poll(self, items, space, ready, available, poll_pr):
+    def poll(self, items, space, ready, available, pr_states):
         for item in items:
             if item["state"] not in OPEN:
                 continue
@@ -199,22 +246,19 @@ class Inbox:
                     q["delivered"] = True
                     save(item)
                     return dict(event, event="answer")
-                if q in pending(item) and not q.get("unattended") and (
-                        not available or (not q.get("escalated") and
-                                          age(q["at"]) >= self.portfolio.policy["unattended_minutes"] * 60)):
+                if (q in pending(item) and not q.get("unattended") and not q.get("escalated")
+                        and (not available or age(q["at"]) >= self.portfolio.policy["unattended_minutes"] * 60)):
                     q.update(unattended=stamp(), answerer="user")
                     save(item)
                     return dict(event, event="unattended")
-            if item["state"] == "pr" and poll_pr:
-                try:
-                    state = hc.request("gh", "pr", "view", item["pr"], "--json", "state")["state"].lower()
-                except hc.ERRORS:
-                    continue
+            if item["state"] == "pr":
+                state = pr_states.get(pr_version(item))
                 if state in ("merged", "closed") and not item.get("pr_state"):
                     item["pr_state"] = state
                     save(item)
                     return dict(event="pr", id=item["id"], question_id=None, pr_state=state)
-        if ready and available and not self.portfolio.error:
+        active = [d for d in items if d["state"] in ACTIVE]
+        if ready and available and not self.portfolio.error and len(active) == 1:
             for item in items:
                 if item["state"] == "sent":
                     if age(item["history"][-1]["at"]) >= self.portfolio.policy["expire_minutes"] * 60:
@@ -225,4 +269,3 @@ class Inbox:
                     move(item, "received")
                     save(item)
                     return dict(event="directive", id=item["id"], question_id=None)
-
