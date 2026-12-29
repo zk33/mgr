@@ -1,0 +1,1176 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: mgr-notify --type completion|confirmation [--repo NAME] [--message TEXT] [--title TEXT] [--terminal ADDRESS]
+
+Send a best-effort macOS notification for mgr user-visible events.
+EOF
+}
+
+warn() {
+  printf 'mgr-notify: warning: %s\n' "$*" >&2
+}
+
+shell_quote() {
+  local value="$1"
+
+  printf "'"
+  while [ -n "$value" ]; do
+    case "$value" in
+      *"'"*)
+        printf "%s'\\\\''" "${value%%\'*}"
+        value="${value#*\'}"
+        ;;
+      *)
+        printf "%s" "$value"
+        break
+        ;;
+    esac
+  done
+  printf "'"
+}
+
+print_command() {
+  local first=1
+  local arg
+
+  for arg in "$@"; do
+    if [ "$first" -eq 1 ]; then
+      first=0
+    else
+      printf ' '
+    fi
+    shell_quote "$arg"
+  done
+  printf '\n'
+}
+
+absolutize_explicit_command() {
+  local command_path="$1"
+  local command_dir
+  local command_name
+  local absolute_dir
+
+  case "$command_path" in
+    /*)
+      printf '%s\n' "$command_path"
+      ;;
+    */*)
+      command_dir="$(/usr/bin/dirname -- "$command_path")"
+      command_name="$(/usr/bin/basename -- "$command_path")"
+      if absolute_dir="$(cd -P -- "$command_dir" >/dev/null 2>&1 && pwd -P 2>/dev/null)"; then
+        printf '%s/%s\n' "$absolute_dir" "$command_name"
+      else
+        printf '%s\n' "$command_path"
+      fi
+      ;;
+    *)
+      printf '%s\n' "$command_path"
+      ;;
+  esac
+}
+
+canonicalize_path() {
+  (cd -P -- "$1" >/dev/null 2>&1 && pwd -P 2>/dev/null)
+}
+
+path_owner_uid() {
+  /usr/bin/stat -f '%u' "$1" 2>/dev/null
+}
+
+path_mode() {
+  /usr/bin/stat -f '%Lp' "$1" 2>/dev/null
+}
+
+resolve_worker_source() {
+  local script_path="$0"
+  local script_dir
+  local script_name
+  local absolute_dir
+  local absolute_script
+
+  case "$script_path" in
+    /*|*/*)
+      ;;
+    *)
+      if ! script_path="$(command -v "$script_path" 2>/dev/null)" || [ -z "$script_path" ]; then
+        return 1
+      fi
+      ;;
+  esac
+
+  case "$script_path" in
+    /*|*/*)
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+
+  script_dir="$(/usr/bin/dirname -- "$script_path")"
+  script_name="$(/usr/bin/basename -- "$script_path")"
+  if ! absolute_dir="$(cd -P -- "$script_dir" >/dev/null 2>&1 && pwd -P 2>/dev/null)"; then
+    return 1
+  fi
+
+  absolute_script="$absolute_dir/$script_name"
+  if [ ! -f "$absolute_script" ] || [ ! -r "$absolute_script" ]; then
+    return 1
+  fi
+
+  printf '%s\n' "$absolute_script"
+}
+
+launchd_cleanup_label=""
+launchd_cleanup_dir=""
+launchd_cleanup_copy=""
+launchd_cleanup_err=""
+launchd_cleanup_done=0
+
+unlink_launchd_worker_file() {
+  local target="$1"
+  local attempt
+
+  for attempt in 1 2 3; do
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+      return 0
+    fi
+    /bin/rm -f "$target" >/dev/null 2>&1 || true
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+      return 0
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      /bin/sleep 1
+    fi
+  done
+
+  return 1
+}
+
+remove_launchd_worker_directory() {
+  local target="$1"
+  local attempt
+
+  for attempt in 1 2 3; do
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+      return 0
+    fi
+    /bin/rmdir "$target" >/dev/null 2>&1 || true
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+      return 0
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      /bin/sleep 1
+    fi
+  done
+
+  return 1
+}
+
+cleanup_launchd_worker() {
+  case "$launchd_cleanup_done" in
+    0)
+      launchd_cleanup_done=1
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+  trap - EXIT
+  trap '' HUP INT TERM
+  local attempt
+
+  if ! unlink_launchd_worker_file "$launchd_cleanup_copy"; then
+    exit 75
+  fi
+  if ! unlink_launchd_worker_file "$launchd_cleanup_err"; then
+    exit 75
+  fi
+  if ! remove_launchd_worker_directory "$launchd_cleanup_dir"; then
+    exit 75
+  fi
+  if [ -e "$launchd_cleanup_copy" ] || [ -L "$launchd_cleanup_copy" ] \
+    || [ -e "$launchd_cleanup_err" ] || [ -L "$launchd_cleanup_err" ] \
+    || [ -e "$launchd_cleanup_dir" ] || [ -L "$launchd_cleanup_dir" ]; then
+    exit 75
+  fi
+
+  for attempt in 1 2 3; do
+    if /bin/launchctl remove "$launchd_cleanup_label" >/dev/null 2>&1; then
+      return 0
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      /bin/sleep 1
+    fi
+  done
+
+  exit 75
+}
+
+launchd_worker_signal_exit() {
+  cleanup_launchd_worker
+  exit 0
+}
+
+establish_launchd_worker_envelope() {
+  local invoked_copy="$0"
+  local copy_dir
+  local physical_dir
+  local expected_copy
+  local temp_root
+  local physical_temp_root
+  local worker_dir_name
+  local worker_uuid
+  local uuid_pattern
+  local current_uid
+
+  if [ ! -x /usr/bin/getconf ] \
+    || [ ! -x /usr/bin/id ] \
+    || [ ! -x /usr/bin/stat ] \
+    || [ ! -x /bin/launchctl ] \
+    || [ ! -x /bin/rm ] \
+    || [ ! -x /bin/rmdir ] \
+    || [ ! -x /bin/sleep ]; then
+    return 1
+  fi
+  case "$invoked_copy" in
+    /*)
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  if [ "$(/usr/bin/basename -- "$invoked_copy")" != "mgr-notify-worker" ]; then
+    return 1
+  fi
+
+  copy_dir="$(/usr/bin/dirname -- "$invoked_copy")"
+  if ! physical_dir="$(canonicalize_path "$copy_dir")"; then
+    return 1
+  fi
+  expected_copy="$physical_dir/mgr-notify-worker"
+  if [ "$invoked_copy" != "$expected_copy" ]; then
+    return 1
+  fi
+
+  if ! temp_root="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR 2>/dev/null)" || [ -z "$temp_root" ]; then
+    return 1
+  fi
+  if ! physical_temp_root="$(canonicalize_path "$temp_root")"; then
+    return 1
+  fi
+  case "$physical_temp_root" in
+    /*)
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  if [ "$(/usr/bin/dirname -- "$physical_dir")" != "$physical_temp_root" ]; then
+    return 1
+  fi
+
+  worker_dir_name="$(/usr/bin/basename -- "$physical_dir")"
+  case "$worker_dir_name" in
+    mgr-notify-worker.*)
+      worker_uuid="${worker_dir_name#mgr-notify-worker.}"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  uuid_pattern='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  if [[ ! $worker_uuid =~ $uuid_pattern ]]; then
+    return 1
+  fi
+
+  if ! current_uid="$(/usr/bin/id -u 2>/dev/null)"; then
+    return 1
+  fi
+  case "$current_uid" in
+    ''|*[!0-9]*)
+      return 1
+      ;;
+  esac
+
+  launchd_cleanup_dir="$physical_dir"
+  launchd_cleanup_copy="$expected_copy"
+  launchd_cleanup_err="$physical_dir/worker.stderr"
+  launchd_cleanup_label="com.zk.mgr-notify.worker.${current_uid}.${worker_uuid}"
+
+  if [ ! -d "$physical_temp_root" ] \
+    || [ -L "$physical_temp_root" ] \
+    || [ "$(path_owner_uid "$physical_temp_root")" != "$current_uid" ]; then
+    return 1
+  fi
+  if [ ! -d "$launchd_cleanup_dir" ] \
+    || [ -L "$launchd_cleanup_dir" ] \
+    || [ "$(path_owner_uid "$launchd_cleanup_dir")" != "$current_uid" ] \
+    || [ "$(path_mode "$launchd_cleanup_dir")" != "700" ]; then
+    return 1
+  fi
+  if [ ! -f "$launchd_cleanup_copy" ] \
+    || [ -L "$launchd_cleanup_copy" ] \
+    || [ ! -r "$launchd_cleanup_copy" ] \
+    || [ ! -x "$launchd_cleanup_copy" ] \
+    || [ "$(path_owner_uid "$launchd_cleanup_copy")" != "$current_uid" ] \
+    || [ "$(path_mode "$launchd_cleanup_copy")" != "700" ]; then
+    return 1
+  fi
+  if [ ! -f "$launchd_cleanup_err" ] \
+    || [ -L "$launchd_cleanup_err" ] \
+    || [ "$(path_owner_uid "$launchd_cleanup_err")" != "$current_uid" ] \
+    || [ "$(path_mode "$launchd_cleanup_err")" != "600" ]; then
+    return 1
+  fi
+
+  return 0
+}
+
+launchd_worker_already_started() {
+  local line
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$line" = "mgr-notify-worker-started-v2" ]; then
+      return 0
+    fi
+  done <"$launchd_cleanup_err"
+
+  return 1
+}
+
+valid_terminal_address() {
+  local LC_ALL=C
+  [[ $1 =~ ^t[0-9a-z]+$ ]]
+}
+
+valid_remote_address() {
+  local LC_ALL=C
+  [[ $1 =~ ^[A-Za-z0-9._-]+/t[0-9a-z]+$ ]]
+}
+
+append_outbox() {
+  local address="${HC_TERMINAL_ID:-}"
+  valid_terminal_address "$address" || address=""
+  if dryrun_enabled; then
+    printf 'notifier: outbox\ntype: %s\ntitle: %s\nmessage: %s\naddress: %s\n' \
+      "$type" "$title" "$message" "${address:-null}"
+    return 0
+  fi
+  python3 - "$type" "$title" "$message" "$address" <<'PYOUT'
+import fcntl, json, os, sys, time, uuid
+from pathlib import Path
+
+base = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local/state") / "mgr"
+base.mkdir(parents=True, exist_ok=True)
+entry = dict(id=uuid.uuid4().hex, time=time.time(), type=sys.argv[1],
+             title=sys.argv[2], message=sys.argv[3], address=sys.argv[4] or None)
+with (base / "outbox.jsonl").open("a+b") as out:
+    fcntl.flock(out, fcntl.LOCK_EX)
+    out.seek(0)
+    lines = out.readlines()
+    if len(lines) >= 100:
+        out.truncate(0)
+        out.writelines(lines[-99:])
+    if lines and not lines[-1].endswith(b"\n"):
+        out.write(b"\n")
+    out.write(json.dumps(entry, ensure_ascii=False).encode() + b"\n")
+PYOUT
+}
+
+open_herdr() {
+  python3 -c '
+import subprocess, sys, time
+
+def run(args, timeout):
+    try:
+        return subprocess.run(args, timeout=timeout, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+run(["open", "-a", "Herdr"], 15)
+deadline = time.monotonic() + 15
+while True:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or run([sys.argv[1], "do", "pane.focus", "--terminal", sys.argv[2]], remaining):
+        break
+    time.sleep(max(0, min(0.5, deadline - time.monotonic())))
+' "$1" "$2"
+}
+
+run_alerter() {
+  # alerter 26.5 は連続起動時に操作を待たず @CLOSED を返すことがある。
+  # 前の配信との重なりを減らすため、起動だけを経験上の目安で1秒離す。
+  python3 -c '
+import fcntl, signal, sys, time
+
+def now():
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+# outbox の最大100件を考慮し、ロック待ちを含めて120秒で打ち切る。
+signal.alarm(120)
+with open(sys.argv[1], "a+") as stamp:
+    fcntl.flock(stamp, fcntl.LOCK_EX)
+    stamp.seek(0)
+    try:
+        elapsed = now() - float(stamp.read())
+    except ValueError:
+        pass
+    else:
+        if 0 <= elapsed < 1:
+            time.sleep(1 - elapsed)
+    stamp.truncate(0)
+    print(now(), file=stamp)
+' "${launchd_cleanup_dir%/*}/mgr-notify-alerter.lock" >/dev/null || true
+  # 間隔調整が失敗しても通知は一度だけ起動し、操作待ちにはロックを持ち込まない。
+  "$@"
+}
+
+run_launchd_worker_payload_v2() {
+  local alerter_path
+  local click_command
+  local parent_path
+  local title
+  local body
+  local open_label
+  local notify_timeout
+  local action_output
+  local click_mode
+  local -a click_args
+
+  if launchd_worker_already_started; then
+    return 0
+  fi
+  if ! printf '%s\n' 'mgr-notify-worker-started-v2' >>"$launchd_cleanup_err"; then
+    return 0
+  fi
+
+  if [ "$#" -lt 9 ]; then
+    return 0
+  fi
+
+  alerter_path="$1"
+  click_command="$2"
+  parent_path="$3"
+  title="$4"
+  body="$5"
+  open_label="$6"
+  notify_timeout="$7"
+  shift 7
+
+  click_mode="$1"
+  case "$click_mode" in
+    --|--none) ;;
+    --herdr)
+      [ "$#" -eq 2 ] || return 0
+      valid_terminal_address "$2" || valid_remote_address "$2" || return 0
+      ;;
+    *) return 0 ;;
+  esac
+  shift
+  if [ "$#" -lt 1 ]; then
+    return 0
+  fi
+  click_args=("$@")
+
+  case "$alerter_path" in
+    /*)
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+  if [ ! -x "$alerter_path" ] || [ -z "$click_command" ]; then
+    return 0
+  fi
+  case "$notify_timeout" in
+    ''|*[!0-9]*)
+      return 0
+      ;;
+  esac
+  if [ "$open_label" != "開く" ]; then
+    return 0
+  fi
+
+  export PATH="$parent_path"
+  if [ "$click_mode" = "--none" ]; then
+    run_alerter "$alerter_path" --title "$title" --message "$body" --timeout "$notify_timeout" || true
+    return 0
+  fi
+  if ! action_output="$(run_alerter "$alerter_path" \
+    --title "$title" \
+    --message "$body" \
+    --actions "$open_label" \
+    --timeout "$notify_timeout")"; then
+    return 0
+  fi
+  action_output="${action_output%%$'\n'*}"
+
+  if [ "$action_output" = "$open_label" ]; then
+    if [ "$click_mode" = "--herdr" ]; then
+      open_herdr "$click_command" "${click_args[0]}" || true
+    else
+      "$click_command" "${click_args[@]}" || true
+    fi
+  fi
+
+  return 0
+}
+
+run_launchd_worker_v2() {
+  if ! establish_launchd_worker_envelope; then
+    return 0
+  fi
+
+  launchd_cleanup_done=0
+  trap cleanup_launchd_worker EXIT
+  trap launchd_worker_signal_exit HUP INT TERM
+
+  run_launchd_worker_payload_v2 "$@"
+  cleanup_launchd_worker
+}
+
+if [ "${1:-}" = "--launchd-worker-v2" ]; then
+  shift
+  run_launchd_worker_v2 "$@"
+  exit 0
+fi
+
+resolve_launch_root() {
+  if [ -n "${HERDR_PANE_ID:-}" ]; then
+    if [ -n "${MGR_HERDR_LAUNCH_ROOT:-}" ]; then
+      if [ ! -d "$MGR_HERDR_LAUNCH_ROOT" ]; then
+        warn "ignoring MGR_HERDR_LAUNCH_ROOT because it is not an existing directory"
+      elif [ -n "${MGR_HERDR_LAUNCH_SESSION:-}" ] \
+        && [ -n "${HERDR_SESSION:-}" ] \
+        && [ "$MGR_HERDR_LAUNCH_SESSION" != "$HERDR_SESSION" ]; then
+        warn "ignoring MGR_HERDR_LAUNCH_ROOT because its session does not match HERDR_SESSION"
+      else
+        launch_root="$MGR_HERDR_LAUNCH_ROOT"
+        launch_root_source="env"
+        return
+      fi
+    fi
+  elif valid_terminal_address "${HC_TERMINAL_ID:-}" \
+    && launch_root="$(python3 -c '
+import json, subprocess, sys
+try:
+    output = subprocess.check_output(["hc", "get", sys.argv[1], "--json"], timeout=2)
+    root = json.loads(output)["labels"]["mgr.root"]
+except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+if not isinstance(root, str) or not root.startswith("/"):
+    sys.exit(1)
+print(root)' "$HC_TERMINAL_ID" 2>/dev/null)" && [ -d "$launch_root" ]; then
+    launch_root_source="hc"
+    return 0
+  fi
+
+  if launch_root="$(pwd -P 2>/dev/null)" && [ -n "$launch_root" ]; then
+    launch_root_source="cwd"
+    return
+  fi
+
+  launch_root="."
+  launch_root_source="cwd"
+}
+
+derive_repository_labels() {
+  local base
+  local common_dir
+  local worktree_root
+  local repo_identity_root
+  local canonical_repo_identity_root
+  local canonical_worktree_root
+
+  base="$launch_root"
+  derived_repo=""
+  derived_worktree=""
+  derived_worktree_root=""
+
+  if common_dir="$(git -C "$base" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
+    && [ -n "$common_dir" ] \
+    && worktree_root="$(git -C "$base" rev-parse --show-toplevel 2>/dev/null)" \
+    && [ -n "$worktree_root" ]; then
+    derived_worktree_root="$worktree_root"
+    repo_identity_root="$(dirname "$common_dir")"
+    derived_repo="$(basename "$repo_identity_root")"
+
+    if canonical_repo_identity_root="$(canonicalize_path "$repo_identity_root")" \
+      && canonical_worktree_root="$(canonicalize_path "$worktree_root")"; then
+      if [ "$canonical_repo_identity_root" = "$canonical_worktree_root" ]; then
+        derived_worktree="main"
+      else
+        derived_worktree="$(basename "$worktree_root")"
+      fi
+    elif [ "$repo_identity_root" = "$worktree_root" ]; then
+      derived_worktree="main"
+    else
+      derived_worktree="$(basename "$worktree_root")"
+    fi
+  fi
+}
+
+dryrun_enabled() {
+  [ "${MGR_NOTIFY_DRYRUN:-}" = "1" ] || [ "${MGR_NOTIFY_DRYRUN:-}" = "true" ]
+}
+
+resolve_editor_command() {
+  local editor_command="${MGR_EDITOR_COMMAND:-zed}"
+  local resolved_editor
+
+  if [ -z "$editor_command" ]; then
+    editor_command="zed"
+  fi
+
+  if resolved_editor="$(command -v "$editor_command" 2>/dev/null)" && [ -n "$resolved_editor" ]; then
+    absolutize_explicit_command "$resolved_editor"
+    return
+  fi
+
+  absolutize_explicit_command "$editor_command"
+}
+
+notification_failed() {
+  warn "$1"
+  # --title を使う中継には再試行のため失敗を返す。通常の通知は従来どおり。
+  if [ "$custom_title" = 1 ]; then
+    exit 1
+  fi
+  exit 0
+}
+
+prepare_launchd_handoff() {
+  local temp_root
+
+  launchd_preflight_error=""
+
+  if [ ! -x /bin/launchctl ]; then
+    launchd_preflight_error="/bin/launchctl is unavailable"
+    return 1
+  fi
+  if [ ! -x /bin/bash ]; then
+    launchd_preflight_error="/bin/bash is unavailable"
+    return 1
+  fi
+  if [ ! -x /usr/bin/getconf ]; then
+    launchd_preflight_error="/usr/bin/getconf is unavailable"
+    return 1
+  fi
+  if [ ! -x /usr/bin/id ]; then
+    launchd_preflight_error="/usr/bin/id is unavailable"
+    return 1
+  fi
+  if [ ! -x /usr/bin/uuidgen ]; then
+    launchd_preflight_error="/usr/bin/uuidgen is unavailable"
+    return 1
+  fi
+  if [ ! -x /usr/bin/stat ]; then
+    launchd_preflight_error="/usr/bin/stat is unavailable"
+    return 1
+  fi
+  if ! worker_source="$(resolve_worker_source)" || [ -z "$worker_source" ]; then
+    launchd_preflight_error="could not resolve an absolute mgr-notify source path"
+    return 1
+  fi
+  case "$worker_source" in
+    /*)
+      ;;
+    *)
+      launchd_preflight_error="mgr-notify source path is not absolute"
+      return 1
+      ;;
+  esac
+  if [ ! -f "$worker_source" ] || [ ! -r "$worker_source" ]; then
+    launchd_preflight_error="mgr-notify source is not a readable regular file"
+    return 1
+  fi
+  if ! current_uid="$(/usr/bin/id -u 2>/dev/null)"; then
+    launchd_preflight_error="could not determine the current uid"
+    return 1
+  fi
+  case "$current_uid" in
+    ''|*[!0-9]*)
+      launchd_preflight_error="current uid is not decimal"
+      return 1
+      ;;
+  esac
+  if ! temp_root="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR 2>/dev/null)" || [ -z "$temp_root" ]; then
+    launchd_preflight_error="could not determine DARWIN_USER_TEMP_DIR"
+    return 1
+  fi
+  if ! worker_temp_root="$(canonicalize_path "$temp_root")" || [ -z "$worker_temp_root" ]; then
+    launchd_preflight_error="could not resolve physical DARWIN_USER_TEMP_DIR"
+    return 1
+  fi
+  case "$worker_temp_root" in
+    /*)
+      ;;
+    *)
+      launchd_preflight_error="DARWIN_USER_TEMP_DIR is not absolute"
+      return 1
+      ;;
+  esac
+  if ! generate_worker_identity; then
+    return 1
+  fi
+
+  parent_path="${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
+  build_launchctl_command
+}
+
+generate_worker_identity() {
+  local worker_uuid
+  local uuid_pattern
+
+  if ! worker_uuid="$(/usr/bin/uuidgen 2>/dev/null)" || [ -z "$worker_uuid" ]; then
+    launchd_preflight_error="could not generate a worker UUID"
+    return 1
+  fi
+  worker_uuid="${worker_uuid//A/a}"
+  worker_uuid="${worker_uuid//B/b}"
+  worker_uuid="${worker_uuid//C/c}"
+  worker_uuid="${worker_uuid//D/d}"
+  worker_uuid="${worker_uuid//E/e}"
+  worker_uuid="${worker_uuid//F/f}"
+  uuid_pattern='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  if [[ ! $worker_uuid =~ $uuid_pattern ]]; then
+    launchd_preflight_error="generated worker UUID is invalid"
+    return 1
+  fi
+
+  worker_label="com.zk.mgr-notify.worker.${current_uid}.${worker_uuid}"
+  worker_dir="$worker_temp_root/mgr-notify-worker.${worker_uuid}"
+  worker_copy="$worker_dir/mgr-notify-worker"
+  worker_err="$worker_dir/worker.stderr"
+}
+
+build_launchctl_command() {
+  launchctl_command=(
+    /bin/launchctl submit
+    -l "$worker_label"
+    -o /dev/null
+    -e "$worker_err"
+    --
+    /bin/bash "$worker_copy" --launchd-worker-v2
+    "$alerter_path"
+    "$click_command"
+    "$parent_path"
+    "$title"
+    "$body"
+    "$open_label"
+    "$notify_timeout"
+    "$click_mode"
+    "${click_args[@]}"
+  )
+}
+
+verify_worker_directory_contents() (
+  local -a entries
+
+  shopt -s nullglob dotglob
+  entries=("$worker_dir"/*)
+  if [ "${#entries[@]}" -ne 2 ]; then
+    return 1
+  fi
+  if { [ "${entries[0]}" = "$worker_copy" ] && [ "${entries[1]}" = "$worker_err" ]; } \
+    || { [ "${entries[0]}" = "$worker_err" ] && [ "${entries[1]}" = "$worker_copy" ]; }; then
+    return 0
+  fi
+
+  return 1
+)
+
+prepare_launchd_runtime() {
+  local attempt
+  local directory_created=0
+
+  launchd_preflight_error=""
+  worker_dir_created=0
+
+  if [ ! -x /bin/mkdir ] \
+    || [ ! -x /bin/chmod ] \
+    || [ ! -x /bin/cat ] \
+    || [ ! -x /bin/rm ] \
+    || [ ! -x /bin/rmdir ] \
+    || [ ! -x /usr/bin/cmp ]; then
+    launchd_preflight_error="required private worker file command is unavailable"
+    return 1
+  fi
+  if [ ! -d "$worker_temp_root" ] \
+    || [ -L "$worker_temp_root" ] \
+    || [ "$(path_owner_uid "$worker_temp_root")" != "$current_uid" ] \
+    || [ ! -w "$worker_temp_root" ] \
+    || [ ! -x "$worker_temp_root" ]; then
+    launchd_preflight_error="DARWIN_USER_TEMP_DIR failed ownership or access validation"
+    return 1
+  fi
+
+  for attempt in 1 2 3; do
+    if (umask 077 && /bin/mkdir "$worker_dir") 2>/dev/null; then
+      directory_created=1
+      worker_dir_created=1
+      break
+    fi
+    if [ -e "$worker_dir" ] || [ -L "$worker_dir" ]; then
+      if [ "$attempt" -lt 3 ]; then
+        if ! generate_worker_identity; then
+          return 1
+        fi
+        build_launchctl_command
+        continue
+      fi
+      launchd_preflight_error="could not create a unique private worker directory"
+      return 1
+    fi
+    launchd_preflight_error="could not create the private worker directory"
+    return 1
+  done
+  if [ "$directory_created" -ne 1 ]; then
+    launchd_preflight_error="could not create the private worker directory"
+    return 1
+  fi
+
+  if ! /bin/chmod 700 "$worker_dir" 2>/dev/null \
+    || [ ! -d "$worker_dir" ] \
+    || [ -L "$worker_dir" ] \
+    || [ "$(path_owner_uid "$worker_dir")" != "$current_uid" ] \
+    || [ "$(path_mode "$worker_dir")" != "700" ]; then
+    launchd_preflight_error="private worker directory validation failed"
+    return 1
+  fi
+
+  if ! (umask 077 && /bin/cat "$worker_source" >"$worker_copy") 2>/dev/null \
+    || ! /bin/chmod 700 "$worker_copy" 2>/dev/null; then
+    launchd_preflight_error="could not create the private worker copy"
+    return 1
+  fi
+  if [ ! -f "$worker_copy" ] \
+    || [ -L "$worker_copy" ] \
+    || [ ! -r "$worker_copy" ] \
+    || [ ! -x "$worker_copy" ] \
+    || [ "$(path_owner_uid "$worker_copy")" != "$current_uid" ] \
+    || [ "$(path_mode "$worker_copy")" != "700" ] \
+    || ! /usr/bin/cmp -s "$worker_source" "$worker_copy"; then
+    launchd_preflight_error="private worker copy validation failed"
+    return 1
+  fi
+
+  if ! (umask 077 && : >"$worker_err") 2>/dev/null \
+    || ! /bin/chmod 600 "$worker_err" 2>/dev/null; then
+    launchd_preflight_error="could not create private worker stderr"
+    return 1
+  fi
+  if [ ! -f "$worker_err" ] \
+    || [ -L "$worker_err" ] \
+    || [ -s "$worker_err" ] \
+    || [ "$(path_owner_uid "$worker_err")" != "$current_uid" ] \
+    || [ "$(path_mode "$worker_err")" != "600" ]; then
+    launchd_preflight_error="private worker stderr validation failed"
+    return 1
+  fi
+  if ! verify_worker_directory_contents; then
+    launchd_preflight_error="private worker directory contains unexpected entries"
+    return 1
+  fi
+
+  build_launchctl_command
+  return 0
+}
+
+append_parent_cleanup_failure() {
+  local resource="$1"
+
+  if [ -n "$parent_cleanup_failures" ]; then
+    parent_cleanup_failures="$parent_cleanup_failures, $resource"
+  else
+    parent_cleanup_failures="$resource"
+  fi
+}
+
+cleanup_parent_worker_resources() {
+  local remove_label="${1:-0}"
+
+  parent_cleanup_failures=""
+
+  if [ "$remove_label" = "1" ] && [ -n "${worker_label:-}" ]; then
+    if ! /bin/launchctl remove "$worker_label" >/dev/null 2>&1; then
+      append_parent_cleanup_failure "label $worker_label"
+    fi
+  fi
+  if [ "${worker_dir_created:-0}" != "1" ]; then
+    return 0
+  fi
+  if [ -n "${worker_err:-}" ] && { [ -e "$worker_err" ] || [ -L "$worker_err" ]; }; then
+    if ! /bin/rm -f "$worker_err" >/dev/null 2>&1; then
+      append_parent_cleanup_failure "$worker_err"
+    fi
+  fi
+  if [ -n "${worker_copy:-}" ] && { [ -e "$worker_copy" ] || [ -L "$worker_copy" ]; }; then
+    if ! /bin/rm -f "$worker_copy" >/dev/null 2>&1; then
+      append_parent_cleanup_failure "$worker_copy"
+    fi
+  fi
+  if [ -n "${worker_dir:-}" ] && { [ -d "$worker_dir" ] || [ -L "$worker_dir" ]; }; then
+    if ! /bin/rmdir "$worker_dir" >/dev/null 2>&1; then
+      append_parent_cleanup_failure "$worker_dir"
+    fi
+  fi
+}
+
+type=""
+repo=""
+message=""
+terminal=""
+custom_title=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --type)
+      if [ "$#" -lt 2 ]; then
+        printf 'mgr-notify: --type requires a value\n' >&2
+        exit 2
+      fi
+      type="$2"
+      shift 2
+      ;;
+    --repo)
+      if [ "$#" -lt 2 ]; then
+        printf 'mgr-notify: --repo requires a value\n' >&2
+        exit 2
+      fi
+      repo="$2"
+      shift 2
+      ;;
+    --title|--terminal)
+      if [ "$#" -lt 2 ]; then
+        printf 'mgr-notify: %s requires a value\n' "$1" >&2
+        exit 2
+      fi
+      if [ "$1" = --title ]; then
+        custom_title=1
+        title="$2"
+      else
+        terminal="$2"
+      fi
+      shift 2
+      ;;
+    --message)
+      if [ "$#" -lt 2 ]; then
+        printf 'mgr-notify: --message requires a value\n' >&2
+        exit 2
+      fi
+      message="$2"
+      shift 2
+      ;;
+    *)
+      printf 'mgr-notify: unknown argument: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$type" in
+  completion)
+    label="完了"
+    ;;
+  confirmation)
+    label="確認"
+    ;;
+  "")
+    printf 'mgr-notify: --type is required\n' >&2
+    usage >&2
+    exit 2
+    ;;
+  *)
+    printf 'mgr-notify: --type must be completion or confirmation\n' >&2
+    exit 2
+    ;;
+esac
+
+derived_repo=""
+derived_worktree=""
+derived_worktree_root=""
+launch_root=""
+launch_root_source=""
+if [ "$custom_title" = 0 ]; then
+  resolve_launch_root
+  derive_repository_labels
+fi
+
+notification_path="$launch_root"
+if [ "$launch_root_source" = "cwd" ] && [ -n "$derived_worktree" ]; then
+  notification_path="$derived_worktree_root"
+fi
+
+repo_label="${repo:-$derived_repo}"
+if [ "$custom_title" = 0 ] && [ -z "$repo_label" ]; then
+  printf 'mgr-notify: could not determine repository name; specify --repo NAME\n' >&2
+  usage >&2
+  exit 2
+fi
+
+if [ "$custom_title" = 0 ] && [ -z "$message" ]; then
+  message="$repo_label"
+fi
+
+if [ "$(uname -s 2>/dev/null || printf unknown)" != "Darwin" ]; then
+  notification_failed "macOS notification skipped: unsupported platform"
+fi
+
+if [ "$custom_title" = 0 ]; then
+  title="mgr: $repo_label${derived_worktree:+/$derived_worktree}"
+fi
+if ! session="$(launchctl managername 2>/dev/null)" || [ "$session" != Aqua ]; then
+  if [ "$custom_title" = 1 ]; then
+    notification_failed "macOS notification skipped: could not confirm an Aqua session"
+  fi
+  append_outbox
+  exit 0
+fi
+body="$label: $message"
+open_label="開く"
+notify_timeout="${MGR_NOTIFY_TIMEOUT:-600}"
+
+case "$notify_timeout" in
+  ''|*[!0-9]*)
+    warn "invalid MGR_NOTIFY_TIMEOUT, using 600 seconds"
+    notify_timeout="600"
+    ;;
+esac
+
+if alerter_path="$(command -v alerter 2>/dev/null)"; then
+  alerter_path="$(absolutize_explicit_command "$alerter_path")"
+  target=""
+  if valid_remote_address "$terminal"; then
+    target="$terminal"
+  elif [ "$custom_title" = 0 ] && [ -z "${HERDR_PANE_ID:-}" ] && valid_terminal_address "${HC_TERMINAL_ID:-}"; then
+    target="$HC_TERMINAL_ID"
+  fi
+  if [ -n "$target" ] \
+    && herdr_path="$(type -P herdr-app)" \
+    && click_command="$(absolutize_explicit_command "$herdr_path")" \
+    && [[ $click_command = /* && -f $click_command && -x $click_command ]]; then
+    click_mode=--herdr
+    click_args=("$target")
+  elif [ "$custom_title" = 1 ]; then
+    click_mode=--none
+    click_command=none
+    click_args=(none)
+  else
+    click_mode=--
+    click_command="$(resolve_editor_command)"
+    if [ "$(basename "$click_command")" = "zed" ]; then
+      click_args=(--existing "$notification_path")
+    else
+      click_args=("$notification_path")
+    fi
+  fi
+
+  case "$alerter_path" in
+    /*)
+      ;;
+    *)
+      notification_failed "macOS notification failed to hand off via launchctl: alerter path is not absolute"
+      ;;
+  esac
+  if [ ! -x "$alerter_path" ]; then
+    notification_failed "macOS notification failed to hand off via launchctl: alerter is not executable"
+  fi
+  if ! prepare_launchd_handoff; then
+    notification_failed "macOS notification failed to hand off via launchctl: $launchd_preflight_error"
+  fi
+
+  if dryrun_enabled; then
+    printf 'notifier: alerter\n'
+    printf 'alerter: %s\n' "$alerter_path"
+    printf 'alerter-command: '
+    if [ "$click_mode" = --none ]; then
+      print_command "$alerter_path" --title "$title" --message "$body" --timeout "$notify_timeout"
+    else
+      print_command "$alerter_path" \
+        --title "$title" \
+        --message "$body" \
+        --actions "$open_label" \
+        --timeout "$notify_timeout"
+      if [ "$click_mode" = "--herdr" ]; then
+        printf 'click-herdr-command: '
+        print_command "$click_command" do pane.focus --terminal "${click_args[0]}"
+      else
+        printf 'click-editor-command: '
+        print_command "$click_command" "${click_args[@]}"
+      fi
+    fi
+    printf 'worker-source: %s\n' "$worker_source"
+    printf 'worker-directory: %s\n' "$worker_dir"
+    printf 'worker-copy: %s\n' "$worker_copy"
+    printf 'worker-stderr: %s\n' "$worker_err"
+    printf 'launchd-label: %s\n' "$worker_label"
+    printf 'worker-cleanup-order: '
+    shell_quote "$worker_copy"
+    printf ' -> '
+    shell_quote "$worker_err"
+    printf ' -> '
+    shell_quote "$worker_dir"
+    printf ' -> launchctl remove '
+    shell_quote "$worker_label"
+    printf '\n'
+    printf 'launchctl-command: '
+    print_command "${launchctl_command[@]}"
+    printf 'title: %s\n' "$title"
+    printf 'message: %s\n' "$body"
+    printf 'path: %s\n' "$notification_path"
+    printf 'launch-root-source: %s\n' "$launch_root_source"
+    exit 0
+  fi
+
+  if ! prepare_launchd_runtime; then
+    cleanup_parent_worker_resources 0
+    handoff_error="$launchd_preflight_error"
+    if [ -n "$parent_cleanup_failures" ]; then
+      handoff_error="$handoff_error; cleanup failed: $parent_cleanup_failures"
+    fi
+    notification_failed "macOS notification failed to hand off via launchctl: $handoff_error"
+  fi
+
+  launchctl_output=""
+  if ! launchctl_output="$("${launchctl_command[@]}" 2>&1)"; then
+    cleanup_parent_worker_resources 1
+    handoff_error="${launchctl_output:-launchctl submit failed without an error message}"
+    if [ -n "$parent_cleanup_failures" ]; then
+      handoff_error="$handoff_error; cleanup failed: $parent_cleanup_failures"
+    fi
+    notification_failed "macOS notification failed to hand off via launchctl: $handoff_error"
+  fi
+
+  exit 0
+fi
+
+if ! osascript_path="$(command -v osascript 2>/dev/null)"; then
+  notification_failed "macOS notification skipped: no supported notifier is on PATH"
+fi
+
+if dryrun_enabled; then
+  printf 'notifier: osascript\n'
+  printf 'osascript: %s\n' "$osascript_path"
+  printf 'title: %s\n' "$title"
+  printf 'message: %s\n' "$body"
+  printf 'launch-root-source: %s\n' "$launch_root_source"
+  exit 0
+fi
+
+if ! output="$("$osascript_path" \
+  -e 'on run argv' \
+  -e 'display notification (item 2 of argv) with title (item 1 of argv)' \
+  -e 'end run' \
+  "$title" "$body" 2>&1)"; then
+  notification_failed "macOS notification failed: $output"
+fi

@@ -1,0 +1,114 @@
+# ペルソナ別 LLM ルーティング。
+#
+# 単一指定（既定）:
+#   `model:` に claude-code / codex を書く。`inheritFromRuntime: true`・空設定・
+#   未定義はマネージャー実行環境の type を継承する。この既存挙動は不変。
+#
+# 複数指定（現行の core 設定では spec-analyst / reviewer / researcher が該当。ユーザー設定時だけ。既定は単一）:
+#   `instances:` は順序付き static entry のリストである。委譲直前に難易度を判定し、
+#   宣言順の先頭から必要件数だけを選んで個別 instance として起動する。
+#   `standard` は ordinal 1、`high` は全 entry を選ぶ。値・順序を並べ替えない。
+#   各エントリは `model:` を持ち、省略時は inheritFromRuntime 相当。
+#   協調 / 個別レビュー集約は `count(effective-static) >= 2` のときだけ適用する。
+#   active primary は最初に launched した static ordinal であり、委譲中は固定する。
+#   動的 `-p*` は effective-static に数えず primary にしない。詳細は
+#   core/herdr.md を参照。
+#
+#   spec-analyst:
+#     instances:
+#       - model: claude-code   # ordinal 1（宣言順）
+#       - model: codex         # ordinal 2（宣言順）
+#   reviewer:
+#     instances:
+#       - model: claude-code   # ordinal 1（宣言順）
+#       - model: codex         # ordinal 2（宣言順）
+#
+# モデル / effort（任意・開集合。省略時は各エージェント既定にフォールバック＝後方互換）:
+#   種別（`model:`）に加えて、任意で具体モデルと reasoning レベルを指定できる。
+#   どちらも任意で、新フィールドなしの現行設定は従来どおり解決する（後方互換）。
+#
+#   `concreteModel:` 具体モデルを CLI へそのまま渡す（開集合・任意文字列を pass-through）。
+#     alias でも full id でもよい（例: opus / claude-fable-5 / gpt-5.6-terra）。
+#     固定 enum で縛らないので、最新モデルもカタログ更新を待たず指定できる。
+#     マップ: claude-code → `--model <値>` / codex → `-m <値>`。
+#     省略時は各エージェント既定を継承（Claude Code のセッション既定 / codex config.toml の model）。
+#   `effort:` reasoning レベル（単一値）。
+#     マップ: claude-code → `--effort <値>`（medium/medium/high/xhigh/max）/
+#            codex → `-c 'model_reasoning_effort="<値>"'`（TOML 文字列クォート。supported はモデル別）。
+#     省略時は各エージェント既定を継承。
+#
+#   既存の `model` / `instances` / `inheritFromRuntime` は不変。新フィールドは任意追加のみ。
+#   `instances:` の各エントリにも個別付与でき、instance 値が top-level 値より優先する。
+#   選択ルール・解決優先順位・コストソフトガード・バリデーションは
+#   core/herdr.md を参照。
+#
+#   例（instances の各エントリに付与。codex は concreteModel を省略して既定モデルを継承）:
+#   spec-analyst:
+#     instances:
+#       - model: claude-code
+#         concreteModel: opus
+#         effort: high
+#       - model: codex          # concreteModel 未指定 = codex 既定モデルを継承
+#         effort: high
+
+manager:
+  inheritFromRuntime: true
+
+spec-analyst:
+  instances:
+    - model: claude-code
+      concreteModel: opus
+      effort: medium
+    - model: codex
+      concreteModel: gpt-6.3-astra
+      effort: medium
+
+designer:
+  model: claude-code
+  concreteModel: opus
+  effort: medium
+
+developer-frontend:
+  model: codex
+  concreteModel: gpt-6.3-astra
+  effort: medium
+
+developer-backend:
+  model: codex
+  concreteModel: gpt-6.3-astra
+  effort: medium
+
+developer-infra:
+  model: codex
+  concreteModel: gpt-6.3-astra
+  effort: medium
+
+reviewer:
+  instances:
+    - model: claude-code
+      concreteModel: opus
+      effort: medium
+    - model: codex
+      concreteModel: gpt-6.3-astra
+      effort: medium
+
+llm-expert:
+  model: codex
+  concreteModel: gpt-6.3-astra
+  effort: medium
+
+qa: {}
+
+researcher:
+  instances:
+    - model: claude-code
+      concreteModel: opus
+      effort: medium
+    - model: codex
+      concreteModel: gpt-6.3-astra
+      effort: medium
+
+audio-expert:
+  model: codex
+  concreteModel: gpt-6.3-astra
+  effort: medium

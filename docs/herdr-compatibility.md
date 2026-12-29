@@ -1,0 +1,48 @@
+# 端末の互換性
+
+## 旧 herdr 0.9.5
+
+### 導入と更新
+
+以下はユーザーが旧版を導入・更新する場合の手順。mgr は稼働中の server を自動更新・再起動しない。
+
+1. [v0.9.5公式release](https://github.com/herdrdev/herdr/releases/tag/v0.9.5)からOS/CPUに対応する配布物を取得し、既存の導入方法に従ってPATH上のHerdrを置き換える。新規導入は[公式install案内](https://herdr.dev/docs/install/)を参照し、導入後の版を確認する。latestを取得する方法を使った場合も、対象の0.9.5になったことを確認する。
+2. `herdr --version`で`0.9.5`を確認する。`herdr session list --json`で既存sessionを確認し、作業中のpaneがない時間に各sessionを再起動する。0.7.5のserverは新endpoint契約に対応しないため、一回限りの再起動が必要。server停止はpaneプロセスを終了するため、実行中の作業を先に保存・終了する（[公式再起動案内の実装](https://github.com/herdrdev/herdr/blob/v0.9.5/src/session.rs)）。
+3. 対象名を指定して`herdr --session NAME server stop`、続けて`herdr --session NAME`をユーザーが実行する。全sessionで繰り返す。socket overrideを使う環境では同じoverrideを維持する。
+4. `herdr --session NAME status server --json`の`running: true`、`version: "0.9.5"`、`compatible: true`、`endpoint_compatible: true`、`restart_needed: false`を確認する。
+
+### CLI 契約
+
+[委譲手順](../skills/mgr/references/core/herdr.md)と `mgr-herdr` が使う v0.9.5 の契約を示す。成功は原則 exit 0、API エラーは stderr の JSON と exit 1、CLI 引数不正は exit 2。通信や OS の失敗も非 0 として扱う。
+
+| 使用元・コマンド引数 | stdoutと契約 | 公式根拠・対応 |
+| --- | --- | --- |
+| wrapper/core: `pane list` / `pane current` / `pane layout --current` | JSON envelope。currentは`result.pane.pane_id`。currentとlayout --currentはHERDR_PANE_IDの呼出し元を解決し、環境がなければfocusへfallback | [parser](https://github.com/herdrdev/herdr/blob/v0.9.5/src/cli/pane.rs)、[caller解決](https://github.com/herdrdev/herdr/blob/v0.9.5/src/cli/target.rs)。coreに自paneを誤認しない手順を追加 |
+| core: `pane split ID --direction right\|down --no-focus` / `pane close ID` | JSON envelope。splitは`result.pane.pane_id`を返す。IDは明示する | [parser](https://github.com/herdrdev/herdr/blob/v0.9.5/src/cli/pane.rs)、[handler](https://github.com/herdrdev/herdr/blob/v0.9.5/src/app/api/panes.rs)。既存形式維持 |
+| core: `agent start NAME --kind KIND --pane ID -- ARGS...` | JSON envelope。CLIは管理起動のreadyを待機し、name/terminal identityを確認する。default timeoutあり | [parser/ready待機](https://github.com/herdrdev/herdr/blob/v0.9.5/src/cli/agent.rs)。既存の起動後identity照合を維持 |
+| core: `agent prompt NAME TEXT --wait --until working --timeout MS` | JSON envelope。waitなしは送信受付、waitありは送信後のactivityを確認して指定状態を待つ。blockedは`agent_blocked`で拒否。stalledは`agent_prompt_stalled`として現存 | [parser](https://github.com/herdrdev/herdr/blob/v0.9.5/src/cli/agent.rs)、[入力拒否](https://github.com/herdrdev/herdr/blob/v0.9.5/src/app/api/agents.rs)、[wait/activity/error](https://github.com/herdrdev/herdr/blob/v0.9.5/src/api/wait.rs)。coreを更新、限定stalled手順維持 |
+| core: `agent wait NAME [--timeout MS]` / `agent send-keys NAME Enter` | JSON envelope。wait既定はidle/blocked/doneを待つ。timeoutはms。send-keysはpane版と違いJSON応答 | [parser](https://github.com/herdrdev/herdr/blob/v0.9.5/src/cli/agent.rs)、[wait](https://github.com/herdrdev/herdr/blob/v0.9.5/src/api/wait.rs)。既存形式維持 |
+| wrapper: `status server --json` | API envelopeでないcompact JSON、running/version/protocol/capabilities/compatibility等。serverなしもrunning=falseでexit 0 | [status parser/serializer](https://github.com/herdrdev/herdr/blob/v0.9.5/src/cli/status.rs)。wrapperのrunning確認を維持 |
+| wrapper: `workspace focus ID` / `workspace create --cwd PATH --label LABEL --focus` | JSON envelope、wrapperはstdout破棄・終了コードを確認 | [parser](https://github.com/herdrdev/herdr/blob/v0.9.5/src/cli/workspace.rs)。引数変更不要 |
+| wrapper: `--session NAME` / `session attach NAME` / `--handoff` / `server` / `session list --json` | attachは対話UI、serverはforeground daemonでJSON解析しない。session listは独自JSON（API envelopeでない） | [session実装](https://github.com/herdrdev/herdr/blob/v0.9.5/src/session.rs)、[公式CLI回帰テスト](https://github.com/herdrdev/herdr/blob/v0.9.5/tests/cli/sessions.rs)、[server CLI](https://github.com/herdrdev/herdr/blob/v0.9.5/src/cli/server.rs)。wrapperのPID lease・execと引数転送を維持 |
+
+## hc とアプリ
+
+設計時の確認版は hc / herdr-core 0.1.23、Herdr.app 0.1.21、Claude Code 2.1.358、codex-cli 0.179.0 と 0.180.0。ユーザーが `~/.config/herdr-app/settings.json` の他の設定を保って `"updates": "notify"` にすることを推奨する。
+
+### mgr-hc が依存する契約
+
+- 既定 core は全プロジェクトで共有する。画面にログインしている Mac（[判定方法](agent-operation.md#通知の処理)）で引数なしで起動し、`herdr-app ls` が rc=2 ならアプリを開いて最大15秒待つ。`HC_SESSION`、`HC_SOCKET`、`HERDR_APP_HOME` の指定時は開かない。
+- `mgr-hc adopt` は `hc get` で親端末（`parent`）がなく live であることを確かめ、`ps -axo pid=,ppid=` で実行元が端末の `pid` の子孫かを調べる。別の主体が live なら、`foreground.pid` が端末の `pid` と一致し、`foreground.name` が sh、bash、zsh、fish のいずれかのときだけ引き取れる。
+- `hc label` で `mgr.root`、`mgr.kind`、識別子 `mgr.space`、普通のタブでの名前 `mgr.name` を設定し、再照合してから主体記録を保存する。旧版で `mgr.space` がなければ `herdr.space` を識別子とする。
+- `hc run --bg --no-parent` で親終了から独立させる。アプリはタブの移動時に `herdr.space` と `herdr.tab` を更新する。担当と後継には起動元の現在の `herdr.space` を写し、`herdr.tab` を `<識別子>.<端末名>` とする。中継は端末が1つで、タブ ID が `mgr-` で始まり `.<端末名>` で終わる場合だけ改名する。アプリへの反映には遅れがあり、space の再作成で表示名が戻る。起動ごとに同期し、再接続後は `mgr-hc sync` で確認する。
+- `hc get` の address、created_ms、state、ラベルで対象を確認する。状態と turn は JSON から読む。送信前の画面確認を併用しても確認直後に承認画面へ変わる競合は残る。`hc send` の `started:true` と停止後の turn の進行を区別し、`hc wait` から戻るたびに再判定する。
+- `mgr.name` がある端末は `user_tab` で終了を拒否する。画面ありの終了は対応する pane が1つのときだけ `herdr-app do pane.close` を1回行う。端末の finished と pane 消失の両方を確認してから `hc rm` し、not_found を確認する。
+- `herdr-app` が無いか、rc=2 で自動起動の対象外なら画面なし。起動結果は name、ref、attach と CLI（tab_named なし）。sync・spawn・handoff start の tab_named は null。close は本人・状態確認後に `hc kill <address>` を1回だけ行い、10秒以内に finished を確認してから `hc rm` と not_found 確認を行う。pane_gone は null。未確認なら rc=3 で再実行しない。
+- `${XDG_STATE_HOME:-~/.local/state}/mgr/` に採番用の `persona-number` と主体記録 `manager/<space id>.json` を保存する。転生の受領と主体変更は同じ書込みで確定する。
+
+### 更新手順
+
+1. 作業の区切りで現在の版と候補版を記録し、上記の JSON、終了コード、ラベル、タブ操作と [モデル引数](../skills/mgr/references/core/hc.md#モデル起動) の変更を確認する。
+2. `python3 -m unittest discover -s tools/tests` を実行する。次に専用 HOME、XDG ディレクトリ、HC_SESSION、HERDR_APP_HOME と偽エージェントで隔離した core とアプリを確認する。既定 core と別の ID で専用端末だけを操作できることを確認できなければ中止する。
+3. 切替前にユーザーが更新設定を `notify` にし、専用の確認用リポジトリで実際の CLI を使い、起動、委譲、報告の回収、通知、終了を確認する。不合格・未検証を残したまま切り替えない。同期前後は [更新と切り戻し](../README.md#更新と切り戻し)に従う。

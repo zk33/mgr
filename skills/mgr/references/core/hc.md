@@ -1,0 +1,114 @@
+# hc と委譲
+
+既定の herdr-core を共有する。manager、後継、ペルソナは各1タブで、始めた space に並ぶ。manager を移すと、以後の起動先も移る。委譲直前に必要な分だけ起動する。
+
+## 開始時の登録
+
+hc で `/mgr` または `$mgr` を受けた manager は、起票や作業の前に `mgr-hc adopt` を1回実行する。**転生の後継は実行せず、[受領の手順](hc-reincarnation.md) に従う。** ペルソナも実行しない。成功したら返された `name` と `ref` を使う。普通のタブの表示名は変わらない。
+
+失敗したら作業を始めず、`cause` に応じて案内する。原因不明なら結果をそのまま報告する。
+
+| cause | 案内 |
+| --- | --- |
+| `not_hc` | 環境判定を確認する。旧 herdr なら [旧手順](herdr.md) に従う。 |
+| `not_git` | Git リポジトリに移り、CLI を起動し直す。 |
+| `not_plain` | 担当や子の端末は使えない。新しい普通のタブで始める。 |
+| `outside` | タブ内での実行を確認できない。タブから直接 CLI を起動し直す。Codex は `codex --no-daemon` を使う。 |
+| `other_repository` | この端末は返された `root` 用。別のタブで始める。 |
+| `offered` | `mgr-hc handoff status` で自分が旧（`old_ref`）と確認できたら、[転生の手順4](hc-reincarnation.md) に従う。申し出中は「決着していないとき」に進み、`cancelled` または `rejected` で自分が主体なら、作業再開前に `adopt` をやり直す。それ以外の端末（`not_manager` を含む）では受領か取り消しを待つ。 |
+| `exists` | 稼働中の `name` と `ref` を伝える。作業先で `mgr-hc` を実行すると開ける。 |
+
+## 操作の制約
+
+環境固有の書込み制限は、ファイルの権限上は書き込める場合も守り、委譲先にも伝える。
+
+端末の操作には `mgr-hc` だけを使う。space は隔離境界ではない。対象は自分が当該タスクで起動した端末、受領した一覧の端末、今回の転生元に限る。必ず記録した ref（`<address>@<created_ms>`）を渡す。名前は再利用される。名前や番号から ref を推測しない。
+
+本人確認はツールが行う。本人確認の拒否（`cause: identity`）や `not_manager` なら操作を止めてユーザーへ報告する。`not_manager` の `hint` はユーザーへの案内に使い、自分の判断で `adopt` を再実行しない。引き継ぎの申し出中（`offered`）は旧 manager の `spawn`、`send`、`close` が拒否される。転生の決着と失敗時の処理は [hc-reincarnation.md](hc-reincarnation.md) に従う。
+
+hc 内での稼働時間は `hc get "$HC_TERMINAL_ID" --json` の `foreground.pid` を使い、`ps -o lstart= -p <pid>` の起動時刻と現在時刻の差から求める。端末作成時刻 `created_ms` は使わない。
+
+manager 用ラベルがない場合は、普通のタブでの登録手順か、`mgr-hc` で開いたタブからの開始を案内する。
+
+## 名前と起動記録
+
+mgr が起動した端末では、1つの名前を、hc の端末名、タブの表示名、manager の発言、通知文、`chat.md`、`[mgr-push]` のすべてで使う。
+
+形式: `<役割の略称><番号>-<作業名>`（例: `spec1-herdr-core` → `fe2-herdr-core` → `rv3-herdr-core`）
+
+| 役割 | 略称 | 役割 | 略称 |
+| --- | --- | --- | --- |
+| `spec-analyst` | `spec` | `qa` | `qa` |
+| `developer-frontend` | `fe` | `llm-expert` | `llm` |
+| `developer-backend` | `be` | `researcher` | `rs` |
+| `developer-infra` | `inf` | `audio-expert` | `au` |
+| `designer` | `ds` | `manager` | `mgr`（番号なし） |
+| `reviewer` | `rv` | | |
+
+- **番号**: 役割、タスク、プロジェクトをまたぐ1本の通し番号。1から99まで進み、99の次は1に戻る。稼働中のペルソナの番号は飛ばすので、番号だけで1体に決まる。タスクが変わっても1に戻さない。`mgr-hc spawn` が決め、起動に失敗した番号は欠番にする。閉じた番号は一巡するまで使わない。ただし番号ファイルを失った場合は、この限りでない。
+- **作業名**: ユーザーが見て何の作業か分かる語を、タスクフォルダ名の説明部分から選ぶ。頭文字だけの略語、乱数、TASK 番号は使わない。同じタスクでは全員同じにし、同時に進む別タスクと重ねない。25文字以内。超える場合は manager が語の単位で短くする。
+- **文字**: 小文字英数とハイフン、全体で32文字以内。
+- **manager**: `mgr-<リポジトリ名>`、linked worktree では `mgr-<worktree名>`。英大文字を小文字にし、残る使えない文字は `-` に置き換える。別のリポジトリと重なる場合は space id の digest 先頭4文字を後ろに付け、後継もそれを保つ。後継は末尾に `-g2`、`-g3` と世代を付ける。長い場合は、digest と世代を残して前の部分を切り詰める。
+- **mgr-hc が作った space**: `<リポジトリ名>/<main|worktree名>`。`mgr-notify` のタイトルから `mgr: ` を除いた表記と同じにする。別の machine での表示名は最初の端末のフォルダ名になる。
+
+- 起動の記録: `起動: <名前>（<役割>、<CLI> / <モデル> / <effort>、<ref>）` を `chat.md` に1行残す。文章では名前、コマンドでは ref を使う。
+- 番号だけの指示: ユーザーが「3番」と言えば、その番号の稼働中のペルソナと解釈する。該当が無く、手元のタスク記録でも特定できなければ、ユーザーに確認する。manager からは番号だけでなく名前全体を書く。
+
+## 対応依頼と通知
+
+- 対応依頼: 冒頭に、どの space のどのタブか、何が起きているか、何をしてほしいかを書き、名前に役割の日本語を添える。
+  例: 「`mgr/main` の `rv3-herdr-core` タブ（レビュー担当、Codex）が、更新の選択画面で止まっています。タブを開いて選んでください。」
+  引き継ぎ後の旧 manager は `sync` を使えないため、[転生時の案内](hc-reincarnation.md) だけを行う。作業主体はタブを案内する直前に `mgr-hc sync` を実行し、`tab_named` が true なら結果の `space` と `tab` で案内し、false なら先にアプリを開くよう頼む。null なら実際の machine 名、名前、address と開き方を伝える。この Mac の端末なら Herdr を開くか `hc attach t7`、別の machine なら Herdr の該当 machine のタブか `hc attach <machine>/t7` を案内する（`<machine>` は実際の machine 名、t7 は対象の address に置換）。この会話で答えれば足りる場合は「ここで答えてください」と書く。複数あれば1件ずつ名前から始める。
+- 通知文: `<名前>: <してほしいこと>`。例: `mgr-notify --type confirmation --message "rv3-herdr-core: 更新画面の選択が必要"`。特定のペルソナに関わらない通知は作業名で始める。
+
+## モデル起動
+
+`concreteModel` と `effort` は設定から解決し、指定された値だけを agent argv に渡す。CLI の対応は次のとおりである。
+
+| キー            | claude-code     | codex                                |
+| --------------- | --------------- | ------------------------------------ |
+| `concreteModel` | `--model <値>`  | `-m <値>`                            |
+| `effort`        | `--effort <値>` | `-c 'model_reasoning_effort="<値>"'` |
+
+Codex のペルソナと後継 manager では、更新の選択画面で起動が止まるのを防ぐため、起動ごとに `-c check_for_update_on_startup=false` を付ける。永続設定は変えない。0.180.0 の[設定定義](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/config.schema.json)と[更新判定](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/updates.rs#L150-L158)に基づく。公式の無効化推奨は更新を集中管理する場合に限られ、実 CLI での抑止は未検証。時間切れなら選択を代行せずユーザーへ報告する。
+
+Codex の `-c` は非推奨。effort は引用符付きの TOML 文字列で渡す。廃止時は代替をユーザーに確認する。
+
+```sh
+mgr-hc spawn ROLE WORK --cwd DIR -- claude --model MODEL --effort EFFORT
+mgr-hc spawn ROLE WORK --cwd DIR -- codex --no-daemon -c check_for_update_on_startup=false -m MODEL -c 'model_reasoning_effort="EFFORT"'
+```
+
+ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名、DIR は担当の作業ディレクトリ。ラッパーを挟まない。起動前に [設定](../persona-llm-map.yaml) を読み、[manager.md](manager.md) に従い選ぶ。instance の指定を役割の設定より優先し、未指定のモデル・effort 引数は省く。選定理由と結果を記録し、返った `argv` を照合する。失敗や不一致なら送信も再起動もせず、判明した原因をユーザーに伝える。更新・信頼確認などの選択を代行しない。
+
+## 送信と回収
+
+依頼と成果物の保存先を `chat.md` に記録し、長文はファイルで回収する。相手に起動結果の名前を instance 名として伝える。
+
+1. `mgr-hc wait <ref>` で停止（`idle` / `done`）を待つ。`working` の相手には送らない。貼付けから Enter までの間に承認画面が開くと、Enter が承認になるため（herdr-core #564）。
+2. `mgr-hc read <ref>` で画面を見て、選択画面、案内、書きかけの文が無いことを確かめる。`idle` でも出ていることがある。CLI の自動提案は無視してよい。判別できなければ送らず、ユーザーへ報告する。
+3. `mgr-hc send <ref> --file <依頼ファイル>` または `mgr-hc send <ref> "<本文>"` を1回実行し、結果と `turn_before` を `chat.md` の依頼に添える。
+   - `started`: `mgr-hc wait <ref> --after <turn_before>` を、1体につき1つ、バックグラウンドで走らせる。
+   - `rejected`、`not_manager`: 送らずに停止し、ユーザーへ報告する。
+   - rc=2 は送信前の引数エラー。`--file` の読取可否、UTF-8、空の本文などを直して手順1へ戻る。
+   - `not_sent` は未送信。`cause: offered` なら [転生](hc-reincarnation.md) の決着まで送らない。`cause: check_failed` または `cause: starting`（起動中で hc が未入力を明示）は手順1から1回だけやり直し、続けばユーザーへ報告する。作業中なら手順1へ戻る。それ以外は送らずユーザーに報告する。
+   - `unknown`（送信実行後に開始を確認できない）は `delivery-unknown` とする。再送、キー入力、待機、close、置換、再起動をせず、画面の内容を添えてユーザーへ報告する。
+
+待機の `--timeout` は秒単位で、既定は無制限。送信後の待機が戻ったら `mgr-hc read <ref>` で確認する。`stopped` なら今回の依頼 ID に対応する `[mgr-push]` と成果物を照合する。それ以外や報告欠落は完了とせず、判別できた原因を報告する。`lost` は作業消失として扱う。`blocked` には代理応答、キー入力、close、再起動をしない。
+
+エージェントから送った本文は、相手側で `<hc from="…">…</hc>` に包まれ、slash command は動かない。`/mgr` などは起動時の引数で渡す。
+
+## 終了と入替え
+
+閉じる機会は次の3つに限る。未回収のペルソナと `delivery-unknown` は閉じない。
+
+| 機会 | 条件 |
+| --- | --- |
+| タスク終了時 | `auto` は [報告と終了](autonomy.md#報告と終了) に従う。介入時は `[mgr-push]` と成果物を回収済み。PR マージとローカル main 同期の後、ユーザーが完了を OK した。PR のない調査などでは、ユーザーの完了 OK だけでよい |
+| 作業の途中での入替え | `[mgr-push]` と成果物を回収済みで、タスクが切り替わったか、作業完了から60分経過した。完了 OK は待たない |
+| 転生時の旧 manager | [転生の終了条件](hc-reincarnation.md#旧-manager-の終了) |
+
+`mgr-hc close <ref>` を実行する。ツールは停止中の対象について端末の終了と、画面がある場合は pane の消失を確認してから端末記録を削除する。対象、結果、確認項目を `chat.md` に残し、`closed` だけを成功とする。
+
+- `rejected` の場合は `cause` を見る。`user_tab` なら閉じずにユーザーに任せる。`status` なら停止を待ち、条件を再確認してやり直す。`offered` なら [転生](hc-reincarnation.md) の決着まで閉じない。`identity`、`pane_count`、`check_failed` は操作を止めてユーザーに報告する。
+- `unverified` は再実行や強制終了をせずユーザーに報告する。

@@ -1,0 +1,4 @@
+interface:
+  display_name: "mgr"
+  short_description: "Start mgr manager workflow with herdr or hc"
+  default_prompt: "Use $mgr to start the mgr manager workflow for this repository."

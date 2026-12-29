@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""別の machine の通知、manager の停止、タブ名を1回同期する。"""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import select
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+MACHINE = os.getenv("MGR_RELAY_MACHINE", "").strip()
+NOTIFY = Path(__file__).resolve().with_name("mgr-notify")
+BASE = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local/state") / "mgr"
+TIMEOUT = 10
+LIMIT = 64 * 1024
+ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError,
+          AttributeError, RecursionError)
+
+
+def run(*args):
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          timeout=TIMEOUT, check=True).stdout
+
+
+def outbox():
+    # 書き戻し中は今回の読取りを見送り、通知済みの記録を保つ。
+    cmd = ["hc", "exec", "--on", MACHINE, "--", "python3", "-c", """
+import fcntl, os, sys
+with open(os.path.expanduser("~/.local/state/mgr/outbox.jsonl"), "rb") as out:
+    fcntl.flock(out, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    limit = int(sys.argv[1])
+    out.seek(max(0, os.fstat(out.fileno()).st_size - limit))
+    data = out.read(limit)
+sys.stdout.buffer.write(data)
+""", str(LIMIT)]
+    end = time.monotonic() + TIMEOUT
+    data = bytearray()
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            while len(data) < LIMIT:
+                if not select.select([proc.stdout], [], [], max(0, end - time.monotonic()))[0]:
+                    return None
+                chunk = os.read(proc.stdout.fileno(), LIMIT - len(data))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            # 上限ちょうどなら、次の1バイトを読まずにパイプの残量を調べる。
+            if len(data) == LIMIT:
+                if not select.select([proc.stdout], [], [], max(0, end - time.monotonic()))[0]:
+                    return None
+                pending = fcntl.ioctl(proc.stdout, termios.FIONREAD, struct.pack("i", 0))
+                if struct.unpack("i", pending)[0]:
+                    return None
+            if proc.wait(timeout=max(0, end - time.monotonic())) == 0:
+                return data.split(b"\n")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def clean(text):
+    return "".join(c for c in text if c.isprintable())[:200]
+
+
+def notify(kind, title, message, address):
+    args = [NOTIFY, "--type", kind, "--title", f"{MACHINE}: " + clean(title),
+            "--message", clean(message)]
+    if isinstance(address, str) and re.fullmatch(r"t[0-9a-z]+", address):
+        args.extend(["--terminal", MACHINE + "/" + address])
+    run(*args)
+
+
+def relay(state):
+    lines = outbox()
+    if lines is None:
+        return
+    previous = set(state.get("seen", []))
+    seen = set()
+    for line in lines:
+        try:
+            entry = json.loads(line)
+            key = entry["id"]
+            kind = entry["type"]
+            if (not isinstance(key, str) or not key or key in seen
+                    or kind not in ("completion", "confirmation")
+                    or not isinstance(entry["title"], str) or not isinstance(entry["message"], str)):
+                continue
+            if key not in previous:
+                notify(kind, entry["title"], entry["message"], entry.get("address"))
+            seen.add(key)
+        except ERRORS:
+            continue
+    state["seen"] = sorted(seen)
+
+
+def stops(state):
+    listing = json.loads(run("hc", "ls", "--label", "mgr.kind=manager", "--json"))
+    if not any(m["name"] == MACHINE and m["state"] == "connected" for m in listing["machines"]):
+        return
+    rows = listing["terminals"]
+    stopped = []
+    for row in rows:
+        address = row["address"]
+        status = row.get("status")
+        if not address.startswith(MACHINE + "/") or status not in ("blocked", "error"):
+            continue
+        if address not in state.get("stopped", []):
+            try:
+                notify("confirmation", row.get("name") or address, status, address.split("/", 1)[1])
+            except ERRORS:
+                continue
+        stopped.append(address)
+    state["stopped"] = stopped
+
+
+def rename():
+    spaces = json.loads(run("herdr-app", "ls"))["spaces"]
+    rows = json.loads(run("hc", "ls", "--json"))["terminals"]
+    names = {row["address"]: row.get("name") for row in rows
+             if row["address"].startswith(MACHINE + "/")}
+    prefix = MACHINE + "/"
+    for space in spaces:
+        if space.get("machine") != MACHINE:
+            continue
+        for tab in space["tabs"]:
+            if len(tab["terminals"]) != 1:
+                continue
+            address = tab["terminals"][0]["terminal"].removeprefix(prefix)
+            name = names.get(prefix + address)
+            tid = (tab.get("id") or "").removeprefix(prefix)
+            if name and tid.startswith("mgr-") and tid.endswith("." + name) and tab["name"] != name:
+                try:
+                    run("herdr-app", "do", "tab.rename", json.dumps(dict(id=prefix + tid, name=name)))
+                except ERRORS:
+                    continue
+
+
+def main():
+    if not MACHINE:
+        print("MGR_RELAY_MACHINE に中継元の machine 名を指定してください。", file=sys.stderr)
+        sys.exit(2)
+    path = BASE / "notify-relay.json"
+    try:
+        state = json.loads(path.read_text()) if path.exists() else {}
+    except ERRORS:
+        state = {}
+    for action in (relay, stops):
+        try:
+            previous = state.copy()
+            action(state)
+            if previous == state:
+                continue
+            BASE.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(state))
+        except ERRORS:
+            pass
+    try:
+        rename()
+    except ERRORS:
+        pass
+
+
+if __name__ == "__main__":
+    main()

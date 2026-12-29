@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: mgr-init [--dry-run] [-h|--help] [DIR]
+
+Create mgr_prompts/project-overlays/README.md at the Git worktree root.
+DIR defaults to the current directory. Existing files are never overwritten.
+--dry-run prints the intended action without creating files or directories.
+EOF
+}
+
+fail() {
+  printf 'mgr-init: %s\n' "$1" >&2
+  exit 1
+}
+
+dry_run=0
+target_dir=.
+has_dir=0
+end_options=0
+while [ "$#" -gt 0 ]; do
+  if [ "$end_options" -eq 0 ]; then
+    case "$1" in
+      -h|--help) usage; exit 0 ;;
+      --dry-run) dry_run=1; shift; continue ;;
+      --) end_options=1; shift; continue ;;
+      -*) printf 'mgr-init: unknown option: %s\n' "$1" >&2; exit 2 ;;
+    esac
+  fi
+  if [ "$has_dir" -eq 1 ]; then
+    printf 'mgr-init: expected at most one directory\n' >&2
+    exit 2
+  fi
+  target_dir="$1"
+  has_dir=1
+  shift
+done
+
+script_path="${BASH_SOURCE[0]}"
+while [ -L "$script_path" ]; do
+  script_dir="$(cd -P -- "$(dirname -- "$script_path")" && pwd)" \
+    || fail "cannot resolve script path: $script_path"
+  link_target="$(readlink "$script_path")" \
+    || fail "cannot read script symlink: $script_path"
+  case "$link_target" in
+    /*) script_path="$link_target" ;;
+    *) script_path="$script_dir/$link_target" ;;
+  esac
+done
+script_dir="$(cd -P -- "$(dirname -- "$script_path")" && pwd)" \
+  || fail "cannot resolve script path: $script_path"
+template="$script_dir/../skills/mgr/references/templates/project-overlays/README.md"
+[ -f "$template" ] && [ -r "$template" ] \
+  || fail "template not found or unreadable: $template"
+
+root="$(git -C "$target_dir" rev-parse --show-toplevel 2>/dev/null)" \
+  || fail "not a Git worktree: $target_dir"
+prompts_dir="$root/mgr_prompts"
+overlay_dir="$prompts_dir/project-overlays"
+destination="$overlay_dir/README.md"
+
+for path in "$prompts_dir" "$overlay_dir" "$destination"; do
+  [ ! -L "$path" ] || fail "refusing symbolic link: $path"
+done
+for path in "$prompts_dir" "$overlay_dir"; do
+  if [ -e "$path" ] && [ ! -d "$path" ]; then
+    fail "not a directory: $path"
+  fi
+done
+if [ -e "$destination" ]; then
+  [ -f "$destination" ] || fail "not a regular file: $destination"
+  printf 'skipped: %s\n' "$destination"
+elif [ "$dry_run" -eq 1 ]; then
+  printf 'would create: %s\n' "$destination"
+else
+  mkdir -p "$overlay_dir" || fail "cannot create directory: $overlay_dir"
+  (set -o noclobber; cat "$template" > "$destination") \
+    || fail "cannot create file: $destination"
+  printf 'created: %s\n' "$destination"
+fi
