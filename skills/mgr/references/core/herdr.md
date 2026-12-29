@@ -93,6 +93,8 @@ herdr agent wait <instance>
 
 llmによって完了状態が `idle` `done` と異なる場合があるが、通常はどちらも停止状態である。ペルソナが報告契約で出力する `[status:done]` は pane 出力の文字列であり`agent_status` の `done` とは別物。
 
+`agy` は `agent wait` が戻っても、残件表示や `Working...` がある間は数秒おきに `herdr agent read <instance> --source visible` で画面を読み直し、作業中の表示が消えてから停止と報告を確認する。
+
 停止を検知したら `herdr agent get` で状態を、`herdr agent read` で pane 出力を確認する。報告が欠けていれば完了とせず、判別できた原因をユーザーへ報告する。promptを送り直した時は、その都度待ちを張り直す。
 
 ### 各ペルソナの入力欄に文字列が入っている時
@@ -125,6 +127,11 @@ task記録に残した当該タスクの固定 instance 名とpane IDを特定�
 instance="<task chatに記録した固定instance名>"
 pane_id="pane-123456"
 herdr agent get "$instance"
+```
+
+`agy` はここで `herdr agent read "$instance" --source visible` を実行し、[送信時と同じ基準](#各ペルソナへのメッセージ送信)で画面でも停止を確認できた場合だけ閉じる。
+
+```bash
 herdr pane close "$pane_id"
 herdr pane list
 ```

@@ -655,12 +655,14 @@ class Space:
                 return 1, dict(result, result="exited")
             if status(t) in ("idle", "working", "done"):
                 return 0, result
-            # agy can briefly report an authentication block during startup.
             if result["status"] in ("blocked", "error"):
+                if os.path.basename(args.argv[0]) != "agy":
+                    return 1, result
+                # agy の同時起動では一時的な認証待ちが2秒を超えることがある。
                 now = time.monotonic()
                 if failure_since is None:
                     failure_since = now
-                elif now - failure_since >= 2:
+                elif now - failure_since >= 5:
                     return 1, result
             else:
                 failure_since = None

@@ -158,7 +158,8 @@ if cmd == "label":
     finish(t)
 if cmd == "get":
     if w.get("startup", {}).get(a):
-        t["status"] = {"state":w["startup"][a].pop(0)}
+        state = w["startup"][a].pop(0)
+        t["status"] = {"state":state} if state else None
     if w.get("offline") == a:
         fail("offline")
     finish(t)
@@ -213,7 +214,7 @@ class Commands(unittest.TestCase):
         self.cli = self.bin / "mgr-hc"
         # Compress only the long internal deadlines, never --timeout.
         self.cli.write_text((TOOLS / "mgr-hc").read_text().replace(
-            "READY, DECISION, UI = 60, 540, 10", "READY, DECISION, UI = 4, 4, 1.2"))
+            "READY, DECISION, UI = 60, 540, 10", "READY, DECISION, UI = 10, 4, 1.2"))
         self.cli.chmod(0o755)
         self.root = self.home / "project"
         self.root.mkdir()
@@ -1250,9 +1251,24 @@ print("@CLOSED" if starts and now - float(starts[-1]) < .7 else "開く")
             self.put(status={"state":state})
             started = time.monotonic()
             result = self.invoke(*spawn, rc=1)
-            self.assertGreaterEqual(time.monotonic() - started, 2)
+            self.assertGreaterEqual(time.monotonic() - started, 5)
             self.assertEqual(result["status"], state)
             self.assertNotEqual(result.get("result"), "timeout")
+
+    def test_agy_restart_grace_period(self):
+        self.boot()
+        # 200ms 間隔で計26回の停止を観測するが、途中で状態が消える。
+        blocked = ["blocked"] * 13
+        self.put(startup={"t2":["blocked", *blocked, None, *blocked, "idle"]})
+        result = self.invoke("spawn", "qa", "test", "--cwd", ".", "--", str(self.bin / "agy"))
+        self.assertEqual(result["status"], "idle")
+
+    def test_codex_blocked_immediately(self):
+        self.boot()
+        # 次のポーリングで idle になる前に blocked を返す。
+        self.put(startup={"t2":["blocked", "blocked", "idle"]})
+        self.assertEqual(self.spawn(rc=1)["status"], "blocked")
+        self.assertEqual(self.world()["startup"]["t2"], ["idle"])
 
     def test_20_agent_options(self):
         for cli, flags in (("claude",["--model","model","--effort","high"]),
