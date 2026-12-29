@@ -1,0 +1,228 @@
+"""Local hc identities, receiver leases, and supervisor observations."""
+import os
+from pathlib import Path
+import shlex
+
+import mgr_hc as hc
+from mgr_portfolio import STATE, age, digest, load, require, stamp, write
+from mgr_directives import ACTIVE
+
+CURRENT = STATE / "current.json"
+WAKE = "統括役からの受付再開の確認です。受付可能な場合だけ mgr-hc directive wait を再開してください。"
+
+
+def live(reference):
+    if not reference:
+        return None
+    require(hc.REF.fullmatch(reference), "identity")
+    try:
+        t = hc.get(reference.split("@")[0])
+    except hc.Failure as e:
+        if e.data.get("cause") == "not_found":
+            return None
+        raise
+    require(hc.ref(t) == reference, "identity")
+    return t if t["state"] == "live" else None
+
+
+def current():
+    return load(CURRENT, {}).get("ref")
+
+
+def verified(reference):
+    try:
+        registry = load(CURRENT)
+        refs = registry["refs"]
+        return (isinstance(refs, list) and all(hc.REF.fullmatch(r) for r in refs)
+                and registry["ref"] in refs and reference in refs)
+    except hc.ERRORS:
+        return False
+
+
+def supervisor():
+    t = live(current())
+    if t:
+        require((t.get("labels") or {}).get("mgr.kind") == "supervisor" and not t.get("parent"), "identity")
+    return None if t and hc.at_shell(t) else t
+
+
+def caller():
+    address = os.getenv("HC_TERMINAL_ID", "")
+    require(hc.LOCAL_ADDRESS.fullmatch(address) and not os.getenv("HERDR_PANE_ID"), "not_hc")
+    return hc.get(address)
+
+
+def authorize():
+    t = caller()
+    require(hc.ref(t) == current() and t["state"] == "live" and not t.get("parent")
+            and hc.inside(t.get("pid")) and not hc.at_shell(t)
+            and (t.get("labels") or {}).get("mgr.kind") == "supervisor", "not_supervisor")
+
+
+def adopt(root):
+    me = caller()
+    ref = hc.ref(me)
+    require(me["state"] == "live" and not me.get("parent") and not hc.at_shell(me)
+            and (me.get("labels") or {}).get("mgr.kind") in (None, "supervisor")
+            and hc.inside(me.get("pid")), "not_plain")
+    require(str(Path.cwd().resolve()) == root, "wrong_home")
+    require(current() == ref or not supervisor(), "exists")
+    registry = load(CURRENT, {})
+    refs = registry.get("refs", [])
+    require(isinstance(refs, list) and all(hc.REF.fullmatch(r) for r in refs), "bad_record")
+    for registered in (registry.get("ref"), ref):
+        if registered and registered not in refs:
+            require(hc.REF.fullmatch(registered), "bad_record")
+            refs.append(registered)
+    hc.hc("label", me["address"], "mgr.kind=supervisor")
+    checked = caller()
+    require(hc.ref(checked) == ref and checked["labels"].get("mgr.kind") == "supervisor", "identity")
+    write(CURRENT, dict(ref=ref, refs=refs))
+    return dict(ref=ref)
+
+
+def launch(root):
+    t = supervisor()
+    if t:
+        return dict(ref=hc.ref(t), address=t["address"])
+    settings = STATE / "claude-settings.json"
+    command = shlex.join(["python3", str(Path(__file__).resolve().with_name("mgr_usage.py"))])
+    write(settings, dict(statusLine=dict(type="command", command=command)))
+    return hc.request("hc", "run", "--bg", "--no-parent", "--cwd", root, "--json",
+                      "--name", "mgr-supervisor", "--", "claude", "--settings", str(settings),
+                      "/mgr-supervisor")
+
+
+def receiver(space):
+    return STATE / "receivers" / (space.sid + ".json")
+
+
+def fresh(lease, ref):
+    return bool(lease and ref and lease["ref"] == ref and not lease.get("stop")
+                and 0 <= age(lease["at"]) <= 90)
+
+
+def terminal_state(space):
+    members = space.members()
+    if not space.path.exists():
+        require(not members, "missing_record")
+        return None, False, [], 0
+    data = hc.record(space.path)
+    manager = live(data["manager_ref"])
+    if not manager:
+        return None, False, [], 0
+    require(space.owns(manager) and manager["labels"]["mgr.kind"] == "manager", "identity")
+    if hc.at_shell(manager):
+        return None, False, [], 0
+    handoff = (data.get("handoff") or {}).get("state") == "offered"
+    states = [hc.status(t) for t in members if t["labels"]["mgr.kind"] == "persona"
+              or hc.status(t) in ("blocked", "error")]
+    return manager, handoff, states, states.count("working")
+
+
+def classify(manager, offered, states, directives, receiving, stopped):
+    if not manager:
+        return "absent"
+    if offered:
+        return "handoff"
+    if {"blocked", "error"}.intersection([hc.status(manager), *states]):
+        return "attention"
+    if any(d["state"] == "question" for d in directives):
+        return "question"
+    if any(d["state"] in ACTIVE for d in directives):
+        return "in_progress"
+    if "working" in states:
+        return "busy"
+    if receiving:
+        return "ready"
+    return "lapsed" if stopped else "busy"
+
+
+def observation_path(space):
+    return STATE / "observations" / (space.sid + ".json")
+
+
+def wait_started(space):
+    path = observation_path(space)
+    data = load(path, {})
+    if data:
+        data.pop("sent", None)
+        data.update(signature=None, idle_at=None, read=None)
+        write(path, data)
+
+
+class Observation:
+    def __init__(self, space, items):
+        self.path = observation_path(space)
+        self.data = load(self.path, {})
+        self.manager = None
+        self.working = None
+        self.reference = None
+        self.can_wake = False
+        self.wake_failed = False
+        try:
+            t, offered, states, self.working = terminal_state(space)
+            self.manager = t
+            self.reference = hc.ref(t) if t else None
+            receiving = fresh(load(receiver(space)), self.reference)
+            signature = [self.reference, t["turn"], t.get("status_ms")] if t else None
+            if not t or hc.status(t) not in ("idle", "done") or receiving:
+                signature = None
+            if not signature or self.data.get("signature") != signature:
+                self.data.update(signature=signature, idle_at=stamp() if signature else None, read=None)
+            stopped = signature is not None and age(self.data["idle_at"]) >= 120
+            state = classify(t, offered, states, items, receiving, stopped)
+            answered = any(q["answer"] and not q.get("delivered") for d in items
+                           if d["state"] in ("accepted", "pr") for q in d["questions"])
+            eligible = stopped and not self.working and (
+                state == "lapsed" or (state == "in_progress" and answered))
+            self.wake_failed = eligible and self.data.get("sent") == self.reference
+            self.can_wake = eligible and not self.wake_failed
+        except hc.ERRORS:
+            state = "unknown"
+            self.data.update(signature=None, read=None)
+        if self.data.get("state") != state or self.data.get("manager") != self.reference:
+            self.data.update(state=state, since=stamp(), manager=self.reference)
+        self.state = state
+        write(self.path, self.data)
+
+    def screen(self):
+        require(self.manager and self.state != "unknown", "not_available")
+        t = self.manager
+        result = hc.execute("hc", "read", t["address"])
+        require(not result.returncode, "read_failed")
+        screen = result.stdout.decode()
+        token = [self.data.get("signature"), digest(screen)]
+        return screen, token
+
+    def read(self):
+        screen, token = self.screen()
+        self.data["read"] = token if self.can_wake else None
+        write(self.path, self.data)
+        return dict(ref=self.reference, turn=self.manager["turn"], screen=screen)
+
+    def wake(self, turn):
+        require(self.can_wake and turn == self.manager["turn"], "not_lapsed")
+        require(self.data.get("read") == self.screen()[1], "screen_changed")
+        t = live(self.reference)
+        require(t and not hc.at_shell(t) and t["turn"] == turn and hc.status(t) in ("idle", "done")
+                and t.get("status_ms") == self.manager.get("status_ms")
+                and t.get("labels") == self.manager.get("labels"), "changed")
+        self.data.update(sent=self.reference, read=None)
+        write(self.path, self.data)
+        try:
+            return hc.send(t, WAKE)
+        except hc.Failure as exc:
+            if exc.data["result"] in ("not_sent", "rejected"):
+                self.data.pop("sent")
+                write(self.path, self.data)
+            raise
+
+
+def start(space):
+    with hc.common_lock():
+        name = space.next_name(space.managers())
+        t = space.launch(name, "manager", space.root, ["claude", "/mgr"])
+        hc.save(space.path, dict(manager_ref=hc.ref(t)))
+    return dict(ref=hc.ref(t))
+

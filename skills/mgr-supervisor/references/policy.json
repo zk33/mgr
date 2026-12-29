@@ -1,0 +1,7 @@
+{
+  "supervisor_answers": ["spec_choice", "rare_case", "repeated_failure", "pending_issue"],
+  "report_hours": 24,
+  "expire_minutes": 10,
+  "unattended_minutes": 10,
+  "pr_poll_minutes": 10
+}

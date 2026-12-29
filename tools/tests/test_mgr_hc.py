@@ -205,7 +205,8 @@ class Commands(unittest.TestCase):
         self.bin.mkdir()
         self.env = dict(HOME=str(self.home), XDG_STATE_HOME=str(self.home / "state"),
                         PATH=f"{self.bin}:/usr/bin:/bin", HC_SESSION="unit", TEST_PID=str(os.getpid()),
-                        MGR_NOTIFY_DRYRUN="1", GIT_CONFIG_NOSYSTEM="1")
+                        MGR_NOTIFY_DRYRUN="1", GIT_CONFIG_NOSYSTEM="1",
+                        GIT_CEILING_DIRECTORIES=str(self.home.parent))
         (self.bin / "python3").symlink_to(sys.executable)
         for tool in ("launchctl", "hc", "herdr-app", "open", "alerter", "osascript", "zed", "claude", "codex", "agy"):
             p = self.bin / tool
@@ -213,7 +214,8 @@ class Commands(unittest.TestCase):
             p.chmod(0o755)
         self.cli = self.bin / "mgr-hc"
         # Compress only the long internal deadlines, never --timeout.
-        self.cli.write_text((TOOLS / "mgr-hc").read_text().replace(
+        self.cli.write_text((TOOLS / "mgr-hc").read_text())
+        (self.bin / "mgr_hc.py").write_text((TOOLS / "mgr_hc.py").read_text().replace(
             "READY, DECISION, UI = 60, 540, 10", "READY, DECISION, UI = 10, 4, 1.2"))
         self.cli.chmod(0o755)
         self.root = self.home / "project"

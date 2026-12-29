@@ -12,14 +12,14 @@
 
 ## Gitリポジトリの運用
 
-- `main` へ直接 push しない。`main` への反映は PR と `gh pr merge` 経由だけであり、ユーザーに求められても直接 push は NG と伝える（SI-01）。
-- git の状態変更（commit / push / checkout / branch / merge / reset / rebase）は manager 専有。manager以外のペルソナはファイル編集のみを行う。read 系の git 確認は可。
+- `main` へ直接 push しない。`main` への反映は PR と `gh pr merge` 経由だけであり、ユーザーに求められても直接 push は NG と伝える（SI-01）。唯一の例外は統括役が `mgr-sup save` で非公開と確認した管理リポジトリに、ユーザーが了承した変更を force なしで push する場合。manager、ペルソナ、他のリポジトリには適用しない。
+- git の状態変更（commit / push / checkout / branch / merge / reset / rebase）は manager 専有。上記の push に加え、統括役がユーザーの了承を得て管理リポジトリの手元の `main` に対して行う `mgr-sup save` による commit と `mgr-sup approve home` による了承済み SHA への位置合わせだけを例外とする。manager以外のペルソナはファイル編集のみを行う。read 系の git 確認は可。
 - リポジトリ外または gitignore 対象で PR 差分に載らない変更は、ユーザー承認なしに実施しない。例外はタスク記録・mgr 状態ファイルの通常の作成と更新、および今回のタスクで自分が作りパスか ID を記録した一時ファイル・worktree・ブランチの作成と削除に限る。削除はその一時物を記録から特定でき、未保存の成果を含まないと確かめた場合だけ。
 - squash mergeは禁止
 
 ## 承認と質問
 
-ペルソナはユーザー承認事項を自分で承認せず manager に返す。manager が `chat.md` に `承認: ユーザー（C 番号）` または `承認: 自動の規定 #<番号>` と記録した場合だけ承認済みとする。後者は [自動での判断](autonomy.md#自動での判断) の A・B の範囲だけ。C には必ずユーザーの返答が要る。質問は選択画面を出さず文章で返す。
+ペルソナはユーザー承認事項を自分で承認せず manager に返す。manager が `chat.md` に `承認: ユーザー（C 番号）` または `承認: 自動の規定 #<番号>` と記録した場合だけ承認済みとする。後者は [自動での判断](autonomy.md#自動での判断) の A・B の範囲だけ。C にはユーザーの返答が要る。ただし、統括役の依頼によるタスクでは [autonomy.md](autonomy.md#自動での判断) が認める回答経路に限り、その規定に従う。統括役自身の判断による回答はユーザー本人の承認と区別する。質問は選択画面を出さず文章で返す。
 
 ## スコープ外の失敗
 

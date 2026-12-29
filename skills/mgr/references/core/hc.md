@@ -115,3 +115,13 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 - `rejected` の場合は `cause` を見る。`user_tab` なら閉じずにユーザーに任せる。`status` なら停止を待ち、条件を再確認してやり直す。`offered` なら [転生](hc-reincarnation.md) の決着まで閉じない。`identity`、`pane_count`、`check_failed` は操作を止めてユーザーに報告する。
 - `unverified` は再実行や強制終了をせずユーザーに報告する。
+
+## 統括役との受付と回答
+
+[対象の manager](manager.md#統括役からの依頼) 本人だけが自分の root で使う。以下のコマンドには `mgr-hc directive` を付ける。`list` の `directives` と `show <ID>` で状態を復元する。本人確認が取れなければ進めない。
+
+- `wait` はバックグラウンドで1つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`pr`（merged / closed）は `show <ID>` で照合して処理する。`unattended` は未回答を確認して直接通知する。通知は重複させない。`stop` による `stopped` では受領処理をしない。
+- `update <ID> --state accepted --task <タスク名>` か、受領を断るなら `declined --note <理由>`。以後は失敗時に `failed --note <理由>`、完了時に `done --note <結果1行と証拠の場所>`。これらの failed・done と下の pr には B の判断を `--decisions` に添える（各件の JSON は `what`、`why`、`impact`、`revert` を埋める）。
+- ユーザーのマージ待ちは `update <ID> --state pr --pr <URL> --sha <head SHA>` でマージ確認も置く。本番 deploy が伴えば明記する。別の質問を重ねない。manager が合格後そのままマージする場合は pr にしない。
+- [場面の表](autonomy.md#自動での判断)に従い `ask <ID> --scene <キー> --file <質問>` に背景・選択肢・推奨を書く。操作承認は1件に絞り版や SHA まで指定する（`must_stop` は `--target` 必須）。質問と回答による状態変更はツールに任せ、`wait` で待つ。
+- このタブでの明確な返答は `answer <質問ID> --file <JSON>` に `text` と `quote`（本人の原文）を入れて記録する。先着の回答だけを採り、競合時はこのタブの本人の指示を優先する。中継は回答者・質問・対象を照合し、範囲外、曖昧、対象変更なら進めず聞き直す。

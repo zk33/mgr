@@ -23,6 +23,8 @@
 
 ユーザーとの対話は manager が担う。他のペルソナは manager またはタスクの `chat.md` に記録された依頼の範囲で作業する。Git の状態変更と `status.txt` の更新は manager のみが行う。制約と報告契約は [rules.md](../skills/mgr/references/core/rules.md) に従う。
 
+複数のリポジトリを横断して進めるときは、manager の上に統括役を置ける。統括役は各 manager に依頼を出すだけで、対象リポジトリのコード、Git、タスク記録は変更しない。使い方は[統括役](supervisor.md)を参照する。
+
 ## タスクと記録
 
 タスクは `tasks/TASK-YYYYMMDD-連番-短い説明/` に置く。必須ファイルは次の4つで、manager が skill 同梱の [タスクテンプレート](../skills/mgr/references/templates/tasks/) を使って作成する。テンプレート本文はこの文書に複製しない。
