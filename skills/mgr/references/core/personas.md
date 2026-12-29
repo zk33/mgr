@@ -47,8 +47,8 @@
 `developer-infra` ： インフラ実装
 `audio-expert` ： 音声の生成・加工・分析と関連処理の実装
 
-`technical-writer` ： 確定した内容をもとに、人と AI が使う解説・手順書・リファレンスを執筆・編集する。
-仕様策定は `spec-analyst`、情報設計は `designer`、調査とその報告は `researcher`、プロンプト・AI ガイダンスは `llm-expert` が担う。
+`technical-writer` ： 確定した内容をもとに、解説や手順書などの文書の章立て・執筆・編集を担う。
+仕様策定は `spec-analyst`、画面やサイトの情報設計は `designer`、調査とその報告は `researcher`、AI の行動を指示する文書（プロンプト、`AGENTS.md`、`SKILL.md` など）は `llm-expert` が担う。
 
 ### レビュー・QA
 
