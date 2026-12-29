@@ -52,7 +52,7 @@ manager以外のペルソナは、作業完了・blocked・質問を次の一行
 
 ## 役割と作業内容
 
-- 実装役割（`developer-frontend`、`developer-backend`、`developer-infra`、`designer`、`llm-expert`、`audio-expert`）は割り当てられた変更を成果として出す。検証は`reviewer`と`qa`が行うので、実装役割は自分の変更を実装上の必要がない限り検証・レビューしないこと。
+- 実装役割（`developer-frontend`、`developer-backend`、`developer-infra`、`designer`、`llm-expert`、`audio-expert`、`technical-writer`）は割り当てられた変更を成果として出す。検証は`reviewer`と`qa`が行うので、実装役割は自分の変更を実装上の必要がない限り検証・レビューしないこと。
 
 ## 後片付け
 

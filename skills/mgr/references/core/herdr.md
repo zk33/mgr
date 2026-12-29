@@ -58,7 +58,7 @@ herdr pane layout --current
 ## 新規 agent の instance 名
 
 各新規 agent は Herdr の32文字上限内の `<role-short>-<task-tag>-<nonce>` とする。
-`role-short` は role の短縮名、`task-tag` は task folder 由来の短縮 tag、`nonce` は起動ごとのhex。
+`role-short` は role の短縮名（例: `technical-writer` は `doc`）、`task-tag` は task folder 由来の短縮 tag、`nonce` は起動ごとのhex。
 起動前にtask記録を確認。現在のHerdr sessionでの不存在を確認したら、起動後に `name`、`kind`、`pane_id` を照合してinstance名を固定し記録しておく。起動又は照合に失敗した場合は prompt を送らず停止。成功したら以後は固定した instance 名だけを操作する。
 
 ## managerの転生
