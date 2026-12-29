@@ -67,13 +67,15 @@ herdr pane layout --current
 
 ## 各ペルソナへのメッセージ送信
 
-pane 送信は identity / authorization → payload freeze → `herdr agent prompt` 1回 → post-send 観測の順にする。target は固定した instance 名だけを使う。`delivery-unknown` を retry / Enter / clear / raw keys / close / replacement / restart で回復しない。ただし、下の承認済み `agent_prompt_stalled` の一回送信は例外とする。
+pane 送信は identity / authorization → payload freeze → 画面確認 → `herdr agent prompt` 1回 → 作業開始の確認の順にする。target は固定した instance 名だけを使う。`delivery-unknown` を retry / Enter / clear / raw keys / close / replacement / restart で回復しない。ただし、下の承認済み `agent_prompt_stalled` の一回送信は例外とする。
+
+送信直前に毎回 `herdr agent read <instance> --source visible` で画面を読む。信頼・更新・許可などの選択画面が出ているか、画面を判別できない場合は、送信も選択の代行もせずユーザーに知らせる。
 
 ```bash
 herdr agent prompt <instance> "<request>" --wait --until working --timeout 15000
 ```
 
-`--wait`なしの成功は送信受付で、処理開始や完了の証明ではない。`--wait`付きは送信後のactivityを確認して指定状態を待つ。既に`working`のagentではworking一致が追加指示の消費を証明しないため、追加指示は`--wait`を付けず1回送り、`agent get/read`で状態とpayloadを確認する。`agent_blocked`は対話入力が必要な状態での拒否なので、再送やEnterで回復せずmanagerへ報告する。
+送信後は `--wait --until working` で作業開始を確認する。既に `working` なら追加指示は `--wait` なしで1回送り、`agent get/read` で状態と今回の指示に応じた動きを確認する。送信受付や依頼文の表示だけでは開始とみなさない。`agent_blocked`は対話入力が必要な状態での拒否なので、再送やEnterで回復せずmanagerへ報告する。
 
 **送信後は作業の終了を監視する【重要】**
 作業終了（停止）の監視は下記コマンドで行い、作業完了を素早くキャッチして次の作業を進める。
@@ -99,7 +101,7 @@ managerが各ペルソナへメッセージ送信する際、送信先入力欄�
 ### メッセージ送信に失敗したとき
 
 `herdr agent prompt` が `agent_prompt_stalled` を返して失敗した場合は、`herdr agent send-keys <固定instance名> Enter` を1度送る。
-送信してよいのは、Enter前に2回の `herdr agent get` を行いその2回の `name`、`pane_id`、状態、`state_change_seq` が一致した時。
+送信してよいのは、Enter前に2回の `herdr agent get` を行いその2回の `name`、`pane_id`、状態、`state_change_seq` が一致し、Enter直前の画面確認で選択画面がないと確認できた時。
 不一致、観測不能、又は承認不足で実行できない場合、pane起動直後なら一度restartを試みる。それ以外の場合は停止し、再送、追加 Enter、restart はしない。
 失敗したがEnter送信ができない、もしくはEnter送信後もペルソナの作業が進まない様子が観測された場合は速やかにユーザに通知を送り、報告する。
 
