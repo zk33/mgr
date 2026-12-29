@@ -27,6 +27,7 @@ ROLES = {
     "spec-analyst": "spec", "developer-frontend": "fe", "developer-backend": "be",
     "developer-infra": "inf", "designer": "ds", "reviewer": "rv", "qa": "qa",
     "llm-expert": "llm", "researcher": "rs", "audio-expert": "au",
+    "technical-writer": "doc",
 }
 BASE = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local/state") / "mgr"
 NUMBER = BASE / "persona-number"

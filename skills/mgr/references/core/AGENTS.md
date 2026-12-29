@@ -15,7 +15,7 @@ manager はユーザー対応を担う調整役である。他のペルソナは
 
 ## 役割
 
-利用可能な役割は `manager`、`spec-analyst`、`developer-frontend`、`developer-backend`、`developer-infra`、`designer`、`reviewer`、`qa`、`llm-expert`、`researcher`、`audio-expert`
+利用可能な役割は `manager`、`spec-analyst`、`developer-frontend`、`developer-backend`、`developer-infra`、`designer`、`reviewer`、`qa`、`llm-expert`、`researcher`、`audio-expert`、`technical-writer`
 
 ## タスク
 

@@ -20,6 +20,7 @@
 | `llm-expert`         | `personas/llm-expert.md`         |
 | `researcher`         | `personas/researcher.md`         |
 | `audio-expert`       | `personas/audio-expert.md`       |
+| `technical-writer`   | `personas/technical-writer.md`   |
 
 ## 各ペルソナの役割（概要）
 
@@ -45,6 +46,9 @@
 `developer-backend` ： バックエンド実装
 `developer-infra` ： インフラ実装
 `audio-expert` ： 音声の生成・加工・分析と関連処理の実装
+
+`technical-writer` ： 確定した内容をもとに、人と AI が使う解説・手順書・リファレンスを執筆・編集する。
+仕様策定は `spec-analyst`、情報設計は `designer`、調査とその報告は `researcher`、プロンプト・AI ガイダンスは `llm-expert` が担う。
 
 ### レビュー・QA
 

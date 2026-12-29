@@ -553,6 +553,11 @@ class Commands(unittest.TestCase):
             self.assertEqual(t["labels"], {"mgr.kind":kind, "mgr.root":str(self.root),
                              "mgr.space":self.sid, "herdr.space":self.sid, "herdr.tab":self.sid+"."+t["name"]})
 
+    def test_technical_writer_spawn(self):
+        self.boot()
+        self.assertEqual(self.spawn("technical-writer", "guide")["name"], "doc1-guide")
+        self.assertEqual(self.spawn("qa", "guide")["name"], "qa2-guide")
+
     def test_02_arguments(self):
         self.boot()
         for role, work, cli in (("manager","job","claude"), ("bad","job","claude"),

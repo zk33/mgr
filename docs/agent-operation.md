@@ -4,7 +4,7 @@
 
 ## エージェント構成
 
-役割は次の11種。責務・成果物は [personas.md](../skills/mgr/references/core/personas.md) と各役割ファイルを参照する。
+役割は次の12種。責務・成果物は [personas.md](../skills/mgr/references/core/personas.md) と各役割ファイルを参照する。
 
 | 役割 | 主な担当 |
 | --- | --- |
@@ -19,6 +19,7 @@
 | `llm-expert` | プロンプト・AI ガイダンスの改善 |
 | `researcher` | 文献・データの調査、仮説の検討、根拠と限界の整理 |
 | `audio-expert` | 音声の生成・加工・分析と関連処理の実装 |
+| `technical-writer` | 確定した内容に基づく解説・手順書・リファレンスの執筆と編集 |
 
 ユーザーとの対話は manager が担う。他のペルソナは manager またはタスクの `chat.md` に記録された依頼の範囲で作業する。Git の状態変更と `status.txt` の更新は manager のみが行う。制約と報告契約は [rules.md](../skills/mgr/references/core/rules.md) に従う。
 
