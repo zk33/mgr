@@ -123,15 +123,12 @@ managerが各ペルソナへメッセージ送信する際、送信先入力欄�
 
 task記録に残した当該タスクの固定 instance 名とpane IDを特定し、task chatで確認した実値を変数へ代入して次の順に実施する。以下の代入値はBash構文の例であり、実行時は当該タスクの記録済み値を使う。
 
+`agy` は`herdr agent get` の後、`herdr pane close` の直前に `herdr agent read "$instance" --source visible` を実行し、[送信時と同じ基準](#各ペルソナへのメッセージ送信)で画面でも停止を確認できた場合だけ閉じる。
+
 ```bash
 instance="<task chatに記録した固定instance名>"
 pane_id="pane-123456"
 herdr agent get "$instance"
-```
-
-`agy` はここで `herdr agent read "$instance" --source visible` を実行し、[送信時と同じ基準](#各ペルソナへのメッセージ送信)で画面でも停止を確認できた場合だけ閉じる。
-
-```bash
 herdr pane close "$pane_id"
 herdr pane list
 ```
