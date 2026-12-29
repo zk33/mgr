@@ -1,5 +1,12 @@
 # 端末の互換性
 
+## Antigravity CLI
+
+任意の担当用 CLI として `agy` 1.6.4（Gemini Carbon、low、自動更新無効）を確認した。
+
+- [hc 0.1.23](../skills/mgr/references/core/hc.md#モデル起動) では利用できる。`mgr-hc spawn` は `blocked` / `error` を検出すると、`agy` では5秒続いた時点で、`claude` と `codex` では直ちに rc=1 を返す。`handoff start` は `agy` 非対応。
+- [旧 herdr 0.9.5](../skills/mgr/references/core/herdr.md) では送信・終了前の画面確認が条件。ファイル作成の許可待ちやバックグラウンド作業中でも `idle` / `done` と出ることがある。
+
 ## 旧 herdr 0.9.5
 
 ### 導入と更新

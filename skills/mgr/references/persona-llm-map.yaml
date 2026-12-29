@@ -1,7 +1,7 @@
 # ペルソナ別 LLM ルーティング。
 #
 # 単一指定（既定）:
-#   `model:` に claude-code / codex を書く。`inheritFromRuntime: true`・空設定・
+#   `model:` に claude-code / codex / agy を書く。`inheritFromRuntime: true`・空設定・
 #   未定義はマネージャー実行環境の type を継承する。この既存挙動は不変。
 #
 # 複数指定（現行の core 設定では spec-analyst / reviewer / researcher が該当。ユーザー設定時だけ。既定は単一）:
@@ -26,6 +26,9 @@
 # モデル / effort（任意・開集合。省略時は各エージェント既定にフォールバック＝後方互換）:
 #   種別（`model:`）に加えて、任意で具体モデルと reasoning レベルを指定できる。
 #   どちらも任意で、新フィールドなしの現行設定は従来どおり解決する（後方互換）。
+#
+#   agy は `agy models` の ID から末尾の effort を分けて両方指定する。
+#   例: gemini-4-carbon-medium → concreteModel: gemini-4-carbon（--model）、effort: medium（--effort）。
 #
 #   `concreteModel:` 具体モデルを CLI へそのまま渡す（開集合・任意文字列を pass-through）。
 #     alias でも full id でもよい（例: opus / claude-fable-5 / gpt-5.6-terra）。

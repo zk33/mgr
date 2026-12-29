@@ -65,16 +65,19 @@ mgr が起動した端末では、1つの名前を、hc の端末名、タブの
 
 `concreteModel` と `effort` は設定から解決し、指定された値だけを agent argv に渡す。CLI の対応は次のとおりである。
 
-| キー            | claude-code     | codex                                |
-| --------------- | --------------- | ------------------------------------ |
-| `concreteModel` | `--model <値>`  | `-m <値>`                            |
-| `effort`        | `--effort <値>` | `-c 'model_reasoning_effort="<値>"'` |
+| キー            | claude-code     | codex                                | agy             |
+| --------------- | --------------- | ------------------------------------ | --------------- |
+| `concreteModel` | `--model <値>`  | `-m <値>`                            | `--model <値>`  |
+| `effort`        | `--effort <値>` | `-c 'model_reasoning_effort="<値>"'` | `--effort <値>` |
+
+`agy` は起動前に `agy models` の一覧に `<concreteModel>-<effort>` があることを確認し、起動後は画面冒頭のモデル名と effort を照合する。`idle` でもモデル名がまだ出ていなければ、数秒待って `mgr-hc read <ref>` で読み直す。一覧にない、表示が違う、または確認できない場合は送信せずユーザーに知らせる。信頼画面で止まったら、その担当のタブをユーザーに案内し、そこで判断してもらう。代理応答や `--settings` による信頼の指定はしない。
 
 Codex のペルソナと後継 manager では、更新の選択画面で起動が止まるのを防ぐため、起動ごとに `-c check_for_update_on_startup=false` を付ける。永続設定は変えない。0.180.0 の[設定定義](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/config.schema.json)と[更新判定](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/updates.rs#L150-L158)に基づく。公式の無効化推奨は更新を集中管理する場合に限られ、実 CLI での抑止は未検証。時間切れなら選択を代行せずユーザーへ報告する。
 
 Codex の `-c` は非推奨。effort は引用符付きの TOML 文字列で渡す。廃止時は代替をユーザーに確認する。
 
 ```sh
+mgr-hc spawn ROLE WORK --cwd DIR -- agy --model gemini-4-carbon --effort medium
 mgr-hc spawn ROLE WORK --cwd DIR -- claude --model MODEL --effort EFFORT
 mgr-hc spawn ROLE WORK --cwd DIR -- codex --no-daemon -c check_for_update_on_startup=false -m MODEL -c 'model_reasoning_effort="EFFORT"'
 ```
