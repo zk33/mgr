@@ -641,6 +641,7 @@ class Space:
                 t = self.launch(name, "persona", args.cwd, args.argv)
         _, results, _ = self.sync([t])
         end = time.monotonic() + READY
+        failure_since = None
         result = dict(results[0], argv=t["argv"], status=None)
         while True:
             try:
@@ -654,8 +655,15 @@ class Space:
                 return 1, dict(result, result="exited")
             if status(t) in ("idle", "working", "done"):
                 return 0, result
-            if status(t) in ("blocked", "error"):
-                return 1, result
+            # agy can briefly report an authentication block during startup.
+            if result["status"] in ("blocked", "error"):
+                now = time.monotonic()
+                if failure_since is None:
+                    failure_since = now
+                elif now - failure_since >= 2:
+                    return 1, result
+            else:
+                failure_since = None
             if time.monotonic() >= end:
                 return 1, dict(result, result="timeout")
             time.sleep(min(.2, max(0, end - time.monotonic())))
@@ -860,8 +868,9 @@ def parse(argv):
     if launch:
         cli = os.path.basename(command[0]) if command else ""
         options = command[1:command.index("--")] if "--" in command else command[1:]
-        if cli not in ("claude", "codex") or (cli == "codex" and "--no-daemon" not in options):
-            parser.error("expected claude or codex --no-daemon")
+        allowed = ("claude", "codex", "agy") if args.op == "spawn" else ("claude", "codex")
+        if cli not in allowed or (cli == "codex" and "--no-daemon" not in options):
+            parser.error("expected claude or codex --no-daemon" + (" or agy" if args.op == "spawn" else ""))
         if args.op == "spawn" and (len(args.work) > 25 or not re.fullmatch(
                 r"[a-z0-9]+(?:-[a-z0-9]+)*", args.work) or re.match(r"task-[0-9]", args.work)):
             parser.error("invalid work name")

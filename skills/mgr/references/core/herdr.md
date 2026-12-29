@@ -69,6 +69,8 @@ herdr pane layout --current
 
 pane 送信は identity / authorization → payload freeze → 画面確認 → `herdr agent prompt` 1回 → 作業開始の確認の順にする。target は固定した instance 名だけを使う。`delivery-unknown` を retry / Enter / clear / raw keys / close / replacement / restart で回復しない。ただし、下の承認済み `agent_prompt_stalled` の一回送信は例外とする。
 
+`agy` は `idle` / `done` でも、送信・close の直前に毎回画面を読むまで停止とみなさない。`Allow creation of this file?` などの選択画面は `blocked`、下端の `1 task(s)` などの残件表示は `working` と扱う。どちらの場合も、画面を判別できない場合も、送信・close しない。
+
 送信直前に毎回 `herdr agent read <instance> --source visible` で画面を読む。信頼・更新・許可などの選択画面が出ている場合、または画面を判別できない場合は、送信も選択の代行もせずユーザーに知らせる。
 
 ```bash
@@ -89,7 +91,7 @@ herdr agent wait <instance>
 
 監視コマンドは作業をブロックしないようバックグラウンドで投げる。`nohup ... &` 等で包まず直接バックグラウンドで走らせる。
 
-llmによって完了状態が `idle` `done` と異なる場合があるが、どちらも正常な停止状態である。ペルソナが報告契約で出力する `[status:done]` は pane 出力の文字列であり`agent_status` の `done` とは別物。
+llmによって完了状態が `idle` `done` と異なる場合があるが、通常はどちらも停止状態である。ペルソナが報告契約で出力する `[status:done]` は pane 出力の文字列であり`agent_status` の `done` とは別物。
 
 停止を検知したら `herdr agent get` で状態を、`herdr agent read` で pane 出力を確認する。報告が欠けていれば完了とせず、判別できた原因をユーザーへ報告する。promptを送り直した時は、その都度待ちを張り直す。
 
@@ -133,9 +135,11 @@ herdr pane list
 
 `concreteModel` と `effort` は設定から解決し、指定された値だけを agent argv に渡す。CLI の対応は次のとおりである。
 
-| キー            | claude-code     | codex                                |
-| --------------- | --------------- | ------------------------------------ |
-| `concreteModel` | `--model <値>`  | `-m <値>`                            |
-| `effort`        | `--effort <値>` | `-c 'model_reasoning_effort="<値>"'` |
+| キー            | claude-code     | codex                                | agy             |
+| --------------- | --------------- | ------------------------------------ | --------------- |
+| `concreteModel` | `--model <値>`  | `-m <値>`                            | `--model <値>`  |
+| `effort`        | `--effort <値>` | `-c 'model_reasoning_effort="<値>"'` | `--effort <値>` |
+
+`agy`（`--kind agy`）は起動前に `agy models` の一覧に `<concreteModel>-<effort>` があることを確認し、起動後は画面冒頭のモデル名と effort を照合する。一覧にない、表示が違う、または確認できない場合は送信せずユーザーに知らせる。信頼画面には答えず、ユーザーにそのリポジトリで `agy` を開いて判断してもらう。`--settings` で信頼済みにしない。
 
 `effort` の codex 指定は TOML 文字列なのでクォート必須である。利用不能な起動は事実として記録し、送信済みの `delivery-unknown` を代替起動で覆い隠さない。

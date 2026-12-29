@@ -157,6 +157,8 @@ if cmd == "label":
     t["labels"].update(dict(x.split("=", 1) for x in args[2:] if x != "--json"))
     finish(t)
 if cmd == "get":
+    if w.get("startup", {}).get(a):
+        t["status"] = {"state":w["startup"][a].pop(0)}
     if w.get("offline") == a:
         fail("offline")
     finish(t)
@@ -204,14 +206,14 @@ class Commands(unittest.TestCase):
                         PATH=f"{self.bin}:/usr/bin:/bin", HC_SESSION="unit", TEST_PID=str(os.getpid()),
                         MGR_NOTIFY_DRYRUN="1", GIT_CONFIG_NOSYSTEM="1")
         (self.bin / "python3").symlink_to(sys.executable)
-        for tool in ("launchctl", "hc", "herdr-app", "open", "alerter", "osascript", "zed", "claude", "codex"):
+        for tool in ("launchctl", "hc", "herdr-app", "open", "alerter", "osascript", "zed", "claude", "codex", "agy"):
             p = self.bin / tool
             p.write_text(FAKE)
             p.chmod(0o755)
         self.cli = self.bin / "mgr-hc"
         # Compress only the long internal deadlines, never --timeout.
         self.cli.write_text((TOOLS / "mgr-hc").read_text().replace(
-            "READY, DECISION, UI = 60, 540, 10", "READY, DECISION, UI = 1, 4, 1.2"))
+            "READY, DECISION, UI = 60, 540, 10", "READY, DECISION, UI = 4, 4, 1.2"))
         self.cli.chmod(0o755)
         self.root = self.home / "project"
         self.root.mkdir()
@@ -1234,8 +1236,27 @@ print("@CLOSED" if starts and now - float(starts[-1]) < .7 else "開く")
                 stdout, stderr = proc.communicate(timeout=6)
                 self.assertEqual(proc.returncode,0,(stdout,stderr))
 
+    def test_agy_spawn(self):
+        self.boot()
+        argv = ["agy", "--model", "gemini-4-carbon", "--effort", "low"]
+        self.invoke("handoff", "start", "--cwd", ".", "--", "agy", rc=2)
+        # launch reads the terminal once before readiness polling starts.
+        self.put(startup={"t2":["blocked", "blocked", "idle"]})
+        spawn = ("spawn", "qa", "test", "--cwd", ".", "--", *argv)
+        result = self.invoke(*spawn)
+        self.assertEqual(result["argv"], argv)
+        self.assertEqual(result["status"], "idle")
+        for state in ("blocked", "error"):
+            self.put(status={"state":state})
+            started = time.monotonic()
+            result = self.invoke(*spawn, rc=1)
+            self.assertGreaterEqual(time.monotonic() - started, 2)
+            self.assertEqual(result["status"], state)
+            self.assertNotEqual(result.get("result"), "timeout")
+
     def test_20_agent_options(self):
         for cli, flags in (("claude",["--model","model","--effort","high"]),
+                           ("agy",["--model","gemini-4-carbon","--effort","low"]),
                            ("codex",["--no-daemon","-c","check_for_update_on_startup=false",
                                      "-m","model","-c",'model_reasoning_effort="high"'])):
             agent = self.home / cli

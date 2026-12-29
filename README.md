@@ -14,6 +14,7 @@ macOS で次のツールを用意し、使うコマンドを `PATH` に通して
 - [Git](https://git-scm.com/)、[Python 3](https://www.python.org/)（`python3`、テスト確認済みの版は 3.9.6 と 3.11.4）、[GitHub CLI](https://cli.github.com/)（`gh`）。作業先は `origin/main` がある GitHub リポジトリを使い、Git の作者情報と `gh auth login` による認証を済ませます。
 - 既定のモデル設定では [Claude Code](https://code.claude.com/docs/ja/setup)（`claude`）と [Codex](https://developers.openai.com/codex/cli/)（`codex`）の両方を使います。使う CLI でログインしておきます。
 - [hc（herdr-core）](https://github.com/herdrdev/herdr-core) または [旧 herdr](https://github.com/herdrdev/herdr) 0.9.5。hc を画面付きで使う場合は Herdr アプリと `herdr-app` も必要です。[対応版と更新手順](docs/herdr-compatibility.md)を確認してください。
+- 任意で Antigravity CLI（`agy` 1.6.4）。[担当の設定](skills/mgr/references/persona-llm-map.yaml)で `model: agy` を選べます。hc 0.1.23 で利用でき、旧 herdr 0.9.5 では[画面の確認](docs/herdr-compatibility.md#antigravity-cli)が条件です。**既定の `auto` では、取り消せない操作でも確認なしで実行されることがあります。**
 - 任意で [`alerter`](https://github.com/vjeantet/alerter)。macOS の通知から作業画面を開けます。
 
 Codex の sandbox 内（`workspace-write` で確認）では `hc` が動かないため、`hc` で manager や担当に Codex を使うには、Codex を sandbox の外で実行する設定が必要です。**この設定では、Codex の操作は sandbox による制限を受けません。**
