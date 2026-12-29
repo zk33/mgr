@@ -112,3 +112,8 @@ audio-expert:
   model: codex
   concreteModel: gpt-6.3-astra
   effort: medium
+
+technical-writer:
+  model: claude-code
+  concreteModel: opus
+  effort: medium
