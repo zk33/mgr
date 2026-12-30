@@ -180,36 +180,57 @@ def wait_started(space):
 
 
 SGR = re.compile(r"\x1b\[([0-9;]*)m")
-RULE = re.compile(r" *─{3,} *")
-ROW = re.compile(r"\x1b\[(\d+)(?:;1)?H")
-CURSOR = re.compile(r"\x1b\[(?:[0-9;]*H|\?25[hl])")
+RULE = re.compile(r"─{3,}")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+TAIL = re.compile(
+    r"\x1b(?:\[(?:([0-9]+);([0-9]+)H|>?[0-9;]*m|[=><][0-9;]*u"
+    r"|\?(?:25|2026)[hl]|[0-9]+ q)|\(B|\][^\x00-\x1f\x7f-\x9f]*(?:\x07|\x1b\\))"
+)
 
 
-def input_lines(screen):
-    # Some full-screen paints address consecutive rows instead of emitting CRLF.
-    rows = list(ROW.finditer(screen))
-    if rows and "\n" not in screen:
-        numbers = [int(m[1]) for m in rows]
-        if any(b != a + 1 for a, b in zip(numbers, numbers[1:])):
+def final_cursor(footer):
+    # Before the first non-SGR control, the footer may still contain text.
+    pos = 0
+    while match := CONTROL.search(footer, pos):
+        if match[0] == "\n":
+            pos = match.end()
+        elif sgr := SGR.match(footer, match.start()):
+            pos = sgr.end()
+        else:
+            pos = match.start()
+            break
+    else:
+        return None
+
+    cursor = None
+    while pos < len(footer):
+        control = TAIL.match(footer, pos)
+        if not control:
             return None
-        screen = ROW.sub("\n", screen)
+        if control[1]:
+            cursor = int(control[1]), int(control[2])
+        pos = control.end()
+    return cursor
+
+
+def input_lines(screen, *, observed=False):
     lines = screen.replace("\r\n", "\n").split("\n")
-    plain = [SGR.sub("", line).rstrip(" ") for line in lines]
-    start = next((i for i in reversed(range(len(lines))) if plain[i].lstrip(" ").startswith("❯")), None)
-    if not start or not RULE.fullmatch(plain[start-1]):
+    plain = [SGR.sub("", line) if observed else line for line in lines]
+    # The terminal can restore the cursor directly after the bottom rule.
+    if observed:
+        plain[-1] = CONTROL.split(plain[-1], 1)[0]
+    rules = [i for i, line in enumerate(plain) if RULE.fullmatch(line.rstrip(" \xa0"))]
+    if len(rules) < 2:
         return None
-    # A shorter or indented rule can be part of a multiline draft.
-    ends = [i for i in range(start+1, len(lines)) if plain[i] == plain[start-1]]
-    if len(ends) != 1:
+    top, bottom = rules[-2:]
+    field = plain[top+1:bottom]
+    if (plain[top].rstrip(" \xa0") != plain[bottom].rstrip(" \xa0")
+            or not field or not re.match(r"❯(?:[ \xa0]|$)", field[0])
+            or any(line and not re.match(r"[ \xa0]{2}", line) for line in field[1:])
+            or any(CONTROL.search(line) for line in field)):
         return None
-    end = ends[0]
-    # A final cursor restore is harmless, but subsequent writes could repaint
-    # the input even when the original prompt and footer are still in the stream.
-    footer = SGR.sub("", "\n".join(lines[end+1:]))
-    control = re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", footer)
-    if control and CURSOR.sub("", footer[control.start():]).strip("\n"):
-        return None
-    return plain[start:end], lines[start:end]
+    cursor = final_cursor("\n".join(lines[bottom:])) if observed else None
+    return [line.rstrip(" \xa0") for line in field], lines[top+1:bottom], top + 2, cursor
 
 
 def observe(address):
@@ -277,17 +298,15 @@ def input_state(screen, address):
     field = input_lines(screen)
     if not field:
         return "unknown"
-    plain, _ = field
-    content = "".join(plain).lstrip(" ")[1:]
-    if any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in content):
-        return "unknown"
-    if not content.strip():
-        return "empty"
+    plain, _, row, _ = field
     try:
         frame = observe(address)
-        colored = input_lines(frame) if frame else None
-        if not colored or colored[0] != plain:
+        colored = input_lines(frame, observed=True) if frame else None
+        if not colored or colored[0] != plain or colored[3] is None:
             return "unknown"
+        at_start = colored[3] == (row, 3)
+        if not "".join(plain)[1:].strip():
+            return "empty" if len(plain) == 1 and at_start else "unknown"
         dim = gray = reverse = False
         prompt = True
         cursor = False
@@ -312,7 +331,9 @@ def input_state(screen, address):
                     cursor = True
                 else:
                     colors.append(dim or gray)
-        return "suggestion" if colors and all(colors) else "draft"
+        if not colors or not all(colors):
+            return "draft"
+        return "suggestion" if at_start else "unknown"
     except (OSError, ValueError, StopIteration, subprocess.TimeoutExpired):
         return "unknown"
 

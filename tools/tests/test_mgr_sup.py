@@ -1,6 +1,7 @@
 """Exercise both CLIs with disposable Git remotes, fake gh/hc and a private clock."""
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,14 @@ printf '{"visibility":"%s","nameWithOwner":"example/control"}\\n' "$visibility"
 """
 GOAL = "## 目的\nexample\n## 達成条件\nexample\n## してはいけないこと\nexample\n"
 SCREEN = "body\n────────\n❯ {}\n────────"
+TAIL = ("\033[0m\033[>4;2m\033[3;3H\033[0m\033[=5;1u\033(B"
+        "\033]2;title\033\\\033]7501;status\033\\")
+
+
+def paint(screen):
+    return screen.replace("\n", "\r\n") + "\r\nfooter" + TAIL
+
+
 ATTACH = r"""
 if cmd == "attach":
     assert args == ["attach", "--observe", "t2"]
@@ -52,9 +61,9 @@ if cmd == "attach":
         while True:
             print("drawing", flush=True)
             time.sleep(.05)
-    print(w.get("frame", ""))
+    sys.stdout.write(w.get("frame", DEFAULT_FRAME))
     sys.exit(w.get("exit_code", 0))
-"""
+""".replace("DEFAULT_FRAME", repr(paint(SCREEN.format(""))))
 CHOICE = dict(what="x", why="why", impact="impact", revert="revert")
 
 
@@ -490,12 +499,13 @@ class TestTerminals(Sandbox):
 
     def test_read_input(self):
         self.boot()
-        for screen, expected in [("body", "unknown"), ("❯ x\n────", "unknown"),
-                                 (SCREEN.format("   "), "empty")]:
+        for screen in ("body", "❯ x\n────", SCREEN.format("x\ny"), SCREEN.format("x\t"),
+                       SCREEN.format("").replace("❯ ", "❯x")):
             self.put(screen=screen)
-            self.assertEqual(self.invoke("read", "a")["input"], expected)
+            self.assertEqual(self.invoke("read", "a")["input"], "unknown")
         self.assertFalse(self.calls("hc", "attach"))
         for frame, expected in [
+                ("   ", "empty"),
                 ("abc", "draft"), ("\033[2mabc", "suggestion"), ("\033[90mabc", "suggestion"),
                 ("\033[38;5;8mabc", "suggestion"), ("\033[38;5;244mabc", "suggestion"),
                 ("\033[38;5;59mabc", "suggestion"), ("\033[38;5;196mabc", "draft"),
@@ -505,11 +515,11 @@ class TestTerminals(Sandbox):
                 ("\033[90ma\033[Kbc", "unknown")]:
             with self.subTest(frame=frame):
                 plain = re.sub(r"\033\[[0-9;]*[mK]", "", frame)
-                self.put(screen=SCREEN.format(plain), frame=SCREEN.format(frame))
+                self.put(screen=SCREEN.format(plain), frame=paint(SCREEN.format(frame)))
                 self.assertEqual(self.invoke("read", "a")["input"], expected)
-        self.put(screen=SCREEN.format("abc"), frame=SCREEN.format("\033[90mxyz"))
+        self.put(screen=SCREEN.format("abc"), frame=paint(SCREEN.format("\033[90mxyz")))
         self.assertEqual(self.invoke("read", "a")["input"], "unknown")
-        self.put(frame=SCREEN.format("\033[90mabc"), exit_code=1)
+        self.put(frame=paint(SCREEN.format("\033[90mabc")), exit_code=1)
         self.assertEqual(self.invoke("read", "a")["input"], "unknown")
         self.put(stream=True, exit_code=0)
         self.assertEqual(self.invoke("read", "a")["input"], "unknown")
@@ -526,11 +536,11 @@ class TestTerminals(Sandbox):
 
     def test_wake_multiline_rules(self):
         wake = self.prepare_wake()
-        for middle, expected in [("  ───", "draft"), ("───", "draft"),
+        for middle, expected in [("  ───", "draft"), ("───", "unknown"),
                                  ("  ────────", "draft"), ("────────", "unknown")]:
             with self.subTest(middle=middle):
                 draft = f"body\n────────\n❯\n{middle}\n  unfinished\n────────\nfooter"
-                self.put(screen=draft, frame=draft)
+                self.put(screen=draft, frame=draft + TAIL)
                 self.assertEqual(self.invoke("read", "a")["input"], expected)
                 self.assertEqual(self.invoke(*wake, rc=1)["cause"], "input_" + expected)
         self.put(screen="body\n────────\n❯\n  ───\nfooter")
@@ -539,14 +549,81 @@ class TestTerminals(Sandbox):
         self.assertFalse(self.calls("hc", "send"))
         self.assertNotIn("sent", read(self.observed))
 
+    def test_wake_nested_prompt(self):
+        wake = self.prepare_wake()
+        for text in (" unfinished\n  ───\n  ❯\n  ───",
+                     "\n  ───\n  ❯\n  ───\n  unfinished",
+                     " look at this\n  ─────\n  ❯\n  ─────\n  my real draft"):
+            screen = f"body\n────────\n❯{text}\n────────\nfooter"
+            self.put(screen=screen, frame=screen + TAIL)
+            self.assertEqual(self.invoke("read", "a")["input"], "draft")
+            self.assertEqual(self.invoke(*wake, rc=1)["cause"], "input_draft")
+        self.assertFalse(self.calls("hc", "send"))
+        self.assertNotIn("sent", read(self.observed))
+
+    def test_multiline_combinations(self):
+        with patch.object(terms, "observe") as observe:
+            for size in range(1, 4):
+                for lines in product(("  ───", "  ❯", "  text", ""), repeat=size):
+                    for first in ("", "draft"):
+                        screen = SCREEN.format("\n".join((first, *lines)))
+                        observe.return_value = paint(screen)
+                        self.assertIn(terms.input_state(screen, "t2"), ("draft", "unknown"), screen)
+
+    def test_wake_invalid_bounds_and_cursor(self):
+        wake = self.prepare_wake()
+        empty = SCREEN.format("")
+        gray = SCREEN.format("\033[90mabc")
+        for screen, frame in [
+                (empty, paint(empty) + "\033[3;4H"),
+                (SCREEN.format("abc"), paint(gray) + "\033[4;3H"),
+                (empty, paint(empty).replace("\033[3;3H", "")),
+                (SCREEN.format(" \n  "), paint(SCREEN.format(" \n  "))),
+                (empty + "\nfooter\n────────", paint(empty + "\nfooter\n────────")),
+                (empty + "─", paint(empty + "─")),
+                (SCREEN.format("\ntext"), paint(SCREEN.format("\ntext")))]:
+            with self.subTest(screen=screen, frame=frame):
+                self.put(screen=screen, frame=frame)
+                self.assertEqual(self.invoke("read", "a")["input"], "unknown")
+                self.assertEqual(self.invoke(*wake, rc=1)["cause"], "input_unknown")
+        self.assertFalse(self.calls("hc", "send"))
+        self.assertNotIn("sent", read(self.observed))
+
+    def test_wake_empty(self):
+        wake = self.prepare_wake()
+        screen = SCREEN.format("").replace("❯ ", "❯\xa0")
+        self.put(screen=screen, frame=paint(screen))
+        self.assertEqual(self.invoke("read", "a")["input"], "empty")
+        self.assertTrue(self.calls("hc", "attach"))
+        self.invoke(*wake)
+        self.assertEqual([row[-1] for row in self.calls("hc", "send")], [terms.WAKE])
+
+    def test_cursor_restore_controls(self):
+        screen = SCREEN.format("")
+        tail = ("\033[?25l\033[?2026h\033[>1u\033[<1u\033[2 q\033[1;1H"
+                "\033]2;title\007\033[3;3H\033[?25h\033[?2026l")
+        with patch.object(terms, "observe", return_value=screen + tail):
+            self.assertEqual(terms.input_state(screen, "t2"), "empty")
+
+    def test_wake_after_prompt_in_history(self):
+        wake = self.prepare_wake()
+        history = "───\n❯\n───\n"
+        screen = history + SCREEN.format("abc")
+        frame = paint(history + SCREEN.format("\033[90mabc")).replace("\033[3;3H", "\033[6;3H")
+        self.put(screen=screen, frame=frame)
+        self.assertEqual(self.invoke("read", "a")["input"], "suggestion")
+        self.invoke(*wake)
+        self.assertEqual([row[-1] for row in self.calls("hc", "send")], [terms.WAKE])
+
     def test_wake_partial_repaint(self):
         wake = self.prepare_wake()
-        suggestion = SCREEN.format("\033[90mabc\033[0m") + "\nfooter"
-        for overwrite in ("abc", "xyz"):
+        suggestion = paint(SCREEN.format("\033[90mabc\033[0m"))
+        for overwrite in ("\033[3;3H\033[0mabc", "\033[3;3H\033[0mxyz", "\033[K", "\033[A",
+                          "\033[?1049l", "\033(0", "\033]2;unfinished", " ", "\n"):
             with self.subTest(overwrite=overwrite):
                 self.put(screen=SCREEN.format("abc") + "\nfooter", frame=suggestion)
                 self.assertEqual(self.invoke("read", "a")["input"], "suggestion")
-                self.put(frame=suggestion + "\033[3;3H\033[0m" + overwrite)
+                self.put(frame=suggestion + overwrite)
                 self.assertEqual(self.invoke(*wake, rc=1)["cause"], "input_unknown")
                 self.assertEqual(self.invoke("read", "a")["input"], "unknown")
         self.assertFalse(self.calls("hc", "send"))
@@ -556,17 +633,17 @@ class TestTerminals(Sandbox):
         wake = self.prepare_wake()
         screen = SCREEN.format("abc")
         self.put(screen=screen)
-        for frame, expected in [(screen, "draft"), ("", "unknown")]:
+        for frame, expected in [(paint(screen), "draft"), ("", "unknown")]:
             self.put(frame=frame)
             self.assertEqual(self.invoke("read", "a")["input"], expected)
             self.assertEqual(self.invoke(*wake, rc=1)["cause"], "input_" + expected)
-        self.put(frame=SCREEN.format("\033[90mabc"))
+        self.put(frame=paint(SCREEN.format("\033[90mabc")))
         self.assertEqual(self.invoke("read", "a")["input"], "suggestion")
-        self.put(frame=screen)
+        self.put(frame=paint(screen))
         self.assertEqual(self.invoke(*wake, rc=1)["cause"], "input_draft")
         self.assertFalse(self.calls("hc", "send"))
         self.assertNotIn("sent", read(self.observed))
-        self.put(frame=SCREEN.format("\033[90mabc"))
+        self.put(frame=paint(SCREEN.format("\033[90mabc")))
         self.invoke("read", "a")
         self.invoke(*wake)
         self.assertEqual([row[-1] for row in self.calls("hc", "send")], [terms.WAKE])
