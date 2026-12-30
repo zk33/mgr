@@ -198,6 +198,37 @@ class Sandbox(unittest.TestCase):
 
 
 class TestPortfolio(Sandbox):
+    def test_diff_ignores_binary_attributes(self):
+        self.setup_home()
+        (self.control / ".gitattributes").write_text("policy.json -diff\ngoals/* binary\n")
+        put(self.policy, dict(supervisor_answers=["completion"]))
+        self.commit(self.control)
+        for args in [("diff",), ("diff", "--draft")]:
+            data = self.invoke(*args)
+            self.assertIsNone(data["from"])
+            self.assertIn('+{"supervisor_answers": ["completion"]}', data["diff"])
+            self.assertIn("+## 目的", data["diff"])
+        self.assertEqual(self.invoke("policy")["values"]["supervisor_answers"], [])
+        self.invoke("save", data["to"], "--quote", "yes")
+        put(self.policy, dict(supervisor_answers=["other"]))
+        self.assertIn('+{"supervisor_answers": ["other"]}', self.invoke("diff", "--draft")["diff"])
+        self.commit(self.control)
+        self.assertIn('+{"supervisor_answers": ["other"]}', self.invoke("diff")["diff"])
+
+    def test_diff_escapes_non_utf8(self):
+        self.setup_home()
+        (self.control / "legacy.txt").write_bytes("あ".encode("shift_jis"))
+        (self.control / "image.bin").write_bytes(b"\x00\xff")
+        self.commit(self.control)
+        for args in [("diff",), ("diff", "--draft")]:
+            diff = self.invoke(*args)["diff"]
+            self.assertIn("+++ b/legacy.txt", diff)
+            self.assertIn(r"+\x82\xa0", diff)
+            self.assertIn("+\x00\\xff", diff)
+            self.assertIn("+## 目的", diff)
+        self.policy.write_bytes(b"\xff")
+        self.invoke("diff", "--draft", rc=3)
+
     def test_first_approval_shows_whole_tree(self):
         self.setup_home()
         put(self.policy, dict(supervisor_answers=["completion"]))
@@ -840,6 +871,95 @@ class TestReviewFixes(Sandbox):
         while not condition():
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.05)
+
+    def test_stop_during_first_terminal_lookup(self):
+        self.boot()
+        self.lease.unlink()
+        self.env["PAUSE"] = "hc get t2"
+        proc = self.waiting()
+        del self.env["PAUSE"]
+        marker = self.lease.parent / f"t2.{proc.pid}.starting"
+        self.await_condition((self.home / "paused").exists)
+        self.mgr("stop", me="t1", rc=1)
+        self.assertEqual(marker.read_text(), "")
+        with ThreadPoolExecutor(1) as pool:
+            stop = pool.submit(self.mgr, "stop")
+            try:
+                self.await_condition(lambda: stop.done() or (marker.exists() and marker.read_text()))
+                self.assertFalse(stop.done())
+                self.assertEqual(marker.read_text().strip(), read(self.record)["manager_ref"])
+            finally:
+                (self.home / "release").touch()
+            self.assertEqual(stop.result()["event"], "stopped")
+        self.assertEqual(proc.poll(), 0)
+        self.assertEqual(json.loads(proc.communicate()[0])["event"], "stopped")
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.lease.exists())
+        self.ready()
+        self.assertEqual(self.assign()["id"], self.receive()["id"])
+
+    def test_stop_covers_registered_and_starting_waiters(self):
+        self.boot()
+        self.lease.unlink()
+        active = self.waiting()
+        self.await_condition(lambda: portfolio.load(self.lease, {}).get("at"))
+        self.env["PAUSE"] = "hc get t2"
+        pending = self.waiting()
+        del self.env["PAUSE"]
+        self.await_condition((self.home / "paused").exists)
+        with ThreadPoolExecutor(1) as pool:
+            stop = pool.submit(self.mgr, "stop")
+            try:
+                self.await_condition(lambda: active.poll() is not None)
+                self.assertFalse(stop.done())
+            finally:
+                (self.home / "release").touch()
+            self.assertEqual(stop.result()["event"], "stopped")
+        for proc in (active, pending):
+            self.assertEqual(proc.poll(), 0)
+            self.assertEqual(json.loads(proc.communicate()[0])["event"], "stopped")
+
+    def test_watch_retries_initial_manager_record(self):
+        self.boot()
+        self.lease.unlink()
+        record = read(self.record)
+        self.record.unlink()
+        # The manager is visible but its record has not been published yet.
+        self.env["PAUSE"] = "hc ls --json"
+        with ThreadPoolExecutor(1) as pool:
+            watch = pool.submit(self.invoke, "watch")
+            try:
+                self.await_condition((self.home / "paused").exists)
+                put(self.record, record)
+            finally:
+                (self.home / "release").touch()
+            result = watch.result()
+        self.assertEqual(result["projects"][0]["state"], "busy")
+        self.assertFalse(any(c["to"] == "unknown" for c in result["changes"]))
+
+    def test_status_retries_reused_address_after_record_read(self):
+        self.boot()
+        tool = self.bin / "hc"
+        tool.write_text(fixtures.FAKE.replace('pause = os.getenv("PAUSE")', '''
+pause = None
+if args[:2] == ["get", "t2"]:
+    if (home / "first").exists():
+        pause = "hc get t2"
+    (home / "first").touch()'''))
+        with ThreadPoolExecutor(1) as pool:
+            status = pool.submit(self.project)
+            try:
+                self.await_condition((self.home / "paused").exists)
+                created = self.term("t2")["created_ms"] + 100
+                self.edit("t2", created_ms=created)
+                self.guards.pop("t2").close()
+                self.ready()
+                put(self.record, dict(manager_ref=f"t2@{created}"))
+            finally:
+                (self.home / "release").touch()
+            self.assertEqual(status.result()["state"], "ready")
+        self.edit("t2", created_ms=created + 1)
+        self.assertEqual(self.project()["state"], "unknown")
 
     def hold_startup(self, command="remote"):
         self.lease.unlink()

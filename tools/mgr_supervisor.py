@@ -122,6 +122,7 @@ def observe_all(watch):
             try:
                 space = hc.Space(*hc.identity(project["root"], require_git=True))
                 marker = version(space.path)
+                samples[key] = space, marker, None
                 samples[key] = space, marker, terminals.terminal_state(space)
             except hc.ERRORS:
                 pass
@@ -161,6 +162,7 @@ def status(portfolio, inbox, samples, count, rates):
             with space.space_lock():
                 if marker != version(space.path):
                     return None
+                require(sample is not None, "unknown")
                 obs = terminals.Observation(space, items, sample)
             state, since, manager, working = obs.state, obs.data["since"], obs.reference, obs.working
             can_wake, wake_failed = obs.can_wake, obs.wake_failed
@@ -409,14 +411,15 @@ def manager_command(args, space, token, portfolio, observations):
     path = terminals.receiver(space)
     lease = load(path, {})
     if args.op == "stop":
+        starting = stop_starting(space.me)
         if lease.get("ref") == space.me:
             if not terminals.waiter_alive(space, space.me):
                 path.unlink(missing_ok=True)
-                return {}
-            lease["stop"] = True
-            write(path, lease)
-            return lease
-        return {}
+            else:
+                lease["stop"] = True
+                write(path, lease)
+                return lease, starting
+        return {}, starting
     if args.op == "wait":
         require(CONFIG.exists(), "not_enrolled")
     key = next((key for key, p in portfolio.projects.items() if p["root"] == space.root), None)
@@ -471,8 +474,44 @@ def signals(space):
                                       PAUSE, directives.FILES, CONFIG, APPROVALS)]
 
 
+def stop_starting(ref):
+    # Only the authenticated manager can request a stop. An address may
+    # be reused, so the waiter checks the full ref after authentication.
+    address = ref.split("@")[0]
+    pids = set()
+    for path in (STATE / "receivers").glob(address + ".*.starting"):
+        with path.open("a") as fd:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fd.write(ref + "\n")
+                pids.add(int(path.name.split(".")[1]))
+            else:
+                path.unlink()  # The waiter died before registration.
+    return pids
+
+
 def run_manager(args):
-    # Register wait before its first Git read, including identity validation.
+    if args.op != "wait":
+        return authenticated_manager(args)
+    address = os.getenv("HC_TERMINAL_ID", "")
+    require(hc.LOCAL_ADDRESS.fullmatch(address), "not_manager")
+    folder = STATE / "receivers"
+    folder.mkdir(mode=0o700, exist_ok=True, parents=True)
+    pending = folder / f"{address}.{os.getpid()}.starting"
+    with state_lock():
+        fd = pending.open("w")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    with fd:
+        try:
+            return authenticated_manager(args, pending)
+        finally:
+            if pending.exists():
+                with state_lock():
+                    pending.unlink(missing_ok=True)
+
+
+def authenticated_manager(args, pending=None):
     space = hc.Space.current(with_title=False)
     me = terminals.live(space.me)
     require(me and hc.inside(me.get("pid")), "not_manager")
@@ -487,16 +526,17 @@ def run_manager(args):
     path = terminals.receiver(space)
     token = uuid.uuid4().hex
     with guard.open("a") as fd:
-        # Publish ownership atomically with guard acquisition, before any
-        # portfolio queries. A null heartbeat keeps startup out of ready.
+        # Switch from the startup marker to the receiver under the same
+        # lock used by stop. A null heartbeat keeps startup out of ready.
         with state_lock(), space.space_lock():
-            if hc.record(space.path)["manager_ref"] != space.me:
+            if hc.record(space.path)["manager_ref"] != space.me or space.me in pending.read_text().splitlines():
                 return stopped()
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 require(False, "already_waiting")
             write(path, dict(token=token, ref=space.me, pid=os.getpid(), at=None))
+            pending.unlink()
         try:
             require(hc.identity(space.root)[1] == space.sid, "identity")
             return manager_loop(args, space, token)
@@ -541,25 +581,26 @@ def prepare_manager(op, space, token):
     return portfolio, (available, busy, states)
 
 
-def confirm_stop(space, lease):
-    if not lease:
-        return stopped()
+def confirm_stop(space, lease, pids):
     path = terminals.receiver(space)
     end = time.monotonic() + 10
-    while time.monotonic() < end:
+    if lease:
+        pids.add(lease["pid"])
+    while pids:
+        if time.monotonic() >= end:
+            raise hc.Failure(cause="stop_timeout")
+        # Zombies have exited and are waiting for their parent.
+        proc = hc.execute("ps", "-axo", "pid=,stat=")
+        if not proc.returncode:
+            rows = (row.split() for row in proc.stdout.splitlines())
+            pids.intersection_update(int(pid) for pid, state in rows if not state.startswith(b"Z"))
+        if pids:
+            time.sleep(.1)
+    if lease:
         with state_lock():
-            same = load(path, {}).get("token") == lease["token"]
-            if same and not terminals.waiter_alive(space, space.me):
+            if load(path, {}).get("token") == lease["token"] and not terminals.waiter_alive(space, space.me):
                 path.unlink(missing_ok=True)
-                same = False
-        if not same:
-            # The guard is released just before the CLI prints and exits.
-            # A zombie has exited but may still be waiting for its parent.
-            proc = hc.execute("ps", "-p", str(lease["pid"]), "-o", "stat=")
-            if (proc.returncode == 1 and not proc.stderr) or proc.stdout.strip().startswith(b"Z"):
-                return stopped()
-        time.sleep(.1)
-    raise hc.Failure(cause="stop_timeout")
+    return stopped()
 
 
 def manager_loop(args, space, token=None):
@@ -583,7 +624,7 @@ def manager_loop(args, space, token=None):
                 baseline = signals(space)
                 heartbeat = load(path)["at"]
         if args.op == "stop":
-            return confirm_stop(space, result)
+            return confirm_stop(space, *result)
         if result is not None:
             return result
         while age(heartbeat) < 30 and signals(space) == baseline:

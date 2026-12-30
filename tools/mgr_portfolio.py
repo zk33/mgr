@@ -72,14 +72,14 @@ def parse(raw):
         require(False)
 
 
-def git(root, *args, optional=False, index=None):
+def git(root, *args, optional=False, index=None, errors="strict"):
     prefix = ("env", "GIT_INDEX_FILE=" + str(index)) if index else ()
     p = hc.execute(*prefix, "git", "-C", root, *args)
     if p.returncode:
         if optional:
             return None
         require(False, "git_failed")
-    return p.stdout.decode()
+    return p.stdout.decode(errors=errors)
 
 
 def revision(root, ref):
@@ -203,7 +203,7 @@ def blob(root, rev, path):
 def snapshot(config, rev):
     common = home_check(config)
     root = config["home"]
-    names = git(root, "ls-tree", "-rz", "--name-only", rev).split("\0")
+    names = git(root, "ls-tree", "-rz", "--name-only", rev, errors="surrogateescape").split("\0")
     files = {name: blob(root, rev, name) for name in names if allowed(name)}
     data = parse(files.get("portfolio.json", "{}"))
     require(isinstance(data, dict) and set(data) == {"projects"} and isinstance(data["projects"], list))
@@ -400,7 +400,9 @@ class Portfolio:
 
     def home_diff(self, target):
         base = self.approved or git(self.root, "hash-object", "-t", "tree", os.devnull).strip()
-        result = git(self.root, "diff", "--no-ext-diff", "--no-textconv", base, target, "--")
+        # Attributes and binary detection must never hide the policy being approved.
+        result = git(self.root, "diff", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
+                     "--ignore-submodules=none", base, target, "--", errors="backslashreplace")
         return {"from": self.approved, "to": target, "diff": result}
 
     def record(self, sha, quote, projects, unpushed):
