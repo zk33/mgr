@@ -516,13 +516,44 @@ class TestTerminals(Sandbox):
         with self.assertRaises(ProcessLookupError):
             os.kill(int((self.home / "observer").read_text()), 0)
 
-    def test_wake_rechecks_input(self):
+    def prepare_wake(self):
         self.boot()
         self.lease.unlink()
         self.edit("t2", status={"state": "done"})
         self.project()
         put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time()-121)))
-        wake = ("wake", "a", "--turn", "1")
+        return ("wake", "a", "--turn", "1")
+
+    def test_wake_multiline_rules(self):
+        wake = self.prepare_wake()
+        for middle, expected in [("  ───", "draft"), ("───", "draft"),
+                                 ("  ────────", "draft"), ("────────", "unknown")]:
+            with self.subTest(middle=middle):
+                draft = f"body\n────────\n❯\n{middle}\n  unfinished\n────────\nfooter"
+                self.put(screen=draft, frame=draft)
+                self.assertEqual(self.invoke("read", "a")["input"], expected)
+                self.assertEqual(self.invoke(*wake, rc=1)["cause"], "input_" + expected)
+        self.put(screen="body\n────────\n❯\n  ───\nfooter")
+        self.assertEqual(self.invoke("read", "a")["input"], "unknown")
+        self.assertEqual(self.invoke(*wake, rc=1)["cause"], "input_unknown")
+        self.assertFalse(self.calls("hc", "send"))
+        self.assertNotIn("sent", read(self.observed))
+
+    def test_wake_partial_repaint(self):
+        wake = self.prepare_wake()
+        suggestion = SCREEN.format("\033[90mabc\033[0m") + "\nfooter"
+        for overwrite in ("abc", "xyz"):
+            with self.subTest(overwrite=overwrite):
+                self.put(screen=SCREEN.format("abc") + "\nfooter", frame=suggestion)
+                self.assertEqual(self.invoke("read", "a")["input"], "suggestion")
+                self.put(frame=suggestion + "\033[3;3H\033[0m" + overwrite)
+                self.assertEqual(self.invoke(*wake, rc=1)["cause"], "input_unknown")
+                self.assertEqual(self.invoke("read", "a")["input"], "unknown")
+        self.assertFalse(self.calls("hc", "send"))
+        self.assertNotIn("sent", read(self.observed))
+
+    def test_wake_rechecks_input(self):
+        wake = self.prepare_wake()
         screen = SCREEN.format("abc")
         self.put(screen=screen)
         for frame, expected in [(screen, "draft"), ("", "unknown")]:
@@ -781,6 +812,15 @@ class TestDirectives(Sandbox):
         self.assertEqual(self.mgr("show", key)["state"], "accepted")
         self.assertFalse(self.calls("hc", "send"))
 
+    def test_status_preserves_decisions_file(self):
+        self.boot()
+        self.invoke("status")
+        path = self.state / "decisions.json"
+        os.utime(path, (1, 1))
+        before = path.stat().st_mtime_ns
+        self.invoke("status")
+        self.assertEqual(path.stat().st_mtime_ns, before)
+
     def test_policy_report(self):
         key = self.accepted()
         q = self.ask(key)
@@ -820,6 +860,9 @@ class TestDirectives(Sandbox):
         self.assertEqual(error["missing"], ["decisions"])
         self.assertEqual(self.mgr("update", key, "--state", "pr", rc=1)["missing"],
                          ["pr", "sha", "decisions"])
+        for value in ("", " "):
+            error = self.mgr("update", key, "--state", "pr", "--pr", value, "--decisions", "[]", rc=1)
+            self.assertEqual(error["missing"], ["pr", "sha"])
         data = [dict(CHOICE, why=" "), dict(CHOICE, impact="")]
         self.assertEqual(self.mgr(*done, "--decisions", json.dumps(data), rc=1)["missing"], ["why", "impact"])
         put(self.file, dict(text="yes"))

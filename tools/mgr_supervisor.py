@@ -461,9 +461,9 @@ def manager_command(args, space, token, portfolio, observations):
         return directives.ask(item, args.scene, args.file.read_text(), args.target, policy)
     if item["state"] == "pr" and args.state == "accepted":
         require(not any(d["state"] in directives.ACTIVE for d in items), "busy")
-    if args.state == "pr":
+    if args.state == "pr" and text(args.pr):
         repo = portfolio.project(key)["repo"]
-        require(args.pr and args.pr.lower().startswith(f"https://github.com/{repo.lower()}/pull/"))
+        require(args.pr.lower().startswith(f"https://github.com/{repo.lower()}/pull/"))
     return directives.update(item, args, portfolio.policy)
 
 

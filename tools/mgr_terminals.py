@@ -182,6 +182,7 @@ def wait_started(space):
 SGR = re.compile(r"\x1b\[([0-9;]*)m")
 RULE = re.compile(r" *─{3,} *")
 ROW = re.compile(r"\x1b\[(\d+)(?:;1)?H")
+CURSOR = re.compile(r"\x1b\[(?:[0-9;]*H|\?25[hl])")
 
 
 def input_lines(screen):
@@ -197,10 +198,18 @@ def input_lines(screen):
     start = next((i for i in reversed(range(len(lines))) if plain[i].lstrip(" ").startswith("❯")), None)
     if not start or not RULE.fullmatch(plain[start-1]):
         return None
-    for end in range(start+1, len(lines)):
-        if RULE.fullmatch(plain[end]):
-            return plain[start:end], lines[start:end]
-    return None
+    # A shorter or indented rule can be part of a multiline draft.
+    ends = [i for i in range(start+1, len(lines)) if plain[i] == plain[start-1]]
+    if len(ends) != 1:
+        return None
+    end = ends[0]
+    # A final cursor restore is harmless, but subsequent writes could repaint
+    # the input even when the original prompt and footer are still in the stream.
+    footer = SGR.sub("", "\n".join(lines[end+1:]))
+    control = re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", footer)
+    if control and CURSOR.sub("", footer[control.start():]).strip("\n"):
+        return None
+    return plain[start:end], lines[start:end]
 
 
 def observe(address):

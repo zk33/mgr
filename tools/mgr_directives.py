@@ -196,7 +196,7 @@ def report(items, hours, done=False, note=NO_NOTE):
         book["reported"].extend(row["id"] for row in rows if row["id"] in book.get("shown", []))
         book.update(since=stamp(), shown=[])
         rows = [row for row in rows if row["id"] not in book["reported"]]
-    if done or note is not None or not DECISIONS.exists():
+    if done or note is not NO_NOTE or not DECISIONS.exists():
         write(DECISIONS, book)
     return dict(decisions=rows, pending=len(rows), due=bool(rows and age(book["since"]) >= hours * 3600))
 
