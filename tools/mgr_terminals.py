@@ -1,4 +1,5 @@
 """Local hc identities, receiver leases, and supervisor observations."""
+from contextlib import nullcontext
 import fcntl
 import json
 import os
@@ -170,7 +171,7 @@ def launch(root, cli="claude"):
     if t:
         actual = wake.cli(t)
         result = dict(ref=hc.ref(t), address=t["address"], cli=actual)
-        if actual != cli:
+        if actual not in ("unknown", cli):
             result["hint"] = "統括役を替えるには今のタブを閉じてください"
         return result
     _, sid, _ = hc.identity(root)
@@ -489,12 +490,13 @@ class Observation:
                 and t.get("status_ms") == self.manager.get("status_ms")
                 and t.get("labels") == self.manager.get("labels"), "changed")
         require(not PAUSE.exists(), "paused")
-        self.data.update(sent=self.reference, read=None)
-        write(self.path, self.data)
-        if app == "codex":
-            if not wake.queue(data, "受付可能なら mgr-hc directive list で受付を再開してください。"):
-                raise hc.Failure("wake_failed", 3, cause="wake_failed")
-            return lambda: wake.remote_result(t)
+        with wake.send_slot(self.reference) if app == "codex" else nullcontext():
+            self.data.update(sent=self.reference, read=None)
+            write(self.path, self.data)
+            if app == "codex":
+                if not wake.queue(data, "受付可能なら mgr-hc directive list で受付を再開してください。"):
+                    raise hc.Failure("wake_failed", 3, cause="wake_failed")
+                return lambda: wake.remote_result(t)
         try:
             return hc.send(t, WAKE)
         except hc.Failure as exc:

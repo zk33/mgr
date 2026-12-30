@@ -140,6 +140,7 @@ def observe_all(watch, *, waiter=None, collect=False):
         except hc.ERRORS:
             count = None
         rates = usage()
+        empty_ref = None
         with state_lock():
             if before != (version(CONFIG), version(APPROVALS), version(terminals.CURRENT)):
                 if watch:
@@ -158,12 +159,14 @@ def observe_all(watch, *, waiter=None, collect=False):
                 if not data["changes"]:
                     if not collect:
                         return None
-                    wakeup.empty(terminals.current())
+                    empty_ref = terminals.current()
                 elif waiter:
                     if waiter.delay():
                         return None
                     waiter.send("mgr-sup watch --collect を実行してください。")
-            return data
+        if empty_ref:
+            wakeup.empty(empty_ref)
+        return data
 
 
 def status(portfolio, inbox, samples, count, rates):
@@ -313,8 +316,15 @@ def command(args):
             with state_lock():
                 directives.Inbox(Portfolio())
             return result
-        with state_lock():
-            result = locked_command(args)
+        while True:
+            try:
+                with state_lock():
+                    result = locked_command(args)
+                break
+            except wakeup.Retry:
+                # Remote Codex wake shares its destination with local waits.
+                # Revalidate the read and pause state after releasing both locks.
+                time.sleep(.5)
     return result() if callable(result) else result
 
 
@@ -499,7 +509,6 @@ def manager_command(args, space, token, portfolio, observations):
         result = inbox.poll(items, space, not offered and not busy,
                             available and not PAUSE.exists(), pr_states, consume=not args.wake)
         if args.collect and not result:
-            wakeup.empty(space.me)
             return dict(event="none")
         if args.waiter and result:
             if args.waiter.delay():
@@ -615,21 +624,33 @@ def manager_session(args, pending):
     with guard.open("a") as fd:
         # Switch from the startup marker to the receiver under the same
         # lock used by stop. A null heartbeat keeps startup out of ready.
-        with state_lock(), space.space_lock():
-            if hc.record(space.path)["manager_ref"] != space.me or space.me in pending.read_text().splitlines():
-                return stopped()
-            if args.collect and stop_marker(space).exists():
-                return stopped()
+        while True:
+            if args.waiter:
+                args.waiter.retryable = True
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                require(False, "already_waiting")
-            wakeup.remember(space, me)
-            if args.collect:
-                args.pending = pending
-            else:
-                write(path, dict(token=token, ref=space.me, pid=os.getpid(), at=None))
-                pending.unlink()
+                with state_lock(), space.space_lock():
+                    if hc.record(space.path)["manager_ref"] != space.me or space.me in pending.read_text().splitlines():
+                        return stopped()
+                    if args.collect and stop_marker(space).exists():
+                        return stopped()
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        require(False, "already_waiting")
+                    wakeup.remember(space, me)
+                    if args.collect:
+                        args.pending = pending
+                    else:
+                        write(path, dict(token=token, ref=space.me, pid=os.getpid(), at=None))
+                        pending.unlink()
+                break
+            except wakeup.Retry:
+                while not args.waiter.retry():
+                    if space.me in pending.read_text().splitlines():
+                        return stopped()
+            finally:
+                if args.waiter:
+                    args.waiter.retryable = False
 
         released = False
 
@@ -707,14 +728,15 @@ def prepare_manager(op, space, token, collect=False):
         lease = load(path, {})
         if op == "wait" and not collect:
             require(lease.get("token") == token, "receiver_changed")
-            if lease.get("stop"):
-                return portfolio, None
             if lease["at"] is None:
                 require(CONFIG.exists(), "not_enrolled")
-                stop_marker(space).unlink(missing_ok=True)
+                if not lease.get("stop"):
+                    stop_marker(space).unlink(missing_ok=True)
                 terminals.wait_started(space)
                 lease["at"] = stamp()
                 write(path, lease)
+            if lease.get("stop"):
+                return portfolio, None
     poll = op == "wait" and (collect or age(lease.get("polled")) >= portfolio.policy["pr_poll_minutes"] * 60)
     states = manager_queries(space, portfolio, key, poll)
     if op == "list":
@@ -779,6 +801,8 @@ def manager_loop(args, space, token=None, release=None):
                 heartbeat = load(path)["at"]
         if args.op == "stop":
             return confirm_stop(space, *result)
+        if args.collect and result and result.get("event") == "none":
+            wakeup.empty(space.me)
         if result is not None:
             return result
         while age(heartbeat) < 30 and signals(space) == baseline and time.monotonic() < retry_at:

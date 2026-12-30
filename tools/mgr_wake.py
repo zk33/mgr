@@ -67,8 +67,29 @@ def cooldown(ref):
     return STATE / "wake" / (ref + ".cooldown")
 
 
+def delay(ref):
+    return max(0, load(cooldown(ref), 0) - time.time())
+
+
+@contextmanager
+def send_slot(ref):
+    # Never wait for another sender or a deadline while holding shared locks.
+    path = cooldown(ref).with_suffix(".send.lock")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Retry() from None
+        if delay(ref):
+            raise Retry()
+        yield
+
+
 def empty(ref):
-    write(cooldown(ref), time.time() + 60)
+    # Called outside the state and space locks, after an empty collection.
+    with hc.file_lock(cooldown(ref).with_suffix(".send.lock")):
+        write(cooldown(ref), time.time() + 60)
 
 
 @contextmanager
@@ -85,6 +106,19 @@ def exclusive(ref):
 
 class Retry(Exception):
     """Drop shared locks before retrying the observation and ownership checks."""
+
+
+def validate_live(t):
+    # hc.get already checks the address, ref and lifecycle. Malformed live
+    # observations must not become a turn baseline or a confirmed CLI change.
+    if type(t["pid"]) is not int or type(t["turn"]) is not int or t["turn"] < 0:
+        raise ValueError()
+    for key, fields in (("status", {"app": str, "state": str}),
+                        ("foreground", {"pid": int, "name": str})):
+        value = t.get(key)
+        if value is not None and (not isinstance(value, dict) or any(
+                value.get(k) is not None and type(value[k]) is not kind for k, kind in fields.items())):
+            raise ValueError()
 
 
 class Wait:
@@ -118,8 +152,10 @@ class Wait:
                 t = hc.get(self.address, timeout=4)
                 if self.ref is None:
                     self.ref = hc.ref(t)
-                if (hc.ref(t) != self.ref or t["state"] != "live" or hc.at_shell(t)
-                        or not hc.inside(t["pid"], strict=True)):
+                if hc.ref(t) != self.ref or t["state"] != "live" or hc.at_shell(t):
+                    raise hc.TerminalGone()
+                validate_live(t)
+                if not hc.inside(t["pid"], strict=True):
                     raise hc.TerminalGone()
                 if hasattr(self, "thread") and cli(t) == "claude":
                     raise hc.TerminalGone()
@@ -130,7 +166,7 @@ class Wait:
             except hc.Failure as exc:
                 if exc.data.get("cause") == "not_found":
                     raise hc.TerminalGone() from None
-            except (KeyError, ValueError, TypeError):
+            except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
                 pass
             if self.retryable:
                 raise Retry()
@@ -143,14 +179,15 @@ class Wait:
     @contextmanager
     def monitor(self):
         # Include blocking fetches, PR checks and lock contention in the lifetime check.
+        previous = hc.MONITOR
         hc.MONITOR = self
         try:
             yield
         finally:
-            hc.MONITOR = None
+            hc.MONITOR = previous
 
     def delay(self):
-        return max(0, load(cooldown(self.ref), 0) - time.time())
+        return delay(self.ref)
 
     def send(self, instruction, *, failed=False):
         t = self.check()
@@ -159,11 +196,12 @@ class Wait:
                 self.unknown_since = time.monotonic()
             if time.monotonic() - self.unknown_since < 60:
                 raise Retry()
-        self.before = t
-        if cli(t) == "codex":
-            self.sent = queue(self.thread, instruction)
-            if failed and self.sent:
-                empty(self.ref)
+        with send_slot(self.ref):
+            self.before = t
+            if cli(t) == "codex":
+                self.sent = queue(self.thread, instruction)
+                if failed and self.sent:
+                    write(cooldown(self.ref), time.time() + 60)
 
     def retry(self):
         # A fresh check outside the transaction prevents repeatedly entering it offline.
@@ -175,6 +213,10 @@ class Wait:
         return True
 
     def confirm(self):
+        with self.monitor():
+            self._confirm()
+
+    def _confirm(self):
         if self.before is None:
             return
         idle_since = None
@@ -222,6 +264,8 @@ def wait_for_target(args, space, waiter):
     else:
         ref = result.get("successor_ref")
         action = "mgr-hc handoff status"
+        if rc == 1 and result.get("state") == "none":
+            return rc, result
         if not ref and result.get("manager_ref") not in (None, space.me):
             return rc, result
     outcome = result.get("result", result.get("state", "unknown"))

@@ -1376,6 +1376,7 @@ for arg in "$@"; do'''.replace("COMMAND", command)))
 
     def test_stop_during_startup(self):
         self.boot()
+        put(self.observed, dict(sent="old", idle_at="old"))
         proc = self.hold_startup()
         with ThreadPoolExecutor(1) as pool:
             stop = pool.submit(self.mgr, "stop")
@@ -1389,6 +1390,9 @@ for arg in "$@"; do'''.replace("COMMAND", command)))
         self.assertFalse(self.lease.exists())
         self.assertEqual(proc.poll(), 0)
         self.assertEqual(json.loads(proc.communicate(timeout=5)[0])["event"], "stopped")
+        self.assertNotIn("sent", read(self.observed))
+        self.assertIsNone(read(self.observed)["idle_at"])
+        self.assertEqual(self.mgr("wait", "--collect")["event"], "stopped")
 
     def test_stop_timeout_during_identity_only_stops_original_wait(self):
         self.boot()
@@ -1821,6 +1825,7 @@ class TestCodex(Sandbox):
         self.edit("t1", status=dict(state="idle"))
         unknown = self.invoke("open", "--cli", "codex")
         self.assertEqual((unknown["address"], unknown["cli"]), ("t1", "unknown"))
+        self.assertNotIn("hint", unknown)
         self.edit("t1", status=dict(app="codex", state="done"))
         self.assertFalse(self.calls("hc", "run"))
         self.save()
@@ -2071,11 +2076,39 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
                     self.assertEqual(self.mgr("stop")["event"], "stopped")
                     self.assertEqual(wait.result()[1]["event"], "stopped")
                 else:
+                    lost = time.monotonic()
                     self.edit("t2", foreground=dict(name="zsh", pid=os.getpid()))
-                    self.assertEqual(wait.result()[1]["result"], "terminal_gone")
+                    self.assertEqual(wait.result(timeout=30)[1]["result"], "terminal_gone")
+                    self.assertLess(time.monotonic() - lost, 30)
             self.assertFalse(self.lease.exists())
         self.assertFalse(self.calls("codex"))
         self.assertFalse(self.calls("mgr-notify"))
+
+        self.edit("t2", foreground=None)
+        self.ready()
+        key = self.assign()["id"]
+        self.guards.pop("t2").close()
+        self.lease.unlink()
+        self.env["PAUSE"] = "hc ls --label"
+        with ThreadPoolExecutor(1) as pool:
+            wait = pool.submit(self.mgr, "wait", "--wake", rc=None)
+            try:
+                TestReviewFixes.await_condition(self, (self.home / "paused").exists)
+                lost = time.monotonic()
+                self.edit("t2", foreground=dict(name="zsh", pid=os.getpid()))
+            finally:
+                (self.home / "release").touch()
+                self.env.pop("PAUSE")
+            self.assertEqual(wait.result(timeout=30)[1]["result"], "terminal_gone")
+            self.assertLess(time.monotonic() - lost, 30)
+        self.assertFalse(self.lease.exists())
+        self.assertFalse(self.calls("codex"))
+        self.assertFalse(self.calls("mgr-notify"))
+        self.edit("t2", foreground=None)
+        self.assertEqual(self.mgr("show", key)["state"], "sent")
+        self.assertEqual(self.mgr("wait", "--wake")["id"], key)
+        self.assertEqual(self.mgr("wait", "--collect")["id"], key)
+        self.assertEqual(len(self.calls("codex", "queue")), 1)
 
     def test_start_reload(self):
         clone = self.home / "clone"
@@ -2122,6 +2155,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
             watch = pool.submit(self.invoke, "watch", "--wake", rc=None)
             try:
                 TestReviewFixes.await_condition(self, (self.home / "paused").exists)
+                lost = time.monotonic()
                 self.edit("t1", pid=-1)
             finally:
                 (self.home / "release").touch()
@@ -2129,6 +2163,12 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertEqual(portfolio.load(path), before)
         self.assertFalse(self.calls("codex"))
         self.assertFalse(self.calls("mgr-notify"))
+        self.assertLess(time.monotonic() - lost, 30)
+        self.env.pop("PAUSE")
+        self.edit("t1", pid=os.getpid())
+        self.assertTrue(self.invoke("watch", "--wake")["changes"])
+        self.assertTrue(self.invoke("watch", "--collect")["changes"])
+        self.assertEqual(len(self.calls("codex", "queue")), 1)
 
     def test_watch_owner_and_lock(self):
         self.setup_home()
@@ -2321,11 +2361,14 @@ class TestWaitGuard(unittest.TestCase):
     def setUp(self):
         import mgr_wake as wake
         self.wake = wake
+        import tempfile
         self.me = dict(address="t1", created_ms=1, state="live", pid=11,
                        status=dict(state="done", app="codex"), turn=1)
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(patch.dict(os.environ, HC_TERMINAL_ID="t1", CODEX_THREAD_ID="thread"))
+        self.base = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.object(wake, "STATE", self.base))
         self.get = stack.enter_context(patch.object(terms.hc, "get", return_value=self.me))
         self.inside = stack.enter_context(patch.object(terms.hc, "inside", return_value=True))
         self.queue = stack.enter_context(patch.object(wake, "queue", return_value=True))
@@ -2398,6 +2441,148 @@ class TestWaitGuard(unittest.TestCase):
             waiter.check()
         self.queue.assert_not_called()
         self.notice.assert_called_once()
+
+    def test_malformed_self_before_queue(self):
+        from types import SimpleNamespace
+        waiter = self.wake.Wait()
+        self.get.side_effect = [dict(self.me, status=42), dict(self.me, turn="bad"), self.me]
+        space = SimpleNamespace(me=waiter.ref, authorize=lambda: None)
+        args = SimpleNamespace(op="wait", ref="t2@2")
+        with patch.object(terms.hc, "dispatch", return_value=(0, dict(result="stopped"))):
+            self.wake.wait_for_target(args, space, waiter)
+        self.assertIs(waiter.before, self.me)
+        self.queue.assert_called_once()
+        self.notice.assert_not_called()
+
+    def test_monitor_during_notification_lookup(self):
+        waiter = self.wake.Wait(notify=sup.unattended)
+        waiter.before = self.me
+
+        def lookup():
+            self.assertIs(terms.hc.MONITOR, waiter)
+            self.get.return_value = dict(self.me, state="finished")
+            waiter.next_check = 0
+            terms.hc.checkpoint()
+
+        with patch.object(terms, "supervisor", side_effect=lookup):
+            with self.assertRaises(terms.hc.TerminalGone):
+                waiter.confirm()
+        self.assertIsNone(terms.hc.MONITOR)
+        self.notice.assert_not_called()
+
+    def test_registration_retry_releases_state(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        args = sup.arguments(["wait", "--wake"], True)
+        waiter = args.waiter = self.wake.Wait()
+        pending = self.base / "starting"
+        pending.touch()
+        held = []
+
+        @contextmanager
+        def state():
+            held.append(True)
+            try:
+                yield
+            finally:
+                held.pop()
+
+        @contextmanager
+        def contention():
+            self.assertTrue(held)
+            self.assertTrue(waiter.retryable)
+            waiter.next_check = 0
+            self.get.side_effect = terms.hc.Failure(cause="offline")
+            terms.hc.checkpoint()
+            self.fail("registration proceeded offline")
+            yield
+
+        def retry():
+            self.assertFalse(held)
+            pending.write_text(waiter.ref)
+            return False
+
+        space = SimpleNamespace(me=waiter.ref, sid="a", space_lock=contention)
+        with waiter.monitor(), patch.object(terms, "STATE", self.base), patch.object(sup, "state_lock", state), \
+                patch.object(terms.hc.Space, "current", return_value=space), patch.object(waiter, "retry", retry):
+            self.assertEqual(sup.manager_session(args, pending)["event"], "stopped")
+        self.queue.assert_not_called()
+
+    def test_remote_wake_respects_local_cooldown(self):
+        from types import SimpleNamespace
+        from contextlib import contextmanager
+        ref = terms.hc.ref(self.me)
+        args = SimpleNamespace(op="wake")
+        obs = object.__new__(terms.Observation)
+        obs.manager, obs.reference, obs.space = self.me, ref, None
+        obs.path, obs.can_wake = self.base / "observation", True
+        obs.data = dict(read=[None, None, "not_needed"])
+        held = []
+
+        @contextmanager
+        def lock():
+            held.append(True)
+            try:
+                yield
+            finally:
+                held.pop()
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sup, "state_lock", lock))
+            stack.enter_context(patch.object(sup, "locked_command", lambda args: obs.wake(1)))
+            stack.enter_context(patch.object(terms, "PAUSE", self.base / "pause"))
+            stack.enter_context(patch.object(self.wake, "lookup", return_value={}))
+            stack.enter_context(patch.object(self.wake, "remote_result", return_value="started"))
+            clock = stack.enter_context(patch.object(self.wake.time, "time", return_value=100))
+
+            def resume(seconds):
+                self.assertFalse(held)
+                self.assertNotIn("sent", obs.data)
+                self.queue.assert_not_called()
+                clock.return_value = 160
+
+            self.wake.time.sleep.side_effect = resume
+            self.wake.empty(ref)
+            self.assertEqual(sup.command(args), "started")
+            self.assertEqual(clock(), 160)
+            self.queue.assert_called_once()
+
+    def test_parallel_failure_cooldown(self):
+        from threading import Event
+        from types import SimpleNamespace
+        space = SimpleNamespace(me="t1@1", authorize=lambda: None)
+        entered, contended, finished = Event(), Event(), Event()
+        sends = []
+        with patch.object(self.wake.time, "time", return_value=100) as clock, \
+                patch.object(terms.hc, "dispatch", side_effect=terms.hc.Failure("unknown")), \
+                patch.object(self.wake.time, "sleep") as sleep, ThreadPoolExecutor(2) as pool:
+            def queue(*args):
+                sends.append(clock())
+                entered.set()
+                self.assertTrue(contended.wait(3))
+                return True
+
+            def retry(seconds):
+                if not finished.is_set():
+                    contended.set()
+                    self.assertTrue(finished.wait(3))
+                clock.return_value += seconds
+
+            def run(ref):
+                args = SimpleNamespace(op="wait", ref=ref)
+                self.wake.wait_for_target(args, space, self.wake.Wait())
+
+            sleep.side_effect = retry
+            self.queue.side_effect = queue
+            first = pool.submit(run, "t2@2")
+            self.assertTrue(entered.wait(3))
+            second = pool.submit(run, "t3@3")
+            try:
+                first.result(timeout=5)
+            finally:
+                finished.set()
+            second.result(timeout=5)
+        self.assertEqual(sends, [100, 160])
 
     def test_cooldown_dispatch(self):
         import tempfile

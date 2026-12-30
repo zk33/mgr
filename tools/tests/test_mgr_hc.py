@@ -762,6 +762,9 @@ class Commands(unittest.TestCase):
         self.manager()
         self.env["CODEX_THREAD_ID"] = "old-thread"
         self.edit("t1", status=dict(state="working", app="codex"))
+        self.assertEqual(self.invoke("handoff", "wait", "--wake", rc=1)["state"], "none")
+        self.assertFalse(self.calls("codex"))
+        self.assertFalse(self.calls("mgr-notify"))
         for state in ("accepted", "rejected", "cancelled"):
             self.offer(state=state)
             self.invoke("handoff", "wait", "--wake", rc=int(state != "accepted"))
@@ -777,11 +780,18 @@ class Commands(unittest.TestCase):
         self.env["CODEX_THREAD_ID"] = "old-thread"
         self.edit("t1", status=dict(state="done", app="codex"))
         with self.paused("hc get t2", "handoff", "wait", "--wake") as proc:
+            lost = time.monotonic()
             self.put(missing="t1")
             (self.home / "release").touch()
             self.assertEqual(json.loads(proc.communicate(timeout=14)[0])["result"], "terminal_gone")
         self.assertFalse(self.calls("codex"))
         self.assertFalse(self.calls("mgr-notify"))
+        self.assertLess(time.monotonic() - lost, 30)
+        self.put(missing=None)
+        self.assertEqual(json.loads(self.record.read_text())["handoff"]["state"], "offered")
+        self.offer(state="accepted")
+        self.assertEqual(self.invoke("handoff", "wait", "--wake")["state"], "accepted")
+        self.assertEqual(len(self.calls("codex", "queue")), 1)
 
     def test_wait_lost_before_queue(self):
         self.boot()
@@ -789,11 +799,16 @@ class Commands(unittest.TestCase):
         self.edit("t1", status=dict(state="done", app="codex"))
         ref = self.spawn()["ref"]
         with self.paused("hc get t2", "wait", ref, "--wake") as proc:
+            lost = time.monotonic()
             self.edit("t1", created_ms=99)
             (self.home / "release").touch()
             self.assertEqual(json.loads(proc.communicate(timeout=8)[0])["result"], "terminal_gone")
         self.assertFalse(self.calls("codex"))
         self.assertFalse(self.calls("mgr-notify"))
+        self.assertLess(time.monotonic() - lost, 30)
+        self.edit("t1", created_ms=1)
+        self.assertEqual(self.invoke("wait", ref, "--wake")["result"], "stopped")
+        self.assertEqual(len(self.calls("codex", "queue")), 1)
 
     def test_09_wait(self):
         self.boot()
