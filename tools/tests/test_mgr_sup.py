@@ -1818,6 +1818,10 @@ class TestCodex(Sandbox):
         existing = self.invoke("open", "--cli", "claude")
         self.assertEqual(existing["cli"], "codex")
         self.assertIn("hint", existing)
+        self.edit("t1", status=dict(state="idle"))
+        unknown = self.invoke("open", "--cli", "codex")
+        self.assertEqual((unknown["address"], unknown["cli"]), ("t1", "unknown"))
+        self.edit("t1", status=dict(app="codex", state="done"))
         self.assertFalse(self.calls("hc", "run"))
         self.save()
         self.assertEqual(self.invoke("status")["manager_launch"]["cli"], "codex")
@@ -1835,7 +1839,12 @@ class TestCodex(Sandbox):
         before = read(path) if path.exists() else None
         first = self.invoke("watch", "--wake")
         self.assertTrue(first["changes"])
-        self.assertEqual(read(path) if path.exists() else None, before)
+        after = read(path)
+        for change in first["changes"]:
+            key = change["project"] or ""
+            kind = change["kind"]
+            self.assertEqual(after.get(key, {}).get(kind), (before or {}).get(key, {}).get(kind))
+        self.assertIn("limits", after[""])
         self.assertCountEqual(self.invoke("watch", "--collect")["changes"], first["changes"])
         self.assertFalse(self.invoke("watch", "--collect")["changes"])
         self.assertGreater(read(self.state / "wake/t1@1.cooldown"), time.time()+55)
@@ -1870,6 +1879,137 @@ class TestCodex(Sandbox):
             self.assertTrue(call[-1].startswith("[mgr-wake]"))
             self.assertNotIn("private request", call[-1])
             self.assertIn("mgr-hc directive wait --collect", call[-1])
+
+    def test_sent_recovery(self):
+        self.boot()
+        key = self.assign()["id"]
+        self.guards.pop("t2").close()
+        self.lease.unlink()
+        self.put(queue_error=True)
+        self.mgr("wait", "--wake", rc=3)
+        self.assertFalse(self.project()["wake_allowed"])
+        self.put(queue_error=False, queue_target="t2")
+        for turn in (1, 2):
+            self.edit("t2", status=dict(app="codex", state="done"), turn=turn)
+            self.assertEqual(self.project()["state"], "in_progress")
+            put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time()-121)))
+            project = self.project()
+            self.assertEqual(project["wake_allowed"], turn == 1)
+            self.assertEqual(project["wake_failed"], turn == 2)
+            self.invoke("read", "a")
+            self.invoke("wake", "a", "--turn", str(turn), rc=0 if turn == 1 else 1)
+        self.assertEqual(len(self.calls("codex", "queue")), 2)
+        self.assertEqual(self.mgr("show", key)["state"], "sent")
+        self.assertEqual(self.mgr("wait", "--wake")["id"], key)
+        self.assertEqual(self.mgr("wait", "--collect")["event"], "directive")
+        self.assertEqual(self.mgr("wait", "--collect")["event"], "none")
+
+    def test_claude_sent(self):
+        self.edit("t2", status=dict(app="claude", state="done"))
+        self.boot()
+        self.assign()
+        self.edit("t2", status=dict(app="claude", state="done"))
+        self.assertFalse(self.project()["wake_allowed"])
+        self.guards.pop("t2").close()
+        self.lease.unlink()
+        self.project()
+        put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time()-121)))
+        self.assertTrue(self.project()["wake_allowed"])
+        labels = dict(self.term("t2")["labels"], **{"mgr.kind": "persona"})
+        self.plain("t3", labels=labels, status=dict(app="codex", state="working"))
+        self.assertFalse(self.project()["wake_allowed"])
+        self.edit("t3", state="finished")
+        self.invoke("read", "a")
+        self.invoke("pause")
+        self.assertEqual(self.invoke("wake", "a", "--turn", "1", rc=1)["cause"], "paused")
+        self.assertFalse(self.calls("hc", "send"))
+
+    def test_stop_late_queue(self):
+        self.boot()
+        key = self.assign()["id"]
+        self.guards.pop("t2").close()
+        self.assertEqual(self.mgr("wait", "--wake")["id"], key)
+        self.assertFalse(self.lease.exists())
+        self.mgr("stop")
+        self.mgr("list")
+        self.assertEqual(self.mgr("wait", "--collect")["event"], "stopped")
+        self.assertEqual(self.mgr("show", key)["state"], "sent")
+        self.assertFalse((self.state / "wake/t2@2.cooldown").exists())
+        self.assertEqual(self.mgr("wait", "--wake")["id"], key)
+        self.assertEqual(self.mgr("wait", "--collect")["id"], key)
+        self.mgr("stop")
+        self.plain("t3", labels=self.term("t2")["labels"], status=dict(state="done", app="codex"))
+        put(self.record, dict(manager_ref="t3@3"))
+        self.assertEqual(self.mgr("wait", "--collect", me="t3")["event"], "none")
+
+    def test_unattended_notice(self):
+        key = self.accepted()
+        self.ask(key)
+        self.invoke("pause")
+        self.put(queue_error=True)
+        self.assertEqual(self.mgr("wait", "--wake", rc=3)["result"], "wake_failed")
+        self.assertEqual(len(self.calls("mgr-notify")), 1)
+        self.mgr("stop")
+        self.assertEqual(self.mgr("wait", "--collect")["event"], "stopped")
+        self.assertFalse(self.mgr("show", key)["questions"][0].get("unattended"))
+
+    def test_retry_without_shared_locks(self):
+        self.boot()
+        key = self.assign()["id"]
+        self.guards.pop("t2").close()
+        self.lease.unlink()
+        fake = self.bin / "hc"
+        fake.write_text(fake.read_text().replace('cmd = args[0]', """cmd = args[0]
+if os.getenv("FAIL_BEFORE_QUEUE"):
+    marker = home / "lookup"
+    if cmd == "ls":
+        marker.touch()
+    if cmd == "get" and args[1] == "t2" and marker.exists():
+        if marker.stat().st_size:
+            (home / "retrying").touch()
+            fail("offline")
+        marker.write_text("sampled")
+"""))
+        with ThreadPoolExecutor(1) as pool:
+            self.env["FAIL_BEFORE_QUEUE"] = "1"
+            wait = pool.submit(self.mgr, "wait", "--wake", rc=None)
+            TestReviewFixes.await_condition(self, (self.home / "retrying").exists)
+            self.env.pop("FAIL_BEFORE_QUEUE")
+            self.assertEqual(self.project()["state"], "in_progress")
+            self.assertEqual(self.mgr("stop")["event"], "stopped")
+            self.assertEqual(wait.result()[1]["event"], "stopped")
+        self.assertFalse(self.calls("codex"))
+        self.assertEqual(self.mgr("show", key)["state"], "sent")
+
+    def test_startup_lock(self):
+        self.setup_home()
+        self.save()
+        self.setup_manager()
+        with (self.state / "state.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with ThreadPoolExecutor(1) as pool:
+                before = len(self.calls("hc", "get", "t2"))
+                wait = pool.submit(self.mgr, "wait", "--wake", rc=None)
+                TestReviewFixes.await_condition(self, lambda: len(self.calls("hc", "get", "t2")) > before)
+                self.edit("t2", state="finished")
+                self.assertEqual(wait.result(timeout=20)[1]["result"], "terminal_gone")
+        self.assertFalse(self.calls("codex"))
+
+    def test_failure_delivery(self):
+        self.setup_home()
+        self.save()
+        self.setup_manager()
+        path = self.state / "watch.json"
+        path.write_text("not JSON")
+        self.invoke("watch", "--wake", rc=3)
+        self.assertIn("watch --collect", self.calls("codex")[-1][-1])
+        self.edit("t1", state="finished")
+        self.put(queue_error=True)
+        self.put(ls_error=True)
+        self.assertEqual(self.mgr("wait", "--wake", rc=3)["result"], "wake_failed")
+        self.assertIn("directive wait --collect", self.calls("codex")[-1][-1])
+        self.assertEqual(len(self.calls("codex")), 2)
+        self.assertEqual(len(self.calls("mgr-notify")), 1)
 
     def test_remote_wake(self):
         self.boot()
@@ -2035,6 +2175,37 @@ class TestCodex(Sandbox):
 
 
 class TestWakeLogic(unittest.TestCase):
+    def test_silent_changes(self):
+        import tempfile
+        def project(name, state):
+            return dict(id=name, state=state, goal=None, goal_hash=None, goal_error=None,
+                        wake_allowed=state == "lapsed", wake_failed=False, directives=[], questions=[])
+        for state in ("ready", "lapsed"):
+            sample = dict(used_percent=0, resets_at=portfolio.stamp(20))
+            summary = dict(home={}, report=dict(due=True), paused=False,
+                           projects=[project("a", state), project("b", "busy")],
+                           usage={"claude": dict(windows=[sample])})
+            with tempfile.TemporaryDirectory() as d, patch.object(sup, "WATCH", Path(d) / "watch"), \
+                    patch("mgr_portfolio.time.time") as clock:
+                clock.return_value = 10
+                sup.changes(summary)
+                summary["projects"] = [project("a", "busy"), project("b", "ready")]
+                summary["report"]["due"] = False
+                sample["used_percent"] = 100
+                self.assertEqual([x["project"] for x in sup.changes(summary, consume=False)], ["b"])
+                summary["projects"][0] = project("a", state)
+                summary["report"]["due"] = True
+                sample["used_percent"] = None
+                clock.return_value = 21
+                events = sup.changes(summary, consume=False)
+                expected = ["state", "state", "report", "usage"]
+                if state == "lapsed":
+                    expected.append("wake_allowed")
+                self.assertCountEqual([e["kind"] for e in events], expected)
+                self.assertCountEqual(sup.changes(summary, consume=False), events)
+                self.assertCountEqual(sup.changes(summary), events)
+                self.assertEqual(sup.changes(summary), [])
+
     def test_turns(self):
         import mgr_wake as wake
         def term(state, turn):
@@ -2074,6 +2245,13 @@ class TestWakeLogic(unittest.TestCase):
                 with self.subTest(entry=entry):
                     llm.CONFIG.write_text("manager:\n  " + entry)
                     rejected()
+            for raw in ("  manager:", "{manager: {model: codex}}", "---", "? manager",
+                        "<<: *other", "manager:\n- other", r'"manag\er":', "manager:\n  effort: 0x10",
+                        "manager:\n  effort: 1_0", "manager:\n  effort: model+", "manager:\n  effort: a:"):
+                llm.CONFIG.write_text(raw)
+                rejected()
+            llm.CONFIG.write_text("\ufeffother:\n- arbitrary\n'manager':\n  model: codex\n  effort: '0x10'")
+            self.assertEqual(llm.manager("claude"), dict(cli="codex", effort="0x10", concreteModel=None))
             llm.CONFIG.write_text("manager:\n  model: agy")
             rejected("unsupported_cli")
             for model, cli in (("claude-code", "claude"), ("codex", "codex")):
@@ -2190,6 +2368,87 @@ class TestWaitGuard(unittest.TestCase):
         self.assertEqual(error.exception.data["result"], "wake_failed")
         self.notice.assert_called_once()
         self.queue.assert_called_once()
+
+    def test_identity_retry(self):
+        waiter = self.wake.Wait()
+        waiter.retryable = True
+        self.inside.side_effect = [terms.hc.Failure(), True, True]
+        with self.assertRaises(self.wake.Retry):
+            waiter.send("test")
+        self.queue.assert_not_called()
+        self.assertTrue(waiter.retry())
+        waiter.send("test")
+        self.queue.assert_called_once()
+
+    def test_unknown_cli_timeout(self):
+        waiter = self.wake.Wait()
+        self.get.return_value = dict(self.me, status=dict(state="done"))
+        with patch.object(self.wake.time, "monotonic") as clock:
+            for seconds in (0, 59):
+                clock.return_value = seconds
+                with self.assertRaises(self.wake.Retry):
+                    waiter.send("test")
+            clock.return_value = 60
+            waiter.send("test")
+            with self.assertRaises(terms.hc.Failure) as failure:
+                waiter.confirm()
+            self.assertEqual(failure.exception.data["result"], "wake_failed")
+        self.get.return_value = dict(self.me, status=dict(state="done", app="claude"))
+        with self.assertRaises(terms.hc.TerminalGone):
+            waiter.check()
+        self.queue.assert_not_called()
+        self.notice.assert_called_once()
+
+    def test_cooldown_dispatch(self):
+        import tempfile
+        from types import SimpleNamespace
+        space = SimpleNamespace(me="t1@1", authorize=lambda: None)
+        args = SimpleNamespace(op="wait", ref="t2@2")
+        with tempfile.TemporaryDirectory() as d, patch.object(self.wake, "STATE", Path(d)), \
+                patch.object(self.wake.time, "time", return_value=10) as clock, \
+                patch.object(terms.hc, "dispatch", side_effect=terms.hc.Failure("unknown")), \
+                patch.object(self.wake.time, "sleep") as sleep:
+            sleep.side_effect = lambda seconds: setattr(clock, "return_value", clock()+seconds)
+            sends = []
+            self.queue.side_effect = lambda *args: sends.append(clock()) or True
+            self.wake.empty(space.me)
+            for _ in range(2):
+                self.wake.wait_for_target(args, space, self.wake.Wait())
+            self.assertEqual(sends, [70, 130])
+
+    def test_deferred_pr(self):
+        from types import SimpleNamespace
+        import tempfile
+        with tempfile.TemporaryDirectory() as d, ExitStack() as stack:
+            base = Path(d)
+            for module in (self.wake, terms, sup):
+                stack.enter_context(patch.object(module, "STATE", base))
+            stack.enter_context(patch.object(sup, "CONFIG", base))
+            stack.enter_context(patch.object(sup, "PAUSE", base / "pause"))
+            stack.enter_context(patch.object(sup.directives, "records", return_value=[]))
+            clock = stack.enter_context(patch.object(self.wake.time, "time"))
+            space = SimpleNamespace(me="t1@1", sid="a", root="project", authorize=lambda: {})
+            project = SimpleNamespace(projects={"a": {"root": space.root}}, policy={}, error=None)
+            for state in ("merged", "closed"):
+                item = dict(id="item", root=space.root, project="a", state="pr",
+                            sha="abc", pr="url", history=[dict(at="now")], questions=[])
+                stack.enter_context(patch.object(sup.directives, "records", return_value=[item]))
+                args = sup.arguments(["wait", "--wake"], True)
+                args.waiter = self.wake.Wait()
+                clock.return_value = 100
+                put(terms.receiver(space), dict(at=portfolio.stamp(), token="token"))
+                self.wake.empty(space.me)
+                sent = []
+                self.queue.side_effect = lambda *args: sent.append(clock()) or True
+                for second in (100, 159, 160):
+                    clock.return_value = second
+                    checks = {sup.directives.pr_version(item): state} if second == 100 else {}
+                    result = sup.manager_command(args, space, "token", project, (True, False, checks))
+                    if second < 160:
+                        self.assertIsNone(result)
+                self.assertEqual(result["pr_state"], state)
+                self.assertEqual(sent, [160])
+                self.assertNotIn("pr_state", item)
 
     def test_busy_and_blocked_do_not_expire(self):
         for state in ("working", "blocked"):

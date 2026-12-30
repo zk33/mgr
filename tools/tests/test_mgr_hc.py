@@ -734,6 +734,29 @@ class Commands(unittest.TestCase):
         self.assertEqual(len(self.calls("mgr-notify", "--type", "confirmation")), 1)
         self.assertEqual(len(self.calls("codex", "queue")), 4)
 
+    def test_target_failures_queue(self):
+        self.boot()
+        self.env["CODEX_THREAD_ID"] = "manager-thread"
+        self.edit("t1", status=dict(state="done", app="codex"))
+        ref = self.spawn()["ref"]
+        for i, fault in enumerate(("missing", "offline", "malformed"), 1):
+            self.put(missing=None, offline=None)
+            if fault == "malformed":
+                self.edit(status=42)
+            else:
+                self.put(**{fault: "t2"})
+            result = self.invoke("wait", ref, "--wake", rc=1 if fault == "missing" else 3)
+            calls = self.calls("codex", "queue")
+            self.assertEqual(len(calls), i)
+            self.assertIn("result=" + result["result"], calls[-1][-1])
+            self.assertIn("cause=", calls[-1][-1])
+            cooldown = self.home / "state/mgr/supervisor/wake/t1@1.cooldown"
+            self.assertGreater(float(cooldown.read_text()), time.time()+50)
+            cooldown.unlink()
+        self.record.write_text(json.dumps(dict(manager_ref="t9@9")))
+        self.invoke("wait", ref, "--wake", rc=1)
+        self.assertEqual(len(self.calls("codex")), 3)
+
     def test_handoff_queue(self):
         self.boot()
         self.manager()

@@ -23,8 +23,7 @@ def scalar(key, value):
             invalid(key, "invalid quoted string")
         value = value[1:-1]
     elif (value.lower() in ("true", "false", "null", "~", "yes", "no", "on", "off")
-          or re.fullmatch(r"[+]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", value)
-          or value.startswith(("[", "{", "&", "*", "!", ">", "|", "@", "`", "%", "?", ":"))
+          or not re.fullmatch(r"[A-Za-z][A-Za-z0-9._/@:\[\]-]*", value)
           or value.endswith(":")):
         invalid(key, "expected string")
     if not value or value.startswith("-") or any(
@@ -35,24 +34,31 @@ def scalar(key, value):
 
 def mapping(raw):
     fields = {}
-    active = found = empty = False
-    indent = None
-    for line in raw.split("\n"):
+    role = indent = None
+    found = empty = False
+    for line in raw.removeprefix("\ufeff").split("\n"):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        if not line[0].isspace():
-            active = bool(re.match(r"""^(?:manager|'manager'|"manager")(?=\s|:|$)""", line))
-            if not active:
+        if not line[0].isspace() and not line.startswith("- "):
+            match = re.fullmatch(r"""([\w.-]+|"[^"\\]*"|'[^'\\]*') *:( .*)?""", line)
+            if not match:
+                invalid("manager", "expected top-level role mapping")
+            role = match[1][1:-1] if match[1].startswith(("'", '"')) else match[1]
+            if role == "<<":
+                invalid("manager", "merge keys are unsupported")
+            if role != "manager":
                 continue
             if found:
                 invalid("manager", "duplicate key")
             found = True
-            match = re.fullmatch(r"""(?:manager|'manager'|"manager") *:(?: +(\{\}))?(?: +#.*)? *""", line)
-            if not match:
+            value = (match[2] or "").split(" #", 1)[0].strip()
+            if value not in ("", "{}"):
                 invalid("manager", "expected indented mapping or {}")
-            empty = bool(match[1])
+            empty = value == "{}"
             continue
-        if not active:
+        if role is None:
+            invalid("manager", "unexpected indentation or sequence")
+        if role != "manager":
             continue
         match = re.fullmatch(r"""( +)([\w-]+) *: +("[^"]*"|'[^']*'|\S+)(?: +#.*)? *""", line)
         if empty or not match or (indent and indent != match[1]):

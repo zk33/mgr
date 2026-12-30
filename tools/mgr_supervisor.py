@@ -24,7 +24,7 @@ WATCH = STATE / "watch.json"
 def arguments(argv, manager):
     sub = hc.Parser()
     commands = sub.add_subparsers(dest="op", required=True)
-    sub.set_defaults(wake=False, collect=False, waiter=None)
+    sub.set_defaults(wake=False, collect=False, waiter=None, pending_pr={})
     wait = commands.add_parser("wait" if manager else "watch")
     mode = wait.add_mutually_exclusive_group()
     mode.add_argument("--wake", action="store_true")
@@ -277,7 +277,17 @@ def changes(summary, *, consume=True):
                 continue
             if old != new and (kind not in ("report", "wake_allowed", "wake_failed") or new):
                 result.append({"project": key or None, "kind": kind, "from": old, "to": new})
-    if consume and current != previous:
+    if not consume:
+        # Advance silent transitions even while unrelated notifications are pending.
+        for change in result:
+            key, kind = change["project"] or "", change["kind"]
+            if kind == "usage":
+                current[""]["limits"].update(change["from"])
+            elif kind in previous.get(key, {}):
+                current.setdefault(key, {})[kind] = previous[key][kind]
+            else:
+                current[key].pop(kind, None)
+    if current != previous:
         write(WATCH, current)
     return result
 
@@ -432,11 +442,16 @@ def manager_queries(space, portfolio, key, poll):
         return {signature: future.result() for signature, future in checks.items()}
 
 
+def stop_marker(space):
+    return STATE / "receivers" / f"{space.sid}.{space.me}.stopped"
+
+
 def manager_command(args, space, token, portfolio, observations):
     data = space.authorize()
     path = terminals.receiver(space)
     lease = load(path, {})
     if args.op == "stop":
+        write(stop_marker(space), dict(ref=space.me))
         starting = stop_starting(space.me)
         if lease.get("ref") == space.me:
             if not terminals.waiter_alive(space, space.me):
@@ -454,7 +469,8 @@ def manager_command(args, space, token, portfolio, observations):
     require(key, "not_enrolled")
     if args.op == "wait":
         if args.collect:
-            if space.me in args.pending.read_text().splitlines() or (lease.get("ref") == space.me and lease.get("stop")):
+            if (stop_marker(space).exists() or space.me in args.pending.read_text().splitlines()
+                    or (lease.get("ref") == space.me and lease.get("stop"))):
                 return stopped()
         elif lease.get("token") == token and lease.get("stop"):
             return stopped()
@@ -475,6 +491,11 @@ def manager_command(args, space, token, portfolio, observations):
         if pr_states and not args.collect:
             lease["polled"] = stamp()
             write(path, lease)
+        if args.wake:
+            # Keep the exact PR incarnation until delivery. Collection queries it anew.
+            args.pending_pr.update((key, value) for key, value in pr_states.items()
+                                   if value in ("merged", "closed"))
+            pr_states = args.pending_pr
         result = inbox.poll(items, space, not offered and not busy,
                             available and not PAUSE.exists(), pr_states, consume=not args.wake)
         if args.collect and not result:
@@ -483,6 +504,7 @@ def manager_command(args, space, token, portfolio, observations):
         if args.waiter and result:
             if args.waiter.delay():
                 return None
+            args.waiter.notify = True if result["event"] == "unattended" else unattended
             args.waiter.send("mgr-hc directive wait --collect を実行してください。")
         return result
     if args.op == "answer":
@@ -529,9 +551,29 @@ def stop_starting(ref):
     return pids
 
 
+def unattended():
+    try:
+        return not terminals.supervisor()
+    except hc.ERRORS:
+        return True
+
+
 def run_manager(args):
     if args.op != "wait":
-        return authenticated_manager(args)
+        return manager_session(args, None)
+    if not args.wake:
+        return register_wait(args)
+    args.waiter = wakeup.Wait(notify=unattended, defer=True)
+    with args.waiter.monitor():
+        result = register_wait(args)
+    args.waiter.retryable = False
+    args.waiter.confirm()
+    if isinstance(result, hc.Failure):
+        raise result
+    return result
+
+
+def register_wait(args):
     address = os.getenv("HC_TERMINAL_ID", "")
     require(hc.LOCAL_ADDRESS.fullmatch(address), "not_manager")
     folder = STATE / "receivers"
@@ -542,27 +584,19 @@ def run_manager(args):
         fcntl.flock(fd, fcntl.LOCK_EX)
     with fd:
         try:
-            return authenticated_manager(args, pending)
+            if args.waiter:
+                args.waiter.start()
+            return manager_session(args, pending)
         finally:
             if pending.exists():
                 with state_lock():
                     pending.unlink(missing_ok=True)
 
 
-def authenticated_manager(args, pending=None):
-    if args.wake:
-        args.waiter = wakeup.Wait(notify=False)
-        with args.waiter.monitor():
-            result = manager_session(args, pending)
-        args.waiter.confirm()
-        return result
-    return manager_session(args, pending)
-
-
 def manager_session(args, pending):
     space = hc.Space.current(with_title=False)
     me = terminals.live(space.me)
-    require(me and hc.inside(me.get("pid")), "not_manager")
+    require(me and (args.waiter or hc.inside(me.get("pid"))), "not_manager")
     if args.waiter:
         require(args.waiter.ref == space.me, "identity")
     if args.op != "wait":
@@ -583,6 +617,8 @@ def manager_session(args, pending):
         # lock used by stop. A null heartbeat keeps startup out of ready.
         with state_lock(), space.space_lock():
             if hc.record(space.path)["manager_ref"] != space.me or space.me in pending.read_text().splitlines():
+                return stopped()
+            if args.collect and stop_marker(space).exists():
                 return stopped()
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -606,11 +642,56 @@ def manager_session(args, pending):
 
         try:
             require(hc.identity(space.root)[1] == space.sid, "identity")
-            return manager_loop(args, space, token, release)
+            if not args.waiter:
+                return manager_loop(args, space, token, release)
+            args.waiter.retryable = True
+            try:
+                return receiver_wait(args, space, token, release)
+            finally:
+                args.waiter.retryable = False
         finally:
             if not released:
                 with state_lock():
                     release()
+
+
+def wait_error(exc):
+    return exc if isinstance(exc, hc.Failure) else hc.Failure(cause=type(exc).__name__)
+
+
+def receiver_wait(args, space, token, release):
+    waiter = args.waiter
+    failure = None
+    while True:
+        try:
+            if failure is None:
+                try:
+                    return manager_loop(args, space, token, release)
+                except (hc.TerminalGone, wakeup.Retry):
+                    raise
+                except Exception as exc:
+                    if waiter.before is not None:
+                        raise
+                    failure = wait_error(exc)
+            with state_lock(), space.space_lock():
+                lease = load(terminals.receiver(space), {})
+                try:
+                    manager = hc.record(space.path)["manager_ref"]
+                except hc.ERRORS:
+                    raise wakeup.Retry() from None
+                if manager != space.me or lease.get("token") != token or lease.get("stop"):
+                    return stopped()
+                if not waiter.delay():
+                    waiter.send("mgr-hc directive wait --collect を実行してください。", failed=True)
+                    release()
+                    return failure
+            time.sleep(1)
+            waiter.checkpoint()
+        except wakeup.Retry:
+            while not waiter.retry():
+                lease = load(terminals.receiver(space), {})
+                if lease.get("stop") or lease.get("token") != token:
+                    return stopped()
 
 
 def prepare_manager(op, space, token, collect=False):
@@ -626,13 +707,14 @@ def prepare_manager(op, space, token, collect=False):
         lease = load(path, {})
         if op == "wait" and not collect:
             require(lease.get("token") == token, "receiver_changed")
+            if lease.get("stop"):
+                return portfolio, None
             if lease["at"] is None:
                 require(CONFIG.exists(), "not_enrolled")
+                stop_marker(space).unlink(missing_ok=True)
                 terminals.wait_started(space)
                 lease["at"] = stamp()
                 write(path, lease)
-            if lease.get("stop"):
-                return portfolio, None
     poll = op == "wait" and (collect or age(lease.get("polled")) >= portfolio.policy["pr_poll_minutes"] * 60)
     states = manager_queries(space, portfolio, key, poll)
     if op == "list":
@@ -691,15 +773,71 @@ def manager_loop(args, space, token=None, release=None):
             if args.waiter and args.waiter.before is not None:
                 release()
             if result is None:
+                delay = args.waiter.delay() if args.waiter else 0
+                retry_at = time.monotonic() + delay if delay else float("inf")
                 baseline = signals(space)
                 heartbeat = load(path)["at"]
         if args.op == "stop":
             return confirm_stop(space, *result)
         if result is not None:
             return result
-        while age(heartbeat) < 30 and signals(space) == baseline:
+        while age(heartbeat) < 30 and signals(space) == baseline and time.monotonic() < retry_at:
             hc.checkpoint()
             time.sleep(1)
+
+
+def watch_wait(args):
+    waiter = wakeup.Wait()
+    args.waiter = waiter
+    failure = None
+    with waiter.monitor(), wakeup.exclusive(waiter.ref):
+        terminals.authorize()
+        waiter.retryable = True
+        while True:
+            try:
+                if failure is None:
+                    try:
+                        result = command(args)
+                    except (hc.TerminalGone, wakeup.Retry):
+                        raise
+                    except Exception as exc:
+                        if waiter.before is not None:
+                            raise
+                        failure = wait_error(exc)
+                    else:
+                        if result is not None:
+                            break
+                        for _ in range(20):
+                            time.sleep(1)
+                            waiter.checkpoint()
+                        continue
+                with state_lock():
+                    try:
+                        owner = terminals.current()
+                    except hc.ERRORS:
+                        raise wakeup.Retry() from None
+                    if not owner:
+                        raise wakeup.Retry()
+                    if owner != waiter.ref:
+                        raise failure
+                    if not waiter.delay():
+                        waiter.send("mgr-sup watch --collect を実行してください。", failed=True)
+                        break
+                time.sleep(1)
+                waiter.checkpoint()
+            except wakeup.Retry:
+                while not waiter.retry():
+                    try:
+                        owner = terminals.current()
+                    except hc.ERRORS:
+                        continue
+                    if owner and owner != waiter.ref:
+                        require(False, "not_supervisor")
+    waiter.retryable = False
+    waiter.confirm()
+    if failure:
+        raise failure
+    return result
 
 
 def cli(argv, manager=False):
@@ -709,16 +847,7 @@ def cli(argv, manager=False):
         if manager:
             result = run_manager(args)
         elif args.wake:
-            args.waiter = wakeup.Wait()
-            with args.waiter.monitor(), wakeup.exclusive(args.waiter.ref):
-                while True:
-                    result = command(args)
-                    if result is not None:
-                        break
-                    for _ in range(20):
-                        time.sleep(1)
-                        hc.checkpoint()
-            args.waiter.confirm()
+            result = watch_wait(args)
         else:
             while True:
                 result = command(args)

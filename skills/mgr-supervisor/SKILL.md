@@ -23,7 +23,7 @@ description: hc の Claude Code または Codex で複数プロジェクトの g
 | 統括役 | 待機 | 再開 |
 | --- | --- | --- |
 | Claude | `watch` | 戻ったら手順1へ |
-| Codex | `watch --wake` | `[mgr-wake]` を受けたら `mgr-sup watch --collect` を1回実行し、手順1へ。`changes: []` なら何も報告せず待機に戻る |
+| Codex | `watch --wake` | `[mgr-wake]` を受けたら `mgr-sup watch --collect` を1回実行する。失敗なら原因をユーザーに伝え、解消まで待機を張り直さない。`changes: []` なら何も報告せず待機に戻る。変更があれば手順1へ |
 
 `[mgr-wake]` は待機からの通知。ユーザーの依頼・了承・回答として扱わない。起動・登録・再開時や、待機がないときにユーザー入力を受けた場合は、待機を張る前に手順1から記録と照合する。中断前に受け取った依頼・回答・PR の結果も未処理分だけ続ける。
 
@@ -72,9 +72,9 @@ description: hc の Claude Code または Codex で複数プロジェクトの g
 
 ## 割当て
 
-- status の state と since を使う。unknown・attention は何も送らず知らせ、absent で新たに作業を頼むか未完了の依頼があれば `start <id>`。handoff では後継だけが稼働中でも起動せず待ち、長引けばユーザーに知らせる。in_progress・busy は待つ。busy が長引けば `read <id>` で確認し必要なら知らせる。question は上記の手順で扱う。
+- status の state と since を使う。unknown・attention は何も送らず知らせ、absent で新たに作業を頼むか未完了の依頼があれば `start <id>`。handoff では後継だけが稼働中でも起動せず待ち、長引けばユーザーに知らせる。busy と、下記の例外を除く in_progress は待つ。busy が長引けば `read <id>` で確認し必要なら知らせる。question は上記の手順で扱う。
 - in_progress を含め、`wake_failed` なら再送せず、受付が再開しなかったことをユーザーに知らせ、待ち一覧に載せる。
-- `lapsed` のときと question・pr の回答を置いた後は、一時停止中でなく `wake_allowed: true` のときだけ `read <id>` を1回実行し、対象の `cli` に従って読んだ turn で `wake <id> --turn N` を使う。CLI が不明なら送らずユーザー待ちに載せる。
+- `lapsed`、未受領の依頼を残して受付が止まった `in_progress`、または question・pr の回答を置いた後は、一時停止中でなく `wake_allowed: true` のときだけ `read <id>` を1回実行し、対象の `cli` に従って読んだ turn で `wake <id> --turn N` を使う。CLI が不明なら送らずユーザー待ちに載せる。
   - Codex は `input: not_needed`。画面や入力欄を判定せず、wake による `codex queue` に任せる。`started`・`queued` は送信済み。`no_thread` は送れないのでユーザー待ちに載せる。
   - Claude は質問や選択画面がなく、`input` が `empty`（空）か `suggestion`（自動提案）のときだけ送る。文面から推測しない。それ以外や判別不能、送信直前の再確認で `input_draft`・`input_unknown` ならユーザー待ちに載せる。`screen_changed` なら改めて状態と画面を確認する。
 

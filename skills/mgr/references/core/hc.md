@@ -90,11 +90,11 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 | 待機 | Codex の回収 |
 | --- | --- |
-| `mgr-hc directive wait` | `mgr-hc directive wait --collect` を1回実行し、下記の受付手順へ |
-| `mgr-hc wait <ref> --after <turn_before>` | `mgr-hc read <ref>` で下記の送信後の回収へ |
+| `mgr-hc directive wait` | `mgr-hc directive wait --collect` を1回実行する。失敗なら原因をユーザーに伝え、解消まで受付を張り直さない。成功なら [通知の扱い](manager.md#通知とユーザー入力の分離) と下記の受付手順に従う |
+| `mgr-hc wait <ref> --after <turn_before>` | `mgr-hc read <ref>` が失敗したら `chat.md` の依頼と成果物を照合し、完了とせずユーザーに報告する。同じ担当の待機は張り直さない。成功して担当がまだ作業中なら同じ `turn_before` で張り直し、それ以外は下記の送信後の回収へ |
 | `mgr-hc handoff wait` | `mgr-hc handoff status` で [転生](hc-reincarnation.md) の手順4へ |
 
-別のターンが始まっても生きている待機を重ねない。`already_waiting` は正常。中断などで担当の待機がなくなったら、`chat.md` の ref と `turn_before` で未回収の待機だけを張り直す。受付の再開前には [manager の手順](manager.md#統括役からの依頼) で記録を照合する。
+別のターンが始まっても生きている待機を重ねない。`already_waiting` は正常。上表の回収前に中断して担当の待機がなくなったら、`chat.md` の ref と `turn_before` で未回収の待機だけを張り直す。受付の再開前には [manager の手順](manager.md#統括役からの依頼) で記録を照合する。
 
 ## 送信と回収
 

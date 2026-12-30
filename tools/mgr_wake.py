@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import fcntl
 import os
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -82,8 +83,12 @@ def exclusive(ref):
         yield
 
 
+class Retry(Exception):
+    """Drop shared locks before retrying the observation and ownership checks."""
+
+
 class Wait:
-    def __init__(self, notify=True):
+    def __init__(self, notify=True, *, defer=False):
         self.address = os.getenv("HC_TERMINAL_ID", "")
         require(hc.LOCAL_ADDRESS.fullmatch(self.address), "not_codex")
         self.notify = notify
@@ -91,6 +96,12 @@ class Wait:
         self.before = None
         self.sent = False
         self.next_check = 0
+        self.unknown_since = None
+        self.retryable = False
+        if not defer:
+            self.start()
+
+    def start(self):
         t = self.check()
         require(cli(t) == "codex", "not_codex")
         self.thread = thread(t)
@@ -112,6 +123,8 @@ class Wait:
                     raise hc.TerminalGone()
                 if hasattr(self, "thread") and cli(t) == "claude":
                     raise hc.TerminalGone()
+                if cli(t) == "codex":
+                    self.unknown_since = None
                 self.next_check = time.monotonic() + 6
                 return t
             except hc.Failure as exc:
@@ -119,6 +132,8 @@ class Wait:
                     raise hc.TerminalGone() from None
             except (KeyError, ValueError, TypeError):
                 pass
+            if self.retryable:
+                raise Retry()
             time.sleep(1)
 
     def checkpoint(self):
@@ -137,10 +152,27 @@ class Wait:
     def delay(self):
         return max(0, load(cooldown(self.ref), 0) - time.time())
 
-    def send(self, instruction):
-        self.before = self.check()
-        if cli(self.before) == "codex":
+    def send(self, instruction, *, failed=False):
+        t = self.check()
+        if cli(t) == "unknown":
+            if self.unknown_since is None:
+                self.unknown_since = time.monotonic()
+            if time.monotonic() - self.unknown_since < 60:
+                raise Retry()
+        self.before = t
+        if cli(t) == "codex":
             self.sent = queue(self.thread, instruction)
+            if failed and self.sent:
+                empty(self.ref)
+
+    def retry(self):
+        # A fresh check outside the transaction prevents repeatedly entering it offline.
+        time.sleep(.5)
+        try:
+            self.check()
+        except Retry:
+            return False
+        return True
 
     def confirm(self):
         if self.before is None:
@@ -158,8 +190,9 @@ class Wait:
             else:
                 idle_since = None
             time.sleep(.5)
+        notify = self.notify() if callable(self.notify) else self.notify
         t = self.check()
-        if self.notify and cli(t) == "codex":
+        if notify:
             try:
                 hc.execute("mgr-notify", "--type", "confirmation", "--message",
                            f"{t.get('name') or self.address}: 自動再開できません。タブで続きを依頼してください",
@@ -171,12 +204,16 @@ class Wait:
 
 def wait_for_target(args, space, waiter):
     require(space.me == waiter.ref, "identity")
+    if args.op == "wait":
+        require(hc.REF.fullmatch(args.ref) and args.ref != space.me, "identity")
+        space.authorize()
     try:
         rc, result = hc.dispatch(args, space)
-    except hc.Failure as exc:
-        if exc.data["result"] not in ("blocked", "error", "lost", "exited", "no_progress", "timeout"):
-            raise
-        rc, result = exc.rc, exc.data
+    except hc.TerminalGone:
+        raise
+    except Exception as exc:
+        error = exc if isinstance(exc, hc.Failure) else hc.Failure(cause="unknown")
+        rc, result = error.rc, error.data
     finally:
         hc.DEADLINE = float("inf")
     if args.op == "wait":
@@ -184,12 +221,28 @@ def wait_for_target(args, space, waiter):
         action = "mgr-hc read " + ref
     else:
         ref = result.get("successor_ref")
-        if not ref:
-            return rc, result
         action = "mgr-hc handoff status"
-    while waiter.delay() > 0:
-        waiter.checkpoint()
-        time.sleep(1)
-    outcome = result.get("result", result.get("state"))
-    waiter.send(f"{action} を実行してください。ref={ref} result={outcome} cause={result.get('cause')}")
-    return rc, result
+        if not ref and result.get("manager_ref") not in (None, space.me):
+            return rc, result
+    outcome = result.get("result", result.get("state", "unknown"))
+    cause = result.get("cause") or "none"
+    if not isinstance(cause, str) or not re.fullmatch("[a-z_]+", cause):
+        cause = "unknown"
+    message = f"{action} を実行してください。ref={ref} result={outcome} cause={cause}"
+    failed = rc == 3 or (args.op == "wait" and outcome in ("rejected", "lost", "no_progress", "timeout"))
+    while True:
+        while waiter.delay() > 0:
+            waiter.checkpoint()
+            time.sleep(min(1, waiter.delay()))
+        try:
+            if args.op == "wait":
+                try:
+                    space.authorize()
+                except hc.Failure as exc:
+                    if exc.data["result"] == "bad_record":
+                        raise Retry() from None
+                    raise
+            waiter.send(message, failed=failed)
+            return rc, result
+        except Retry:
+            waiter.retry()

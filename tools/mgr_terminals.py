@@ -67,7 +67,7 @@ def caller():
 def authorize():
     t = caller()
     require(hc.ref(t) == current() and t["state"] == "live" and not t.get("parent")
-            and hc.inside(t.get("pid")) and not hc.at_shell(t)
+            and (hc.MONITOR or hc.inside(t.get("pid"))) and not hc.at_shell(t)
             and (t.get("labels") or {}).get("mgr.kind") == "supervisor", "not_supervisor")
 
 
@@ -169,7 +169,6 @@ def launch(root, cli="claude"):
     t = supervisor()
     if t:
         actual = wake.cli(t)
-        require(actual != "unknown", "unknown_cli")
         result = dict(ref=hc.ref(t), address=t["address"], cli=actual)
         if actual != cli:
             result["hint"] = "統括役を替えるには今のタブを閉じてください"
@@ -444,8 +443,9 @@ class Observation:
             state = classify(t, offered, states, items, receiving, stopped)
             answered = any(q["answer"] and not q.get("delivered") for d in items
                            if d["state"] in ("accepted", "pr") for q in d["questions"])
+            unreceived = any(d["state"] == "sent" for d in items)
             eligible = stopped and not self.working and (
-                state == "lapsed" or (state == "in_progress" and answered))
+                state == "lapsed" or (state == "in_progress" and (answered or unreceived)))
             self.wake_failed = eligible and self.data.get("sent") == self.reference
             self.can_wake = eligible and not self.wake_failed
         except hc.ERRORS:
