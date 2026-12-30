@@ -1,15 +1,17 @@
 """Local hc identities, receiver leases, and supervisor observations."""
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
 import select
 import shlex
 import subprocess
+import tempfile
 import time
 
 import mgr_hc as hc
-from mgr_portfolio import STATE, age, digest, load, require, stamp, write
+from mgr_portfolio import STATE, age, digest, git, load, parse, require, stamp, write
 from mgr_directives import ACTIVE
 
 CURRENT = STATE / "current.json"
@@ -67,13 +69,79 @@ def authorize():
             and (t.get("labels") or {}).get("mgr.kind") == "supervisor", "not_supervisor")
 
 
+def ignore_settings(root, relative):
+    check = hc.execute("git", "-C", root, "check-ignore", "-q", "--", relative)
+    if check.returncode == 0:
+        return
+    require(check.returncode == 1)
+    exclude = Path(root) / git(root, "rev-parse", "--git-path", "info/exclude").rstrip("\n")
+    require(not exclude.parent.is_symlink() and not exclude.is_symlink())
+    exclude.parent.mkdir(exist_ok=True)
+    rule = b"/" + relative.encode()
+    with exclude.open("a+b") as stream:
+        stream.seek(0)
+        existing = stream.read()
+        if rule not in existing.splitlines():
+            newline = b"\n" if existing and not existing.endswith(b"\n") else b""
+            stream.write(newline + rule + b"\n")
+    git(root, "check-ignore", "-q", "--", relative)
+
+
+def write_usage_settings(path, settings):
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as f:
+        try:
+            json.dump(settings, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+            os.replace(f.name, path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def configure_usage(root):
+    relative = ".claude/settings.local.json"
+    path = Path(root) / relative
+    require(not path.parent.is_symlink() and not path.is_symlink())
+    directory, common = git(root, "rev-parse", "--path-format=absolute", "--absolute-git-dir",
+                            "--git-common-dir").splitlines()
+    require(directory == common and not git(root, "ls-files", "--", relative))
+    settings = {}
+    if path.exists():
+        require(path.is_file())
+        settings = parse(path.read_text(encoding="utf-8"))
+    require(isinstance(settings, dict))
+    if "statusLine" in settings:
+        line = settings["statusLine"]
+        if not isinstance(line, dict) or line.get("type") != "command":
+            return "kept"
+        command = line.get("command")
+        try:
+            args = shlex.split(command) if isinstance(command, str) else []
+        except ValueError:
+            return "kept"
+        if len(args) != 2 or args[0] != "python3" or Path(args[1]).name != "mgr_usage.py":
+            return "kept"
+    ignore_settings(root, relative)
+    command = shlex.join(["python3", str(Path(__file__).resolve().with_name("mgr_usage.py"))])
+    desired = {**settings.get("statusLine", {}), "type": "command", "command": command}
+    if settings.get("statusLine") != desired:
+        settings["statusLine"] = desired
+        write_usage_settings(path, settings)
+    return "ready"
+
+
 def adopt(root):
     me = caller()
     ref = hc.ref(me)
     require(me["state"] == "live" and not me.get("parent") and not hc.at_shell(me)
             and (me.get("labels") or {}).get("mgr.kind") in (None, "supervisor")
             and hc.inside(me.get("pid")), "not_plain")
-    require(str(Path.cwd().resolve()) == root, "wrong_home")
+    if str(Path.cwd().resolve()) != root:
+        raise hc.Failure("rejected", 1, cause="wrong_home", home=root)
     require(current() == ref or not supervisor(), "exists")
     registry = load(CURRENT, {})
     refs = registry.get("refs", [])
@@ -86,19 +154,21 @@ def adopt(root):
     checked = caller()
     require(hc.ref(checked) == ref and checked["labels"].get("mgr.kind") == "supervisor", "identity")
     write(CURRENT, dict(ref=ref, refs=refs))
-    return dict(ref=ref)
+    try:
+        usage_settings = configure_usage(root)
+    except (*hc.ERRORS, RecursionError):
+        usage_settings = "failed"
+    return dict(ref=ref, usage_settings=usage_settings)
 
 
 def launch(root):
     t = supervisor()
     if t:
         return dict(ref=hc.ref(t), address=t["address"])
-    settings = STATE / "claude-settings.json"
-    command = shlex.join(["python3", str(Path(__file__).resolve().with_name("mgr_usage.py"))])
-    write(settings, dict(statusLine=dict(type="command", command=command)))
+    _, sid, _ = hc.identity(root)
     return hc.request("hc", "run", "--bg", "--no-parent", "--cwd", root, "--json",
-                      "--name", "mgr-supervisor", "--", "claude", "--settings", str(settings),
-                      "/mgr-supervisor")
+                      "--name", "mgr-supervisor", "--label", "herdr.space=" + sid,
+                      "--label", "herdr.tab=" + sid + ".mgr-supervisor", "--", "claude", "/mgr-supervisor")
 
 
 def receiver(space):
