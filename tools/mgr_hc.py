@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import threading
 
 ROLES = {
     "spec-analyst": "spec", "developer-frontend": "fe", "developer-backend": "be",
@@ -29,14 +30,36 @@ READY, DECISION, UI = 60, 540, 10
 DEADLINE = float("inf")
 
 
+MONITOR = None
+_local = threading.local()
+
+
+class TerminalGone(Exception):
+    """Must propagate through best-effort status and fetch handlers."""
+
+
+@contextmanager
+def checking_terminal():
+    _local.checking = True
+    try:
+        yield
+    finally:
+        _local.checking = False
+
+
+def checkpoint():
+    if MONITOR and not getattr(_local, "checking", False):
+        MONITOR.checkpoint()
+
+
 def remaining():
     return max(0, DEADLINE - time.monotonic())
 
 
 class Failure(Exception):
-    def __init__(self, reason="unknown", rc=3, **details):
+    def __init__(self, result="unknown", rc=3, **details):
         self.rc = rc
-        self.data = dict(result=reason, **details)
+        self.data = dict(result=result, **details)
 
 
 class DeliveryUnknown(Failure):
@@ -44,11 +67,28 @@ class DeliveryUnknown(Failure):
 
 
 def execute(*args, timeout=40):
-    timeout = min(timeout, remaining())
+    checkpoint()
+    if not getattr(_local, "checking", False):
+        timeout = min(timeout, remaining())
     if not timeout:
         raise Failure("timeout")
     try:
-        return subprocess.run(args, capture_output=True, timeout=timeout)
+        if not MONITOR or getattr(_local, "checking", False) or timeout <= 8:
+            return subprocess.run(args, capture_output=True, timeout=timeout)
+        end = time.monotonic() + timeout
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                while True:
+                    try:
+                        out, err = proc.communicate(timeout=min(6, max(0, end - time.monotonic())))
+                        return subprocess.CompletedProcess(args, proc.returncode, out, err)
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() >= end:
+                            raise
+                        checkpoint()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
     except (OSError, ValueError):
         raise Failure("execution_failed") from None
     except subprocess.TimeoutExpired:
@@ -131,7 +171,7 @@ def identity(directory, *, require_git=False):
 def file_lock(path):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.open("a") as fd:
-        if DEADLINE == float("inf"):
+        if DEADLINE == float("inf") and not MONITOR:
             fcntl.flock(fd, fcntl.LOCK_EX)
         else:
             while True:
@@ -139,6 +179,7 @@ def file_lock(path):
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except BlockingIOError:
+                    checkpoint()
                     if not remaining():
                         raise Failure("timeout")
                     time.sleep(min(.05, remaining()))
@@ -188,6 +229,8 @@ def status(t):
 
 
 def get(address, timeout=40):
+    if MONITOR and address == MONITOR.address and not getattr(_local, "checking", False):
+        return MONITOR.check()
     t = hc("get", address, timeout=timeout)
     if t.get("address") != address:
         raise Failure("rejected", 1, cause="identity")
@@ -209,16 +252,20 @@ def at_shell(t):
             and front.get("name") in ("sh", "bash", "zsh", "fish"))
 
 
-def inside(pid):
+def inside(pid, *, strict=False):
     """Whether this process descends from the terminal's own program."""
     try:
-        proc = execute("ps", "-axo", "pid=,ppid=")
+        proc = execute("ps", "-axo", "pid=,ppid=", timeout=4 if strict else 40)
         if proc.returncode:
-            return False
+            raise Failure()
         parents = dict(map(int, row.split()) for row in proc.stdout.splitlines())
     except (Failure, ValueError):
+        if strict:
+            raise
         return False
     current = os.getpid()
+    if strict and current not in parents:
+        raise Failure()
     while current:
         current = parents.pop(current, None)
         if current and current == pid:
@@ -842,11 +889,14 @@ def parse(argv):
         if op == "read":
             p.add_argument("--lines", type=int)
         if op == "wait":
+            p.add_argument("--wake", action="store_true")
             p.add_argument("--after", type=int)
             p.add_argument("--timeout", type=float)
     handoff = sub.add_parser("handoff").add_subparsers(dest="action", required=True)
     for op in ("status", "accept", "cancel", "wait"):
-        handoff.add_parser(op)
+        cmd = handoff.add_parser(op)
+        if op == "wait":
+            cmd.add_argument("--wake", action="store_true")
     handoff.add_parser("reject").add_argument("--reason", required=True)
     start = handoff.add_parser("start")
     for cmd in (start, spawn):
@@ -939,8 +989,18 @@ def main(argv):
             DEADLINE = started + DECISION
         if args.op == "adopt":
             return adopt()
+        if getattr(args, "wake", False):
+            import mgr_wake
+            waiter = mgr_wake.Wait()
+            with waiter.monitor():
+                space = Space.current()
+                result = mgr_wake.wait_for_target(args, space, waiter)
+            waiter.confirm()
+            return result
         space = Space.current()
         return dispatch(args, space)
+    except TerminalGone:
+        return 1, dict(result="terminal_gone", cause="terminal_gone")
     except ERRORS as e:
         failure = e if isinstance(e, Failure) else Failure(message=str(e))
         if argv[:1] == ["wait"] and not remaining():

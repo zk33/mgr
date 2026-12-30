@@ -9,6 +9,8 @@ import time
 import uuid
 
 import mgr_hc as hc
+import mgr_llm as llm
+import mgr_wake as wakeup
 import mgr_directives as directives
 import mgr_terminals as terminals
 from mgr_portfolio import (APPROVALS, CONFIG, DIRECTIVE_ID, MAIN, STATE, Portfolio, age, home_check,
@@ -22,8 +24,13 @@ WATCH = STATE / "watch.json"
 def arguments(argv, manager):
     sub = hc.Parser()
     commands = sub.add_subparsers(dest="op", required=True)
+    sub.set_defaults(wake=False, collect=False, waiter=None)
+    wait = commands.add_parser("wait" if manager else "watch")
+    mode = wait.add_mutually_exclusive_group()
+    mode.add_argument("--wake", action="store_true")
+    mode.add_argument("--collect", action="store_true")
     if manager:
-        for name in ("list", "wait", "stop"):
+        for name in ("list", "stop"):
             commands.add_parser(name)
         commands.add_parser("show").add_argument("id")
         ask = commands.add_parser("ask")
@@ -37,7 +44,8 @@ def arguments(argv, manager):
         for name in ("task", "pr", "sha", "note", "decisions", "issue"):
             update.add_argument("--" + name)
     else:
-        for name in ("open", "adopt", "status", "watch", "policy", "pause", "resume"):
+        commands.add_parser("open").add_argument("--cli", choices=("claude", "codex"), default="claude")
+        for name in ("adopt", "status", "policy", "pause", "resume"):
             commands.add_parser(name)
         commands.add_parser("init").add_argument("clone")
         register = commands.add_parser("link")
@@ -107,7 +115,7 @@ def task_counts(root):
     return counts
 
 
-def observe_all(watch):
+def observe_all(watch, *, waiter=None, collect=False):
     if watch:
         terminals.authorize()
     while True:
@@ -145,9 +153,16 @@ def observe_all(watch):
             if data is None:
                 continue
             if watch:
-                data["changes"] = changes(data)
+                terminals.authorize()
+                data["changes"] = changes(data, consume=not waiter)
                 if not data["changes"]:
-                    return None
+                    if not collect:
+                        return None
+                    wakeup.empty(terminals.current())
+                elif waiter:
+                    if waiter.delay():
+                        return None
+                    waiter.send("mgr-sup watch --collect を実行してください。")
             return data
 
 
@@ -157,6 +172,7 @@ def status(portfolio, inbox, samples, count, rates):
         root = project["root"]
         items = [d for d in inbox.for_root(root) if d["state"] in directives.OPEN]
         state, since, manager, working = "unknown", None, None, None
+        app = "unknown"
         can_wake = wake_failed = False
         try:
             space, marker, sample = samples[key]
@@ -166,12 +182,13 @@ def status(portfolio, inbox, samples, count, rates):
                 require(sample is not None, "unknown")
                 obs = terminals.Observation(space, items, sample)
             state, since, manager, working = obs.state, obs.data["since"], obs.reference, obs.working
+            app = wakeup.cli(obs.manager)
             can_wake, wake_failed = obs.can_wake, obs.wake_failed
         except hc.ERRORS:
             pass
         fetch = load(STATE / "fetch" / (key + ".json"), {})
         goal, goal_hash, _ = inbox.goal(key)
-        projects.append(dict(id=key, root=root, state=state, since=since, manager=manager, wake_allowed=can_wake,
+        projects.append(dict(id=key, cli=app, root=root, state=state, since=since, manager=manager, wake_allowed=can_wake,
                              wake_failed=wake_failed, working_terminals=working,
                              task_counts=task_counts(root), goal=goal, goal_hash=goal_hash,
                              goal_fetched_at=fetch.get("at"), goal_error=fetch.get("error"),
@@ -182,7 +199,12 @@ def status(portfolio, inbox, samples, count, rates):
     report.pop("decisions")
     waiting = [dict(project=p["id"], manager=p["manager"], question=q)
                for p in projects for q in p["questions"] if q["answerer"] == "user"]
-    return dict(projects=projects, waiting_user=waiting, paused=PAUSE.exists(), policy_error=portfolio.error,
+    try:
+        launch = llm.manager(wakeup.cli(terminals.supervisor()))
+    except hc.Failure as exc:
+        launch = exc.data
+    return dict(manager_launch=launch, projects=projects, waiting_user=waiting,
+                paused=PAUSE.exists(), policy_error=portfolio.error,
                 usage=rates, home=portfolio.home(), report=report, live_terminals=count,
                 finished=[directives.summary(d) for d in inbox.items
                           if d["state"] in directives.FINISHED and not d.get("seen")])
@@ -230,7 +252,7 @@ def recoveries(summary, previous, current):
     return result
 
 
-def changes(summary):
+def changes(summary, *, consume=True):
     current = {"": dict(home={k: v for k, v in summary["home"].items() if k != "fetched_at"},
                         report=summary["report"]["due"], paused=summary["paused"])}
     for p in summary["projects"]:
@@ -255,7 +277,7 @@ def changes(summary):
                 continue
             if old != new and (kind not in ("report", "wake_allowed", "wake_failed") or new):
                 result.append({"project": key or None, "kind": kind, "from": old, "to": new})
-    if current != previous:
+    if consume and current != previous:
         write(WATCH, current)
     return result
 
@@ -263,7 +285,7 @@ def changes(summary):
 def command(args):
     op = args.op
     if op in ("status", "watch"):
-        return observe_all(op == "watch")
+        return observe_all(op == "watch", waiter=args.waiter, collect=args.collect)
     if op == "pause":
         write(PAUSE, True)
         return dict(paused=True)
@@ -282,7 +304,8 @@ def command(args):
                 directives.Inbox(Portfolio())
             return result
         with state_lock():
-            return locked_command(args)
+            result = locked_command(args)
+    return result() if callable(result) else result
 
 
 def locked_command(args):
@@ -294,7 +317,7 @@ def locked_command(args):
     if op in ("open", "adopt"):
         config = load(CONFIG)
         home_check(config)
-        return (terminals.launch if op == "open" else terminals.adopt)(config["home"])
+        return terminals.launch(config["home"], args.cli) if op == "open" else terminals.adopt(config["home"])
     if op != "policy":
         terminals.authorize()
     if op == "resume":
@@ -379,7 +402,7 @@ def locked_command(args):
         if op == "start":
             require(obs.state == "absent", "not_absent")
             require(not PAUSE.exists(), "paused")
-            return terminals.start(space)
+            return terminals.start(space, llm.manager(wakeup.cli(terminals.caller())))
         require(args.id not in portfolio.closing, "closing")
         require(obs.state == "ready", "not_ready")
         goal, fingerprint, _ = inbox.goal(args.id)
@@ -430,12 +453,16 @@ def manager_command(args, space, token, portfolio, observations):
         return dict(enrolled=False, closing=False, directives=[])
     require(key, "not_enrolled")
     if args.op == "wait":
-        if lease.get("token") == token and lease.get("stop"):
+        if args.collect:
+            if space.me in args.pending.read_text().splitlines() or (lease.get("ref") == space.me and lease.get("stop")):
+                return stopped()
+        elif lease.get("token") == token and lease.get("stop"):
             return stopped()
-        require(lease.get("token") == token, "receiver_changed")
-        if age(lease["at"]) >= 30:
-            lease.update(at=stamp())
-            write(path, lease)
+        if not args.collect:
+            require(lease.get("token") == token, "receiver_changed")
+            if age(lease["at"]) >= 30:
+                lease.update(at=stamp())
+                write(path, lease)
     inbox = directives.Inbox(portfolio)
     items = inbox.for_root(space.root)
     if args.op == "list":
@@ -445,11 +472,19 @@ def manager_command(args, space, token, portfolio, observations):
     if args.op == "wait":
         available, busy, pr_states = observations
         offered = (data.get("handoff") or {}).get("state") == "offered"
-        if pr_states:
+        if pr_states and not args.collect:
             lease["polled"] = stamp()
             write(path, lease)
-        return inbox.poll(items, space, not offered and not busy,
-                          available and not PAUSE.exists(), pr_states)
+        result = inbox.poll(items, space, not offered and not busy,
+                            available and not PAUSE.exists(), pr_states, consume=not args.wake)
+        if args.collect and not result:
+            wakeup.empty(space.me)
+            return dict(event="none")
+        if args.waiter and result:
+            if args.waiter.delay():
+                return None
+            args.waiter.send("mgr-hc directive wait --collect を実行してください。")
+        return result
     if args.op == "answer":
         item, q = directives.question(items, args.id)
         return directives.answer(item, q, args, portfolio.policy, True)
@@ -515,11 +550,26 @@ def run_manager(args):
 
 
 def authenticated_manager(args, pending=None):
+    if args.wake:
+        args.waiter = wakeup.Wait(notify=False)
+        with args.waiter.monitor():
+            result = manager_session(args, pending)
+        args.waiter.confirm()
+        return result
+    return manager_session(args, pending)
+
+
+def manager_session(args, pending):
     space = hc.Space.current(with_title=False)
     me = terminals.live(space.me)
     require(me and hc.inside(me.get("pid")), "not_manager")
+    if args.waiter:
+        require(args.waiter.ref == space.me, "identity")
+    if args.op != "wait":
+        with space.space_lock():
+            space.authorize()
+            wakeup.remember(space, me)
     if args.op == "list" and not CONFIG.exists():
-        space.authorize()
         return dict(enrolled=False, closing=False, directives=[])
     if args.op != "wait":
         require(hc.identity(space.root)[1] == space.sid, "identity")
@@ -538,19 +588,32 @@ def authenticated_manager(args, pending=None):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 require(False, "already_waiting")
-            write(path, dict(token=token, ref=space.me, pid=os.getpid(), at=None))
-            pending.unlink()
+            wakeup.remember(space, me)
+            if args.collect:
+                args.pending = pending
+            else:
+                write(path, dict(token=token, ref=space.me, pid=os.getpid(), at=None))
+                pending.unlink()
+
+        released = False
+
+        def release():
+            nonlocal released
+            if load(path, {}).get("token") == token:
+                path.unlink(missing_ok=True)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            released = True
+
         try:
             require(hc.identity(space.root)[1] == space.sid, "identity")
-            return manager_loop(args, space, token)
+            return manager_loop(args, space, token, release)
         finally:
-            with state_lock():
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                if load(path, {}).get("token") == token:
-                    path.unlink(missing_ok=True)
+            if not released:
+                with state_lock():
+                    release()
 
 
-def prepare_manager(op, space, token):
+def prepare_manager(op, space, token, collect=False):
     portfolio = directives.include_closing(Portfolio())
     key = next((k for k, p in portfolio.projects.items() if p["root"] == space.root), None)
     if op not in ("wait", "list") or not key:
@@ -561,7 +624,7 @@ def prepare_manager(op, space, token):
         space.authorize()
         path = terminals.receiver(space)
         lease = load(path, {})
-        if op == "wait":
+        if op == "wait" and not collect:
             require(lease.get("token") == token, "receiver_changed")
             if lease["at"] is None:
                 require(CONFIG.exists(), "not_enrolled")
@@ -570,7 +633,7 @@ def prepare_manager(op, space, token):
                 write(path, lease)
             if lease.get("stop"):
                 return portfolio, None
-    poll = op == "wait" and age(lease.get("polled")) >= portfolio.policy["pr_poll_minutes"] * 60
+    poll = op == "wait" and (collect or age(lease.get("polled")) >= portfolio.policy["pr_poll_minutes"] * 60)
     states = manager_queries(space, portfolio, key, poll)
     if op == "list":
         return portfolio, None
@@ -606,12 +669,13 @@ def confirm_stop(space, lease, pids):
     return stopped()
 
 
-def manager_loop(args, space, token=None):
+def manager_loop(args, space, token=None, release=None):
     path = terminals.receiver(space)
     while True:
         before = version(CONFIG), version(APPROVALS), version(terminals.CURRENT)
         try:
-            portfolio, observations = (None, None) if args.op == "stop" else prepare_manager(args.op, space, token)
+            portfolio, observations = (None, None) if args.op == "stop" else prepare_manager(
+                args.op, space, token, args.collect)
         except (hc.Failure, json.JSONDecodeError) as exc:
             changed = isinstance(exc, hc.Failure) and exc.data.get("cause") == "changed"
             if args.op == "wait" and (changed or before[0] != version(CONFIG)):
@@ -623,6 +687,9 @@ def manager_loop(args, space, token=None):
             if args.op != "stop" and before != (version(CONFIG), version(APPROVALS), version(terminals.CURRENT)):
                 continue
             result = manager_command(args, space, token, portfolio, observations)
+            # Let the queued turn acquire the receiver as soon as it can see the event.
+            if args.waiter and args.waiter.before is not None:
+                release()
             if result is None:
                 baseline = signals(space)
                 heartbeat = load(path)["at"]
@@ -631,6 +698,7 @@ def manager_loop(args, space, token=None):
         if result is not None:
             return result
         while age(heartbeat) < 30 and signals(space) == baseline:
+            hc.checkpoint()
             time.sleep(1)
 
 
@@ -640,6 +708,17 @@ def cli(argv, manager=False):
         args = arguments(argv, manager)
         if manager:
             result = run_manager(args)
+        elif args.wake:
+            args.waiter = wakeup.Wait()
+            with args.waiter.monitor(), wakeup.exclusive(args.waiter.ref):
+                while True:
+                    result = command(args)
+                    if result is not None:
+                        break
+                    for _ in range(20):
+                        time.sleep(1)
+                        hc.checkpoint()
+            args.waiter.confirm()
         else:
             while True:
                 result = command(args)
@@ -648,6 +727,9 @@ def cli(argv, manager=False):
                 time.sleep(20)
         print(json.dumps(result, ensure_ascii=False))
         return 0
+    except hc.TerminalGone:
+        print(json.dumps(dict(result="terminal_gone", cause="terminal_gone")))
+        return 1
     except hc.ERRORS as e:
         failure = e if isinstance(e, hc.Failure) else hc.Failure(cause=type(e).__name__)
         failure.data.setdefault("cause", failure.data["result"])

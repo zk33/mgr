@@ -84,14 +84,26 @@ mgr-hc spawn ROLE WORK --cwd DIR -- codex --no-daemon -c check_for_update_on_sta
 
 ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名、DIR は担当の作業ディレクトリ。ラッパーを挟まない。起動前に [設定](../persona-llm-map.yaml) を読み、[manager.md](manager.md) に従い選ぶ。instance の指定を役割の設定より優先し、未指定のモデル・effort 引数は省く。選定理由と結果を記録し、返った `argv` を照合する。失敗や不一致なら送信も再起動もせず、判明した原因をユーザーに伝える。更新・信頼確認などの選択を代行しない。
 
+## 背景の待機
+
+待機する manager 自身の CLI で選ぶ。Claude は下表の待機をそのままバックグラウンドで実行し、戻ったら処理する。Codex は各コマンドの末尾に `--wake` を付けてバックグラウンドで実行し、必要な待機を揃えてターンを終える。`[mgr-wake]` では該当行の回収だけを行い、その結果で処理を続ける。
+
+| 待機 | Codex の回収 |
+| --- | --- |
+| `mgr-hc directive wait` | `mgr-hc directive wait --collect` を1回実行し、下記の受付手順へ |
+| `mgr-hc wait <ref> --after <turn_before>` | `mgr-hc read <ref>` で下記の送信後の回収へ |
+| `mgr-hc handoff wait` | `mgr-hc handoff status` で [転生](hc-reincarnation.md) の手順4へ |
+
+別のターンが始まっても生きている待機を重ねない。`already_waiting` は正常。中断などで担当の待機がなくなったら、`chat.md` の ref と `turn_before` で未回収の待機だけを張り直す。受付の再開前には [manager の手順](manager.md#統括役からの依頼) で記録を照合する。
+
 ## 送信と回収
 
 依頼と成果物の保存先を `chat.md` に記録し、長文はファイルで回収する。相手に起動結果の名前を instance 名として伝える。
 
 1. `mgr-hc wait <ref>` で停止（`idle` / `done`）を待つ。`working` の相手には送らない。貼付けから Enter までの間に承認画面が開くと、Enter が承認になるため（herdr-core #564）。
 2. `mgr-hc read <ref>` で画面を見て、選択画面、案内、書きかけの文が無いことを確かめる。`idle` でも出ていることがある。CLI の自動提案は無視してよい。判別できなければ送らず、ユーザーへ報告する。
-3. `mgr-hc send <ref> --file <依頼ファイル>` または `mgr-hc send <ref> "<本文>"` を1回実行し、結果と `turn_before` を `chat.md` の依頼に添える。
-   - `started`: `mgr-hc wait <ref> --after <turn_before>` を、1体につき1つ、バックグラウンドで走らせる。
+3. `mgr-hc send <ref> --file <依頼ファイル>` または `mgr-hc send <ref> "<本文>"` を1回実行し、ref、結果と `turn_before` を `chat.md` の依頼に添える。
+   - `started`: `mgr-hc wait <ref> --after <turn_before>` を、1体につき1つ、[背景の待機](#背景の待機)に従って走らせる。
    - `rejected`、`not_manager`: 送らずに停止し、ユーザーへ報告する。
    - rc=2 は送信前の引数エラー。`--file` の読取可否、UTF-8、空の本文などを直して手順1へ戻る。
    - `not_sent` は未送信。`cause: offered` なら [転生](hc-reincarnation.md) の決着まで送らない。`cause: check_failed` または `cause: starting`（起動中で hc が未入力を明示）は手順1から1回だけやり直し、続けばユーザーへ報告する。作業中なら手順1へ戻る。それ以外は送らずユーザーに報告する。
@@ -120,7 +132,7 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 [対象の manager](manager.md#統括役からの依頼) 本人だけが自分の root で使う。以下のコマンドには `mgr-hc directive` を付ける。`list` の `directives` と `show <ID>` で状態を復元する。本人確認が取れなければ進めない。
 
-- `wait` はバックグラウンドで1つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`pr`（merged / closed）は `show <ID>` で照合して処理する。PR 報告・完了確認を含め、manager が通知するのは `unattended` のときだけ。未回答・未通知を確認して直接知らせる。通知は重複させない。`stop` による `stopped` では受領処理をしない。
+- `wait` は [背景の待機](#背景の待機) に従い1つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`pr`（merged / closed）は `show <ID>` で照合して処理する。PR 報告・完了確認を含め、manager が通知するのは `unattended` のときだけ。未回答・未通知を確認して直接知らせる。通知は重複させない。`stop` による `stopped` では受領処理をしない。
 - `stop` が `stop_timeout`（終了コード3）なら受付は未停止として扱い、直接の作業も転生も始めない。通信中の `wait` は通信後に抜ける。バックグラウンドの `wait` の終了を確かめてから `stop` を再実行し、`stopped` を確認する。
 - `update <ID> --state accepted --task <タスク名>` か、受領を断るなら `declined --note <理由>`。以後は失敗時に `failed --note <理由> --decisions <JSON>`、完了時に `done --note <結果1行と証拠の場所> --decisions <JSON>`。対応する issue があれば accepted・pr・done・failed の更新に `--issue <URL>` を付ける。
 - ユーザーのマージ待ちは `update <ID> --state pr --pr <URL> --sha <head SHA> --decisions <JSON>` でマージ確認も置く。本番 deploy が伴えば明記する。`github_only: true` なら「マージして」と言われても回答登録やマージをせず、ユーザーに GitHub でのマージを案内する。manager が合格後そのままマージする場合は pr にしない。

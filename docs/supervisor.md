@@ -7,7 +7,10 @@
 ## 使える環境
 
 - 1台の Mac の hc で動かす。統括役は1体だけで、旧 herdr や別のマシンの manager は対象にできない。
-- 統括役と、対象リポジトリの manager は Claude Code で動かす。担当のペルソナには Codex も使える。
+- 統括役と、対象リポジトリの manager は、Claude Code と Codex のどちらでも動く。両者の CLI は別々でよい。
+- 統括役か manager に Codex を使う場合は、次の2つが要る。
+  - Codex 0.180.0 以降を `--no-daemon` 付きで起動する。
+  - `mgr-sup` と `mgr-hc` を sandbox の外で実行できるように、自分で Codex を設定する。mgr は設定を変えない。許可が要る設定のままでは、待機のたびに確認画面で止まることがある。sandbox の外で動かす場合の注意は [README](../README.md#必要なもの)を参照する。
 - 対象と管理用のリポジトリは、どちらも github.com に置き、`main` を使う。
 
 ## 初期設定
@@ -32,9 +35,14 @@ goal、優先順位、判断方針は、専用の非公開リポジトリ（以�
 
    非公開と確認できなければ、`not_private` で拒否され、登録されない。公開されている場合だけでなく、認証の失敗などで公開範囲を確かめられない場合にも出る。非公開のはずなら、`gh auth status` などで `gh` の認証と、token の対象に管理リポジトリが含まれるかを確かめる。
 
-4. アプリで管理リポジトリのフォルダにタブを開き、`claude` を起動する。初回はフォルダを信頼するか確認する画面に答える。Claude Code に `/mgr-supervisor` と入力する。
+4. アプリで管理リポジトリのフォルダにタブを開き、使う CLI を起動して統括役を始める。初回はフォルダを信頼するか確認する画面に答える。
 
-   端末で `mgr-sup open` を実行すれば、タブを開いて統括役を始めるところまでを1コマンドで行える。
+   | CLI | 起動 | 起動後の入力 |
+   | --- | --- | --- |
+   | Claude Code | `claude` | `/mgr-supervisor` |
+   | Codex | `codex --no-daemon` | `$mgr-supervisor` |
+
+   端末で `mgr-sup open` を実行すれば、タブを開いて統括役を始めるところまでを1コマンドで行える。Codex で始めるには `mgr-sup open --cli codex` とする。
 
 5. 統括役のタブで、対象のリポジトリと手元の clone の場所、優先順位、goal、してはいけないことを伝える。統括役が文書にして示すので、内容を確かめて了承する。了承した内容は、管理リポジトリの `main` に直接 push される。
 
@@ -121,42 +129,62 @@ goal の変更や承認は、統括役のタブで直接伝える。別の端末
 | 割当ての考え方、作業の大きさ、答え方、報告の書き方 | 管理リポジトリの `policy.md` |
 | 対象、優先順位、goal | 管理リポジトリの `portfolio.json` と `goals/` |
 | マージ範囲 | 各リポジトリの `mgr_prompts/settings.yaml`（PR。[GitHub でマージする](#マージ範囲)） |
+| 統括役が起動する manager の CLI、モデル、effort | mgr の clone の `persona-llm-map.yaml`（[自分で編集する](#manager-の-cli-とモデル)） |
 | 統括役に任せられない場面などの固定の規則 | mgr リポジトリ（PR） |
 
 `policy.json` と `policy.md` には、初期値（[policy.json](../skills/mgr-supervisor/references/policy.json)、[policy.md](../skills/mgr-supervisor/references/policy.md)）から変えたものだけを書く。今の有効な値は `mgr-sup policy` で確かめられる。
 
 管理リポジトリを GitHub で編集した場合は、統括役が差分を示し、了承後に切り替わる。このとき手元の clone も同じ内容に更新される。手元の clone に了承していない commit があると切り替えは拒否されるので、clone では自分で commit せず、統括役のタブか GitHub で変える。
 
+### manager の CLI とモデル
+
+統括役が起動する manager は、mgr の clone にある [persona-llm-map.yaml](../skills/mgr/references/persona-llm-map.yaml) の `manager` に従う。既定の `inheritFromRuntime: true` では、統括役と同じ CLI で起動する。CLI を固定するには、この行を `model` に置き換える。
+
+```yaml
+manager:
+  model: codex
+```
+
+- `model` には `claude-code` か `codex` を指定する。`agy` と `instances` は、manager には使えない。
+- モデルと effort も決めるなら、`concreteModel` と `effort` を加える。モデル名が別の CLI に渡らないよう、`model` も必ず書く。
+- 統括役はこのファイルを書き換えないので、自分で編集する。変更は次に起動する manager から効き、稼働中の manager は入れ替わらない。
+- 設定に誤りがあると、統括役は別の CLI で代用せず、manager を起動しない。稼働中の manager への依頼と回答は続く。
+- 設定は全対象に共通である。対象ごとに変えたい場合は、その対象のタブで使いたい CLI を起動し、[自分で manager を始める](../README.md#起動と最初の依頼)。
+
 ## 一時停止と再開
 
 - 止めるには、統括役のタブで「止めて」と言うか、同じ Mac の端末で `mgr-sup pause` を実行する。新しい依頼と統括役の回答が止まる。
 - **進行中の作業は止まらない。** 止めたい場合は、各 manager のタブで伝える。
 - 再開するには、統括役のタブで「再開して」と言う。
-- 統括役のタブを閉じた場合は、アプリで管理リポジトリのフォルダにタブを開き、`claude` を起動して `/mgr-supervisor` と入力する。進行中の依頼と質問は、新しい統括役がそのまま引き継ぐ。
+- 統括役のタブを閉じた場合は、[初期設定の手順4](#初期設定)と同じ方法で開き直す。進行中の依頼と質問は、新しい統括役がそのまま引き継ぐ。
+- 統括役の CLI を替えるには、今の統括役のタブを閉じてから、もう一方の CLI で開き直す。引き継がれる内容は同じである。
 - 一時停止は、統括役を開き直しても、管理リポジトリの場所を変えたり使うのをやめたりしても、「再開して」と言うまで続く。停止中に統括役を始めると、最初にそのことが伝えられる。
 
 ## 場所の変更とやめ方
 
-管理リポジトリの場所を変えるには、進行中の依頼が終わってから統括役のタブを閉じる。元の管理リポジトリの `.claude/settings.local.json` から、mgr の `mgr_usage.py` を呼ぶ `statusLine` だけを削除する。新しい clone を `mgr-sup init` で登録し、アプリでそのフォルダにタブを開く。`claude` を起動して `/mgr-supervisor` と入力する。対象の clone の登録と内容の了承はやり直しになる。了承では、[初めての登録](#初期設定)と同じく、既存の内容も含めた全文が示される。
+管理リポジトリの場所を変えるには、進行中の依頼が終わってから統括役のタブを閉じる。元の管理リポジトリの `.claude/settings.local.json` に、mgr の `mgr_usage.py` を呼ぶ `statusLine` があれば、それだけを削除する（Codex だけで統括役を動かしていた場合はない）。新しい clone を `mgr-sup init` で登録し、そのフォルダで[初期設定の手順4](#初期設定)と同じように統括役を始める。対象の clone の登録と内容の了承はやり直しになる。了承では、[初めての登録](#初期設定)と同じく、既存の内容も含めた全文が示される。
 
 やめるときは次の順に行う。
 
 1. 統括役のタブで「止めて」と言い、進行中の依頼の扱いを各 manager のタブで決める。
 2. 統括役のタブを閉じる。
-3. 管理リポジトリの `.claude/settings.local.json` から、mgr の `mgr_usage.py` を呼ぶ `statusLine` だけを削除する。
+3. 管理リポジトリの `.claude/settings.local.json` に、mgr の `mgr_usage.py` を呼ぶ `statusLine` があれば、それだけを削除する。
 4. `${XDG_CONFIG_HOME:-$HOME/.config}/mgr/supervisor.json` を削除する。各 manager の受付も終わる。
 
 管理リポジトリと token は残るので、不要なら GitHub で削除する。コマンドとスキルを外す手順は [README](../README.md#外し方)を参照する。
 
 ## 知っておくこと
 
-- 起動時に統括役が実行する `mgr-sup adopt` は、Claude の利用率を記録するため、管理リポジトリの `.claude/settings.local.json` に `statusLine` を設定する。このファイルが Git の無視対象でなければ、clone の `info/exclude` に追加する。変更はどちらも手元だけに残る。別の `statusLine` があれば上書きせず、Claude の利用率は `unknown` になる。
-- **受付中や回答待ちの manager は、hc では作業中と表示される。** ユーザー待ちかどうかは、統括役への「状況は？」か通知で確かめる。
-- manager の受付が止まると、統括役が定型文を1回送って再開を促す。それでも始まらなければ、繰り返さずにユーザーへ知らせるので、その manager のタブを確かめて受付の再開を頼む。
+- Claude Code の統括役が起動時に実行する `mgr-sup adopt` は、Claude の利用率を記録するため、管理リポジトリの `.claude/settings.local.json` に `statusLine` を設定する。このファイルが Git の無視対象でなければ、clone の `info/exclude` に追加する。変更はどちらも手元だけに残る。別の `statusLine` があれば上書きせず、Claude の利用率は `unknown` になる。
+- Codex の統括役は、これらのファイルを変えない。Claude の利用率は、Claude Code の統括役が最後に記録した値を使い、古くなると `unknown` になる。
+- **受付中や回答待ちの manager は、hc では、Claude Code なら作業中、Codex なら停止中と表示される。** ユーザー待ちかどうかは、統括役への「状況は？」か通知で確かめる。
+- Codex のタブに出る `[mgr-wake]` で始まる行は、待機コマンドや統括役が Codex を再開させるために送ったもので、ユーザーの発言としては扱われない。
+- **Codex を Esc で中断すると、その後は自動で再開しない。** そのタブで「続けて」などと一言話しかける。その返答の後に、たまっていた `[mgr-wake]` が続けて処理されることがある。
+- manager の受付が止まると、統括役が定型文を1回送って再開を促す。送れない場合や、それでも始まらない場合は、繰り返さずにユーザーへ知らせるので、その manager のタブを確かめて受付の再開を頼む。
 - `merge` と `merge_deploy` では、統括役が goal を読み違えて答えた内容が、気づく前にマージされることがある。`merge_deploy` では本番に出た後の修正になる。
 - 中継される承認は、AI がユーザーの発言を写したものである。`mgr-sup` は原文が空でないことしか確かめない。
 - 管理リポジトリが非公開かどうかは push のたびに確かめるが、GitHub の画面で公開に変えることは防げない。
-- 利用率は、取得できなければ `unknown` になる。その場合も依頼は止まらない。
+- 利用率が `unknown` でも、依頼は止まらない。
 
 ## 既知の制限と復旧方法
 
