@@ -1,11 +1,13 @@
 """Local hc identities, receiver leases, and supervisor observations."""
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
 import select
 import shlex
 import subprocess
+import tempfile
 import time
 
 import mgr_hc as hc
@@ -85,6 +87,21 @@ def ignore_settings(root, relative):
     git(root, "check-ignore", "-q", "--", relative)
 
 
+def write_usage_settings(path, settings):
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as f:
+        try:
+            json.dump(settings, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+            os.replace(f.name, path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
 def configure_usage(root):
     relative = ".claude/settings.local.json"
     path = Path(root) / relative
@@ -110,10 +127,10 @@ def configure_usage(root):
             return "kept"
     ignore_settings(root, relative)
     command = shlex.join(["python3", str(Path(__file__).resolve().with_name("mgr_usage.py"))])
-    desired = dict(type="command", command=command)
+    desired = {**settings.get("statusLine", {}), "type": "command", "command": command}
     if settings.get("statusLine") != desired:
         settings["statusLine"] = desired
-        write(path, settings)
+        write_usage_settings(path, settings)
     return "ready"
 
 

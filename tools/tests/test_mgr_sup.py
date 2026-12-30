@@ -507,10 +507,11 @@ class TestTerminals(Sandbox):
     def test_update_usage_settings(self):
         self.invoke("init", self.control)
         other = dict(permissions=dict(allow=["Read"]), enabled=False)
-        put(self.settings, dict(other, statusLine=dict(type="command", command="python3 'old path/mgr_usage.py'")))
+        old = dict(type="command", command="python3 'old path/mgr_usage.py'", padding=2)
+        put(self.settings, dict(other, statusLine=old))
         self.assertEqual(self.invoke("adopt")["usage_settings"], "ready")
         command = shlex.join(["python3", str(TOOLS / "mgr_usage.py")])
-        self.assertEqual(read(self.settings), dict(other, statusLine=dict(type="command", command=command)))
+        self.assertEqual(read(self.settings), dict(other, statusLine=dict(old, command=command)))
 
         def snapshot():
             return [(p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in (self.settings, self.exclude)]
@@ -518,6 +519,16 @@ class TestTerminals(Sandbox):
         before = snapshot()
         self.assertEqual(self.invoke("adopt")["usage_settings"], "ready")
         self.assertEqual(snapshot(), before)
+
+    def test_readable_usage_settings(self):
+        self.invoke("init", self.control)
+        put(self.settings, dict(env={"LANGUAGE_HINT": "日本語"}))
+        self.settings.chmod(0o644)
+        self.assertEqual(self.invoke("adopt")["usage_settings"], "ready")
+        data = read(self.settings)
+        self.assertEqual(data["env"]["LANGUAGE_HINT"], "日本語")
+        self.assertEqual(self.settings.read_text(), json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0o644)
 
     def test_existing_ignore(self):
         self.invoke("init", self.control)
