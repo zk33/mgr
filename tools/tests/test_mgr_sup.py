@@ -53,8 +53,10 @@ def paint(screen):
 
 
 ATTACH = r"""
+if cmd == "read":
+    (home / "read_address").write_text(args[1])
 if cmd == "attach":
-    assert args == ["attach", "--observe", "t2"]
+    assert args == ["attach", "--observe", (home / "read_address").read_text()]
     assert sys.stdin.read() == ""
     (home / "observer").write_text(str(os.getpid()))
     if w.get("stream"):
