@@ -2,13 +2,18 @@
 import fcntl
 import os
 from pathlib import Path
+import re
+import select
 import shlex
+import subprocess
+import time
 
 import mgr_hc as hc
 from mgr_portfolio import STATE, age, digest, load, require, stamp, write
 from mgr_directives import ACTIVE
 
 CURRENT = STATE / "current.json"
+PAUSE = STATE / "paused"
 WAKE = "統括役からの受付再開の確認です。受付可能な場合だけ mgr-hc directive wait を再開してください。"
 
 
@@ -174,6 +179,135 @@ def wait_started(space):
         write(path, data)
 
 
+SGR = re.compile(r"\x1b\[([0-9;]*)m")
+RULE = re.compile(r" *─{3,} *")
+ROW = re.compile(r"\x1b\[(\d+)(?:;1)?H")
+
+
+def input_lines(screen):
+    # Some full-screen paints address consecutive rows instead of emitting CRLF.
+    rows = list(ROW.finditer(screen))
+    if rows and "\n" not in screen:
+        numbers = [int(m[1]) for m in rows]
+        if any(b != a + 1 for a, b in zip(numbers, numbers[1:])):
+            return None
+        screen = ROW.sub("\n", screen)
+    lines = screen.replace("\r\n", "\n").split("\n")
+    plain = [SGR.sub("", line).rstrip(" ") for line in lines]
+    start = next((i for i in reversed(range(len(lines))) if plain[i].lstrip(" ").startswith("❯")), None)
+    if not start or not RULE.fullmatch(plain[start-1]):
+        return None
+    for end in range(start+1, len(lines)):
+        if RULE.fullmatch(plain[end]):
+            return plain[start:end], lines[start:end]
+    return None
+
+
+def observe(address):
+    deadline = time.monotonic() + 3
+    with subprocess.Popen(["hc", "attach", "--observe", address], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            data = bytearray()
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                if not select.select([proc.stdout], [], [], min(.3, remaining))[0]:
+                    if time.monotonic() >= deadline or proc.poll() not in (None, 0):
+                        return None
+                    break
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    if proc.wait(timeout=max(0, deadline-time.monotonic())):
+                        return None
+                    break
+                data.extend(chunk)
+            return data.decode()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+
+def gray_index(index):
+    if index < 16:
+        return index == 8
+    if index < 232:
+        # The six neutral cells of the 6x6x6 cube are 43 indices apart.
+        return index in (59, 102, 145)
+    return 64 <= 8 + 10 * (index - 232) <= 192
+
+
+def style(params, dim, gray, reverse):
+    codes = iter(int(n or 0) for n in params.split(";"))
+    for code in codes:
+        if code == 0:
+            dim = gray = reverse = False
+        elif code in (2, 22):
+            dim = code == 2
+        elif code in (7, 27):
+            reverse = code == 7
+        elif code in (38, 48, 58):
+            mode = next(codes)
+            if mode == 5:
+                neutral = gray_index(next(codes))
+            elif mode == 2:
+                r, g, b = next(codes), next(codes), next(codes)
+                neutral = r == g == b and 64 <= r <= 192
+            else:
+                raise ValueError
+            if code == 38:
+                gray = neutral
+        elif 30 <= code <= 39 or 90 <= code <= 97:
+            gray = code == 90
+    return dim, gray, reverse
+
+
+def input_state(screen, address):
+    field = input_lines(screen)
+    if not field:
+        return "unknown"
+    plain, _ = field
+    content = "".join(plain).lstrip(" ")[1:]
+    if any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in content):
+        return "unknown"
+    if not content.strip():
+        return "empty"
+    try:
+        frame = observe(address)
+        colored = input_lines(frame) if frame else None
+        if not colored or colored[0] != plain:
+            return "unknown"
+        dim = gray = reverse = False
+        prompt = True
+        cursor = False
+        colors = []
+        for line in colored[1]:
+            pos = 0
+            while pos < len(line):
+                match = SGR.match(line, pos)
+                if match:
+                    dim, gray, reverse = style(match[1], dim, gray, reverse)
+                    pos = match.end()
+                    continue
+                char = line[pos]
+                pos += 1
+                if ord(char) < 32 or 127 <= ord(char) <= 159:
+                    return "unknown"
+                if char.isspace():
+                    continue
+                if prompt:
+                    prompt = False
+                elif reverse and not cursor:
+                    cursor = True
+                else:
+                    colors.append(dim or gray)
+        return "suggestion" if colors and all(colors) else "draft"
+    except (OSError, ValueError, StopIteration, subprocess.TimeoutExpired):
+        return "unknown"
+
+
 class Observation:
     def __init__(self, space, items, sample=None):
         self.path = observation_path(space)
@@ -216,22 +350,25 @@ class Observation:
         result = hc.execute("hc", "read", t["address"])
         require(not result.returncode, "read_failed")
         screen = result.stdout.decode()
-        token = [self.data.get("signature"), digest(screen)]
+        token = [self.data.get("signature"), digest(screen), input_state(screen, t["address"])]
         return screen, token
 
     def read(self):
         screen, token = self.screen()
         self.data["read"] = token if self.can_wake else None
         write(self.path, self.data)
-        return dict(ref=self.reference, turn=self.manager["turn"], screen=screen)
+        return dict(ref=self.reference, turn=self.manager["turn"], screen=screen, input=token[2])
 
     def wake(self, turn):
         require(self.can_wake and turn == self.manager["turn"], "not_lapsed")
-        require(self.data.get("read") == self.screen()[1], "screen_changed")
+        _, token = self.screen()
+        require(token[2] in ("empty", "suggestion"), "input_" + token[2])
+        require(self.data.get("read") == token, "screen_changed")
         t = live(self.reference)
         require(t and not hc.at_shell(t) and t["turn"] == turn and hc.status(t) in ("idle", "done")
                 and t.get("status_ms") == self.manager.get("status_ms")
                 and t.get("labels") == self.manager.get("labels"), "changed")
+        require(not PAUSE.exists(), "paused")
         self.data.update(sent=self.reference, read=None)
         write(self.path, self.data)
         try:

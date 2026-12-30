@@ -40,8 +40,14 @@ def include_closing(portfolio):
     return portfolio
 
 
+def missing_fields(obj, names):
+    return [k for k in names if not isinstance(obj, dict) or not text(obj.get(k))]
+
+
 def fields(obj, names):
-    require(isinstance(obj, dict) and all(text(obj.get(k)) for k in names))
+    missing = missing_fields(obj, names)
+    if missing:
+        raise hc.Failure("rejected", 1, cause="invalid", missing=missing)
     return {k: obj[k] for k in names}
 
 
@@ -55,11 +61,11 @@ def move(item, state):
     item["state"] = state
 
 
-def assign(project, body, goal_hash, supervisor, manager):
-    require(text(body))
+def assign(project, body, condition, goal_hash, supervisor, manager):
+    fields(dict(body=body, condition=condition), ("body", "condition"))
+    require(len(condition) <= 200 and condition.splitlines() == [condition])
     prefix = datetime.now().strftime("D-%Y%m%d-")
     number = max((int(f.stem[len(prefix):]) for f in FILES.glob(prefix + "*.json")), default=0) + 1
-    condition = next((line for line in body.splitlines() if "達成条件" in line), None)
     item = dict(id=prefix + f"{number:03d}", project=project["id"], repo=project["repo"], root=project["root"],
                 condition=condition, goal_hash=goal_hash, kind=project["kind"], body=body,
                 supervisor_ref=supervisor, receiver_ref=manager, task=None, issue=None,
@@ -70,8 +76,9 @@ def assign(project, body, goal_hash, supervisor, manager):
 
 
 def ask(item, scene, body, target, policy, merge=False, github_only=False):
-    require(scene in SCENES | FIXED and text(body))
-    require(scene not in {"must_stop", "merge_approval"} or text(target))
+    required = ("scene", "body", "target") if scene in ("must_stop", "merge_approval") else ("scene", "body")
+    fields(dict(scene=scene, body=body, target=target), required)
+    require(scene in SCENES | FIXED)
     require(item["state"] == ("pr" if merge else "accepted"), "transition")
     qid = f'{item["id"]}-Q{len(item["questions"])+1}'
     q = dict(id=qid, scene=scene, target=target, body=body, answer=None, at=stamp(), github_only=github_only,
@@ -128,15 +135,24 @@ def update(item, args, policy):
                    "pr": {"done", "failed", "accepted"}}
     state = args.state
     require(state in transitions.get(item["state"], set()), "transition")
+    required = {"accepted": ("task",), "declined": ("note",), "pr": ("pr", "sha", "decisions"),
+                "done": ("note", "decisions"), "failed": ("note", "decisions")}[state]
+    missing = missing_fields(vars(args), required)
+    entries = []
+    if "decisions" in required and text(args.decisions):
+        raw = args.decisions
+        data = parse(raw if raw.lstrip().startswith(("[", "{")) else Path(raw).read_text())
+        entries = data if isinstance(data, list) else [data]
+        absent = {key for entry in entries for key in missing_fields(entry, FIELDS)}
+        missing.extend(key for key in FIELDS if key in absent)
+    if missing:
+        raise hc.Failure("rejected", 1, cause="invalid", missing=missing)
     if args.issue is not None:
         require(state in ("accepted", "pr", "done", "failed") and re.fullmatch(
             re.escape("https://github.com/" + item["repo"]) + r"/issues/[1-9][0-9]*", args.issue, re.I))
         item["issue"] = args.issue
     if state == "accepted":
-        require(text(args.task))
         item["task"] = args.task
-    if state in ("declined", "failed", "done"):
-        require(text(args.note))
     if state == "pr":
         require(text(args.pr) and re.fullmatch(r"https://github\.com/[^/]+/[^/]+/pull/[0-9]+", args.pr)
                 and text(args.sha) and re.fullmatch("[0-9a-fA-F]{7,64}", args.sha))
@@ -146,12 +162,8 @@ def update(item, args, policy):
         github_only = "mgr_prompts/settings.yaml" in changes.split("\0")
         item.update(pr=args.pr, sha=sha)
         item.pop("pr_state", None)
-    if state in ("pr", "done", "failed"):
-        require(args.decisions is not None)
-        raw = args.decisions
-        data = parse(raw if raw.lstrip().startswith(("[", "{")) else Path(raw).read_text())
-        for entry in data if isinstance(data, list) else [data]:
-            item["decisions"].append(decision(entry, item["project"], "manager", item["pr"]))
+    for entry in entries:
+        item["decisions"].append(decision(entry, item["project"], "manager", item["pr"]))
     for q in pending(item):
         q["closed"] = stamp()
     item["note"] = args.note
@@ -165,9 +177,12 @@ def update(item, args, policy):
     return item
 
 
-def report(items, hours, done=False, note=None):
+NO_NOTE = object()
+
+
+def report(items, hours, done=False, note=NO_NOTE):
     book = load(DECISIONS, dict(notes=[], reported=[], since=stamp()))
-    if note is not None:
+    if note is not NO_NOTE:
         values = fields(note, (*FIELDS, "project"))
         book["notes"].append(decision(values, values["project"], "supervisor"))
     rows = []

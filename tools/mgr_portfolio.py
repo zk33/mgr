@@ -403,7 +403,12 @@ class Portfolio:
         # Attributes and binary detection must never hide the policy being approved.
         result = git(self.root, "diff", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
                      "--ignore-submodules=none", base, target, "--", errors="backslashreplace")
-        return {"from": self.approved, "to": target, "diff": result}
+        try:
+            raw = blob(self.root, target, "policy.json")
+            values, _ = policy("{}" if raw is None else raw)
+        except hc.ERRORS:
+            values = None
+        return {"from": self.approved, "to": target, "diff": result, "policy": values}
 
     def record(self, sha, quote, projects, unpushed):
         entry = dict(sha=sha, quote=quote, at=stamp(), projects=projects, unpushed=unpushed)

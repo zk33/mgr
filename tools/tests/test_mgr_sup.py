@@ -42,6 +42,19 @@ test ! -f "$HOME/public" || visibility=PUBLIC
 printf '{"visibility":"%s","nameWithOwner":"example/control"}\\n' "$visibility"
 """
 GOAL = "## 目的\nexample\n## 達成条件\nexample\n## してはいけないこと\nexample\n"
+SCREEN = "body\n────────\n❯ {}\n────────"
+ATTACH = r"""
+if cmd == "attach":
+    assert args == ["attach", "--observe", "t2"]
+    assert sys.stdin.read() == ""
+    (home / "observer").write_text(str(os.getpid()))
+    if w.get("stream"):
+        while True:
+            print("drawing", flush=True)
+            time.sleep(.05)
+    print(w.get("frame", ""))
+    sys.exit(w.get("exit_code", 0))
+"""
 CHOICE = dict(what="x", why="why", impact="impact", revert="revert")
 
 
@@ -94,6 +107,9 @@ class Sandbox(unittest.TestCase):
             path = self.bin / name
             path.write_text(code)
             path.chmod(0o755)
+        fake = self.bin / "hc"
+        fake.write_text(fixtures.FAKE.replace('cmd = args[0]', 'cmd = args[0]' + ATTACH)
+                        .replace('print("body")', 'print(w.get("screen", ' + repr(SCREEN.format("")) + '))'))
         self.control = self.repo("control")
         self.repo("project")
         self.guards = {}
@@ -158,8 +174,9 @@ class Sandbox(unittest.TestCase):
         self.setup_manager()
         self.ready()
 
-    def assign(self, key="a", **kwargs):
-        return self.invoke("assign", key, "--kind", "work", "--file", self.file, **kwargs)
+    def assign(self, key="a", condition="example", **kwargs):
+        return self.invoke("assign", key, "--kind", "work", "--condition", condition,
+                           "--file", self.file, **kwargs)
 
     def waiting(self, me="t2"):
         if me in self.guards:
@@ -237,6 +254,23 @@ class TestPortfolio(Sandbox):
         self.policy.write_bytes(b"\xff")
         self.invoke("diff", "--draft", rc=3)
 
+    def test_diff_target_policy(self):
+        self.setup_home()
+        self.commit(self.control)
+        defaults = read(TOOLS.parent / "skills/mgr-supervisor/references/policy.json")
+        self.assertEqual(len(defaults["supervisor_answers"]), 4)
+        for args in [("diff",), ("diff", "--draft")]:
+            self.assertEqual(self.invoke(*args)["policy"], defaults)
+        put(self.policy, dict(supervisor_answers=[]))
+        self.assertEqual(self.invoke("diff", "--draft")["policy"], dict(defaults, supervisor_answers=[]))
+        self.assertEqual(self.invoke("diff")["policy"], defaults)
+        self.assertEqual(self.invoke("policy")["values"]["supervisor_answers"], [])
+        self.policy.write_text("invalid")
+        self.commit(self.control)
+        result = self.invoke("diff")
+        self.assertIsNone(result["policy"])
+        self.assertIn("+invalid", result["diff"])
+
     def test_first_approval_shows_whole_tree(self):
         self.setup_home()
         put(self.policy, dict(supervisor_answers=["completion"]))
@@ -252,6 +286,8 @@ class TestPortfolio(Sandbox):
             self.assertIsNone(remote["from"])
             self.assertIsNone(draft["from"])
             self.assertEqual(remote["diff"], draft["diff"])
+            self.assertEqual(remote["policy"], draft["policy"])
+            self.assertEqual(remote["policy"]["supervisor_answers"], ["completion"])
             for name in ("README.md", "portfolio.json", "goals/a.md", "policy.json", "CLAUDE.md"):
                 self.assertIn("+++ b/" + name, draft["diff"])
                 for line in (self.control / name).read_text().splitlines():
@@ -452,6 +488,58 @@ class TestTerminals(Sandbox):
         self.edit("t1", state="finished")
         self.invoke("adopt", me="t2")
 
+    def test_read_input(self):
+        self.boot()
+        for screen, expected in [("body", "unknown"), ("❯ x\n────", "unknown"),
+                                 (SCREEN.format("   "), "empty")]:
+            self.put(screen=screen)
+            self.assertEqual(self.invoke("read", "a")["input"], expected)
+        self.assertFalse(self.calls("hc", "attach"))
+        for frame, expected in [
+                ("abc", "draft"), ("\033[2mabc", "suggestion"), ("\033[90mabc", "suggestion"),
+                ("\033[38;5;8mabc", "suggestion"), ("\033[38;5;244mabc", "suggestion"),
+                ("\033[38;5;59mabc", "suggestion"), ("\033[38;5;196mabc", "draft"),
+                ("\033[38;2;95;95;95mabc", "suggestion"), ("\033[2ma\033[22mbc", "draft"),
+                ("\033[7ma\033[27;90mbc", "suggestion"), ("\033[7ma", "draft"),
+                ("\033[90ma\n  bc", "suggestion"), ("\033[90ma\n  \033[0mbc", "draft"),
+                ("\033[90ma\033[Kbc", "unknown")]:
+            with self.subTest(frame=frame):
+                plain = re.sub(r"\033\[[0-9;]*[mK]", "", frame)
+                self.put(screen=SCREEN.format(plain), frame=SCREEN.format(frame))
+                self.assertEqual(self.invoke("read", "a")["input"], expected)
+        self.put(screen=SCREEN.format("abc"), frame=SCREEN.format("\033[90mxyz"))
+        self.assertEqual(self.invoke("read", "a")["input"], "unknown")
+        self.put(frame=SCREEN.format("\033[90mabc"), exit_code=1)
+        self.assertEqual(self.invoke("read", "a")["input"], "unknown")
+        self.put(stream=True, exit_code=0)
+        self.assertEqual(self.invoke("read", "a")["input"], "unknown")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.home / "observer").read_text()), 0)
+
+    def test_wake_rechecks_input(self):
+        self.boot()
+        self.lease.unlink()
+        self.edit("t2", status={"state": "done"})
+        self.project()
+        put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time()-121)))
+        wake = ("wake", "a", "--turn", "1")
+        screen = SCREEN.format("abc")
+        self.put(screen=screen)
+        for frame, expected in [(screen, "draft"), ("", "unknown")]:
+            self.put(frame=frame)
+            self.assertEqual(self.invoke("read", "a")["input"], expected)
+            self.assertEqual(self.invoke(*wake, rc=1)["cause"], "input_" + expected)
+        self.put(frame=SCREEN.format("\033[90mabc"))
+        self.assertEqual(self.invoke("read", "a")["input"], "suggestion")
+        self.put(frame=screen)
+        self.assertEqual(self.invoke(*wake, rc=1)["cause"], "input_draft")
+        self.assertFalse(self.calls("hc", "send"))
+        self.assertNotIn("sent", read(self.observed))
+        self.put(frame=SCREEN.format("\033[90mabc"))
+        self.invoke("read", "a")
+        self.invoke(*wake)
+        self.assertEqual([row[-1] for row in self.calls("hc", "send")], [terms.WAKE])
+
     def test_state_and_wake(self):
         self.setup_home()
         self.save()
@@ -517,8 +605,7 @@ class TestTerminals(Sandbox):
         self.assertIn("wake_allowed", {change["kind"] for change in first["changes"]})
         wake = ("wake", "a", "--turn", "1")
         self.invoke("read", "a")
-        fake = self.bin / "hc"
-        fake.write_text(fake.read_text().replace('print("body")', 'print("different")'))
+        self.put(screen=SCREEN.format("").replace("body", "different"))
         self.assertEqual(self.invoke(*wake, rc=1)["cause"], "screen_changed")
         self.assertFalse(self.calls("hc", "send"))
         for reason, result in (("blocked", "not_sent"), ("not_found", "rejected")):
@@ -716,6 +803,47 @@ class TestDirectives(Sandbox):
         self.invoke("report", "--done")
         self.assertEqual(self.invoke("report")["decisions"], [])
 
+    def test_assign_condition(self):
+        self.boot()
+        self.file.write_text("## 達成条件\nexample")
+        self.invoke("assign", "a", "--kind", "work", "--file", self.file, rc=2)
+        for value in ("", " ", "one\ntwo", "one\r", "あ"*201):
+            self.assign(condition=value, rc=1)
+        self.assertFalse(self.project()["directives"])
+        self.assertEqual(self.assign(condition="あ"*200)["condition"], "あ"*200)
+
+    def test_missing_fields(self):
+        key = self.accepted()
+        done = ("update", key, "--state", "done", "--note", "proof")
+        error = self.mgr(*done, rc=1)
+        self.assertEqual(error["cause"], "invalid")
+        self.assertEqual(error["missing"], ["decisions"])
+        self.assertEqual(self.mgr("update", key, "--state", "pr", rc=1)["missing"],
+                         ["pr", "sha", "decisions"])
+        data = [dict(CHOICE, why=" "), dict(CHOICE, impact="")]
+        self.assertEqual(self.mgr(*done, "--decisions", json.dumps(data), rc=1)["missing"], ["why", "impact"])
+        put(self.file, dict(text="yes"))
+        self.assertEqual(self.invoke("note", "--file", self.file, rc=1)["missing"],
+                         ["what", "why", "impact", "revert", "project"])
+        q = self.ask(key)["question_id"]
+        self.assertEqual(self.answer(q, rc=1)["missing"], ["why", "impact", "revert"])
+        self.assertEqual(self.answer(q, "user", rc=1)["missing"], ["quote"])
+        put(self.file, dict(text="yes", quote="ok"))
+        self.answer(q, "user")
+        self.receive()
+        self.assertEqual(self.mgr(*done, "--decisions", "[]")["state"], "done")
+
+    def test_pause_ready(self):
+        self.boot()
+        self.assertEqual(self.project()["state"], "ready")
+        self.invoke("pause")
+        self.assertEqual(self.assign(rc=1)["cause"], "paused")
+        self.assertEqual(self.invoke("start", "a", rc=1)["cause"], "paused")
+        self.assertEqual(self.invoke("wake", "a", "--turn", "1", rc=1)["cause"], "paused")
+        self.assertEqual(self.answer("example", rc=1)["cause"], "paused")
+        self.invoke("resume")
+        self.assertEqual(self.assign()["state"], "sent")
+
     def test_pause(self):
         key = self.accepted()
         q = self.ask(key)["question_id"]
@@ -725,7 +853,7 @@ class TestDirectives(Sandbox):
         self.invoke("wake", "a", "--turn", "1", rc=1)
         self.assertEqual(self.receive()["event"], "unattended")
         put(self.file, dict(CHOICE, text="ok", quote="yes"))
-        self.answer(q, rc=1)
+        self.assertEqual(self.answer(q, rc=1)["cause"], "paused")
         self.answer(q, "user")
         self.assertEqual(self.receive()["event"], "answer")
         self.invoke("resume")
@@ -879,6 +1007,33 @@ class TestReviewFixes(Sandbox):
         while not condition():
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.05)
+
+    def test_receive_and_expiry_contend(self):
+        self.boot()
+        item = self.assign()
+        path = self.state / "directives" / (item["id"] + ".json")
+        self.lease.unlink()
+        # Hold both callers outside the state lock until the deadline has passed.
+        fake = self.bin / "hc"
+        fake.write_text(fake.read_text().replace('(home / "paused").touch()',
+                        '(home / ("paused-" + os.environ["HC_TERMINAL_ID"])).touch()'))
+        self.env["PAUSE"] = "hc ls --label"
+        proc = self.waiting()
+        with ThreadPoolExecutor(1) as pool:
+            status = pool.submit(self.invoke, "status")
+            try:
+                self.await_condition(lambda: all((self.home / ("paused-" + me)).exists()
+                                                 for me in ("t1", "t2")))
+                self.assertEqual(read(path)["state"], "sent")
+                item["history"][0]["at"] = portfolio.stamp(time.time()-601)
+                put(path, item)
+            finally:
+                (self.home / "release").touch()
+            self.assertEqual([(d["id"], d["state"]) for d in status.result()["finished"]],
+                             [(item["id"], "expired")])
+        self.mgr("stop")
+        self.assertEqual(json.loads(proc.communicate(timeout=6)[0])["event"], "stopped")
+        self.assertEqual([e["state"] for e in read(path)["history"]], ["sent", "expired"])
 
     def test_stop_during_first_terminal_lookup(self):
         self.boot()
@@ -1280,6 +1435,14 @@ class TestApprovalAndLifecycle(Sandbox):
         self.assertEqual(self.invoke("approve", "a", second, "--quote", "ok", rc=1)["cause"], "changed")
         self.assertNotIn("a", read(self.state / "approvals.json"))
         self.assertEqual(self.invoke("link", "D-20260101-001", self.root, rc=1)["cause"], "invalid")
+
+    def test_removal_cancels_sent(self):
+        self.boot()
+        key = self.assign()["id"]
+        put(self.portfolio, dict(projects=[]))
+        self.save()
+        self.assertEqual(self.invoke("show", key)["state"], "cancelled")
+        self.assertEqual(self.assign(rc=1)["cause"], "not_enrolled")
 
     def test_closing_and_seen(self):
         key = self.accepted()

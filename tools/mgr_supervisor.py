@@ -15,7 +15,7 @@ from mgr_portfolio import (APPROVALS, CONFIG, DIRECTIVE_ID, MAIN, STATE, Portfol
                            init, link, load, parse, require, revision, stamp, state_lock, text, write)
 from mgr_usage import usage
 
-PAUSE = STATE / "paused"
+PAUSE = terminals.PAUSE
 WATCH = STATE / "watch.json"
 
 
@@ -68,6 +68,7 @@ def arguments(argv, manager):
         assign = commands.add_parser("assign")
         assign.add_argument("id")
         assign.add_argument("--kind", choices=("survey", "work"), required=True)
+        assign.add_argument("--condition", required=True)
         assign.add_argument("--file", type=Path, required=True)
         commands.add_parser("note").add_argument("--file", type=Path, required=True)
         commands.add_parser("report").add_argument("--done", action="store_true")
@@ -360,10 +361,11 @@ def locked_command(args):
         return reply
     if op in ("report", "note"):
         hours = portfolio.policy["report_hours"]
-        if op == "report" and not args.done:
-            return directives.show_report(inbox.items, hours)
-        return directives.report(inbox.items, hours, done=op == "report",
-                                 note=parse(args.file.read_text()) if op == "note" else None)
+        if op == "note":
+            return directives.report(inbox.items, hours, note=parse(args.file.read_text()))
+        if args.done:
+            return directives.report(inbox.items, hours, done=True)
+        return directives.show_report(inbox.items, hours)
     p = portfolio.project(args.id)
     space = hc.Space(*hc.identity(p["root"], require_git=True))
     items = inbox.for_root(space.root)
@@ -383,7 +385,8 @@ def locked_command(args):
         goal, fingerprint, _ = inbox.goal(args.id)
         require(goal == "ok", goal)
         require(not PAUSE.exists(), "paused")
-        item = directives.assign(dict(p, kind=args.kind), args.file.read_text(), fingerprint,
+        item = directives.assign(dict(p, kind=args.kind), args.file.read_text(), args.condition,
+                                 fingerprint,
                                  terminals.current(), obs.reference)
         acknowledge(item)
         return item
