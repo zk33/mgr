@@ -2442,6 +2442,35 @@ class TestWaitGuard(unittest.TestCase):
         self.queue.assert_not_called()
         self.notice.assert_called_once()
 
+    def test_manager_replaced_during_pre_send_retry(self):
+        from types import SimpleNamespace
+        hc = terms.hc
+        waiter = self.wake.Wait()
+        space = hc.Space("project", "a", "title", waiter.ref)
+        space.path = self.base / "manager.json"
+        put(space.path, dict(manager_ref=waiter.ref))
+        target = dict(self.me, address="t2", created_ms=2,
+                      labels={"mgr.space": "a", "mgr.root": "project", "mgr.kind": "persona"})
+        self.get.side_effect = [target, hc.Failure(cause="offline"), self.me]
+        self.wake.time.sleep.side_effect = lambda _: put(space.path, dict(manager_ref="t3@3"))
+        args = SimpleNamespace(op="wait", ref="t2@2", after=None)
+        with self.assertRaises(hc.Failure) as error:
+            self.wake.wait_for_target(args, space, waiter)
+        self.assertEqual(error.exception.data["result"], "not_manager")
+        self.queue.assert_not_called()
+        self.notice.assert_not_called()
+
+    def test_malformed_shell_pid(self):
+        waiter = self.wake.Wait()
+        malformed = dict(self.me, foreground=dict(name="zsh", pid=11.0))
+        self.get.side_effect = [malformed, self.me]
+        waiter.send("test")
+        self.assertIs(waiter.before, self.me)
+        self.queue.assert_called_once()
+        self.get.side_effect = [malformed, dict(self.me, turn=2)]
+        self.assertEqual(self.wake.remote_result(self.me)["result"], "started")
+        self.notice.assert_not_called()
+
     def test_malformed_self_before_queue(self):
         from types import SimpleNamespace
         waiter = self.wake.Wait()

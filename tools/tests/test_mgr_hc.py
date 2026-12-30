@@ -773,6 +773,21 @@ class Commands(unittest.TestCase):
             self.assertIn("t2@2", message)
             self.assertIn(state, message)
 
+    def test_handoff_successor_does_not_wake_itself(self):
+        self.boot()
+        self.manager()
+        self.env["CODEX_THREAD_ID"] = "successor-thread"
+        self.edit("t1", status=dict(state="done", app="codex"))
+        self.edit("t2", status=dict(state="done", app="codex"))
+        handoff = dict(state="accepted", old_ref="t2@2", successor_ref="t1@1")
+        self.record.write_text(json.dumps(dict(manager_ref="t1@1", handoff=handoff)))
+        self.assertEqual(self.invoke("handoff", "wait", "--wake", rc=1)["state"], "accepted")
+        self.assertFalse(self.calls("codex"))
+        self.assertFalse(self.calls("mgr-notify"))
+        self.env["CODEX_THREAD_ID"] = "old-thread"
+        self.assertEqual(self.invoke("handoff", "wait", "--wake", me="t2")["state"], "accepted")
+        self.assertEqual(len(self.calls("codex", "queue")), 1)
+
     def test_handoff_lost_during_wait(self):
         self.boot()
         self.manager()

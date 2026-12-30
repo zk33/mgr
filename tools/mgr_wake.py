@@ -53,7 +53,10 @@ def remote_result(before):
     while time.monotonic() < end:
         try:
             t = hc.get(before["address"], min(3, end - time.monotonic()))
-            if hc.ref(t) != hc.ref(before) or t["state"] != "live" or hc.at_shell(t):
+            if hc.ref(t) != hc.ref(before) or t["state"] != "live":
+                break
+            validate_live(t)
+            if hc.at_shell(t):
                 break
             if started(before, t):
                 return dict(result="started", turn_before=before["turn"])
@@ -152,10 +155,10 @@ class Wait:
                 t = hc.get(self.address, timeout=4)
                 if self.ref is None:
                     self.ref = hc.ref(t)
-                if hc.ref(t) != self.ref or t["state"] != "live" or hc.at_shell(t):
+                if hc.ref(t) != self.ref or t["state"] != "live":
                     raise hc.TerminalGone()
                 validate_live(t)
-                if not hc.inside(t["pid"], strict=True):
+                if hc.at_shell(t) or not hc.inside(t["pid"], strict=True):
                     raise hc.TerminalGone()
                 if hasattr(self, "thread") and cli(t) == "claude":
                     raise hc.TerminalGone()
@@ -264,7 +267,7 @@ def wait_for_target(args, space, waiter):
     else:
         ref = result.get("successor_ref")
         action = "mgr-hc handoff status"
-        if rc == 1 and result.get("state") == "none":
+        if rc == 1 and result.get("old_ref") != space.me:
             return rc, result
         if not ref and result.get("manager_ref") not in (None, space.me):
             return rc, result
@@ -286,7 +289,11 @@ def wait_for_target(args, space, waiter):
                     if exc.data["result"] == "bad_record":
                         raise Retry() from None
                     raise
+                # Retry through authorize if ownership changes during a failed lookup.
+                waiter.retryable = True
             waiter.send(message, failed=failed)
             return rc, result
         except Retry:
             waiter.retry()
+        finally:
+            waiter.retryable = False
