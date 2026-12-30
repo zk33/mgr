@@ -35,3 +35,7 @@ install_link() {
 
 install_link "$codex_target" "Codex"
 install_link "$claude_target" "Claude Code"
+
+skill_dir="$(dirname "$skill_dir")/mgr-supervisor"
+install_link "$codex_home/skills/mgr-supervisor" "Codex supervisor"
+install_link "$HOME/.claude/skills/mgr-supervisor" "Claude Code supervisor"

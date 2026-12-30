@@ -1,0 +1,286 @@
+"""Directive transitions. Callers hold the supervisor lock and authorize the actor."""
+from datetime import datetime
+from pathlib import Path
+import re
+
+import mgr_hc as hc
+from mgr_portfolio import MAIN, STATE, SCENES, FIXED, age, git, load, parse, require, revision, stamp, text, write
+
+FILES = STATE / "directives"
+ACTIVE = {"sent", "received", "accepted", "question"}
+OPEN = ACTIVE | {"pr"}
+FINISHED = {"done", "failed", "declined", "expired"}
+DECISIONS = STATE / "decisions.json"
+FIELDS = ("what", "why", "impact", "revert")
+
+
+def summary(item):
+    keys = ("id", "project", "state", "kind", "condition", "task", "issue", "pr", "note")
+    return dict({k: item.get(k) for k in keys}, since=item["history"][-1]["at"])
+
+
+def records():
+    for path in sorted(FILES.glob("*.json")):
+        item = load(path)
+        require(path.stem == item["id"])
+        yield item
+
+
+def include_closing(portfolio):
+    for d in records():
+        if d["state"] not in OPEN or d["state"] == "sent":
+            continue
+        key = d["project"]
+        project = portfolio.projects.get(key, {})
+        if project.get("root") == d["root"] and project.get("repo") == d.get("repo"):
+            continue
+        # Keep the old receiver addressable until all its work is finished.
+        portfolio.closing.add(key)
+        portfolio.projects[key] = dict(id=key, root=d["root"], repo=d["repo"], supplement=None)
+    return portfolio
+
+
+def missing_fields(obj, names):
+    return [k for k in names if not isinstance(obj, dict) or not text(obj.get(k))]
+
+
+def fields(obj, names):
+    missing = missing_fields(obj, names)
+    if missing:
+        raise hc.Failure("rejected", 1, cause="invalid", missing=missing)
+    return {k: obj[k] for k in names}
+
+
+def save(item):
+    require(re.fullmatch(r"D-\d{8}-\d+", item["id"]))
+    write(FILES / (item["id"] + ".json"), item)
+
+
+def move(item, state):
+    item["history"].append(dict(state=state, at=stamp()))
+    item["state"] = state
+
+
+def assign(project, body, condition, goal_hash, supervisor, manager):
+    fields(dict(body=body, condition=condition), ("body", "condition"))
+    require(len(condition) <= 200 and condition.splitlines() == [condition])
+    prefix = datetime.now().strftime("D-%Y%m%d-")
+    number = max((int(f.stem[len(prefix):]) for f in FILES.glob(prefix + "*.json")), default=0) + 1
+    item = dict(id=prefix + f"{number:03d}", project=project["id"], repo=project["repo"], root=project["root"],
+                condition=condition, goal_hash=goal_hash, kind=project["kind"], body=body,
+                supervisor_ref=supervisor, receiver_ref=manager, task=None, issue=None,
+                pr=None, note=None, decisions=[], questions=[], history=[])
+    move(item, "sent")
+    save(item)
+    return item
+
+
+def ask(item, scene, body, target, policy, merge=False, github_only=False):
+    required = ("scene", "body", "target") if scene in ("must_stop", "merge_approval") else ("scene", "body")
+    fields(dict(scene=scene, body=body, target=target), required)
+    require(scene in SCENES | FIXED)
+    require(item["state"] == ("pr" if merge else "accepted"), "transition")
+    qid = f'{item["id"]}-Q{len(item["questions"])+1}'
+    q = dict(id=qid, scene=scene, target=target, body=body, answer=None, at=stamp(), github_only=github_only,
+             answerer="supervisor" if scene in policy["supervisor_answers"] else "user")
+    item["questions"].append(q)
+    if not merge:
+        move(item, "question")
+    save(item)
+    return dict(question_id=qid, answerer=q["answerer"])
+
+
+def pending(item):
+    return [q for q in item["questions"] if not q["answer"] and not q.get("closed")]
+
+
+def question(items, key):
+    for item in items:
+        for q in item["questions"]:
+            if q["id"] == key:
+                require(q in pending(item) and item["state"] in ("question", "pr"), "answered")
+                return item, q
+    require(False, "not_found")
+
+
+def decision(data, project, by, pr=None):
+    return dict(**fields(data, FIELDS), project=project, by=by, pr=pr, at=stamp())
+
+
+def answer(item, q, args, policy, direct):
+    require(not q.get("github_only"), "github_only")
+    by = "user" if direct else args.by
+    if not direct:
+        require(q["scene"] != "cli_prompt", "local_only")
+    data = parse(args.file.read_text())
+    if by == "supervisor":
+        require(q["scene"] in SCENES and q["scene"] in policy["supervisor_answers"]
+                and not q.get("escalated") and not q.get("unattended"), "not_allowed")
+        values = fields(data, ("text", "why", "impact", "revert"))
+        item["decisions"].append(decision(dict(values, what=values["text"]), item["project"], by))
+        values["quote"] = None
+    else:
+        values = fields(data, ("text", "quote"))
+    q["answer"] = dict(values, by=by, at=stamp(), direct=direct)
+    if direct:
+        q["delivered"] = True
+    if item["state"] == "question":
+        move(item, "accepted")
+    save(item)
+    return dict(id=item["id"], question_id=q["id"], answer=q["answer"])
+
+
+def update(item, args, policy):
+    transitions = {"received": {"accepted", "declined"}, "accepted": {"done", "failed", "pr"},
+                   "pr": {"done", "failed", "accepted"}}
+    state = args.state
+    require(state in transitions.get(item["state"], set()), "transition")
+    required = {"accepted": ("task",), "declined": ("note",), "pr": ("pr", "sha", "decisions"),
+                "done": ("note", "decisions"), "failed": ("note", "decisions")}[state]
+    missing = missing_fields(vars(args), required)
+    entries = []
+    if "decisions" in required and text(args.decisions):
+        raw = args.decisions
+        data = parse(raw if raw.lstrip().startswith(("[", "{")) else Path(raw).read_text())
+        entries = data if isinstance(data, list) else [data]
+        absent = {key for entry in entries for key in missing_fields(entry, FIELDS)}
+        missing.extend(key for key in FIELDS if key in absent)
+    if missing:
+        raise hc.Failure("rejected", 1, cause="invalid", missing=missing)
+    if args.issue is not None:
+        require(state in ("accepted", "pr", "done", "failed") and re.fullmatch(
+            re.escape("https://github.com/" + item["repo"]) + r"/issues/[1-9][0-9]*", args.issue, re.I))
+        item["issue"] = args.issue
+    if state == "accepted":
+        item["task"] = args.task
+    if state == "pr":
+        require(text(args.pr) and re.fullmatch(r"https://github\.com/[^/]+/[^/]+/pull/[0-9]+", args.pr)
+                and text(args.sha) and re.fullmatch("[0-9a-fA-F]{7,64}", args.sha))
+        sha = revision(item["root"], args.sha)
+        require(sha and sha.startswith(args.sha.lower()), "missing_sha")
+        changes = git(item["root"], "diff", "--no-renames", "--name-only", "-z", MAIN + "..." + sha, "--")
+        github_only = "mgr_prompts/settings.yaml" in changes.split("\0")
+        item.update(pr=args.pr, sha=sha)
+        item.pop("pr_state", None)
+    for entry in entries:
+        item["decisions"].append(decision(entry, item["project"], "manager", item["pr"]))
+    for q in pending(item):
+        q["closed"] = stamp()
+    item["note"] = args.note
+    move(item, state)
+    if state == "pr":
+        target = item["pr"] + " " + item["sha"]
+        ask(item, "merge_approval", f"{target} をマージしますか？\n{args.note or ''}", target, policy, merge=True,
+            github_only=github_only)
+    else:
+        save(item)
+    return item
+
+
+NO_NOTE = object()
+
+
+def report(items, hours, done=False, note=NO_NOTE):
+    book = load(DECISIONS, dict(notes=[], reported=[], since=stamp()))
+    if note is not NO_NOTE:
+        values = fields(note, (*FIELDS, "project"))
+        book["notes"].append(decision(values, values["project"], "supervisor"))
+    rows = []
+    for key, entries, pr in [("note", book["notes"], None)] + [
+            (d["id"], d["decisions"], d.get("pr")) for d in items]:
+        for i, entry in enumerate(entries):
+            uid = f"{key}/{i}"
+            if uid not in book["reported"]:
+                rows.append(dict(entry, id=uid, pr=entry.get("pr") or pr))
+    if done:
+        book["reported"].extend(row["id"] for row in rows if row["id"] in book.get("shown", []))
+        book.update(since=stamp(), shown=[])
+        rows = [row for row in rows if row["id"] not in book["reported"]]
+    if done or note is not NO_NOTE or not DECISIONS.exists():
+        write(DECISIONS, book)
+    return dict(decisions=rows, pending=len(rows), due=bool(rows and age(book["since"]) >= hours * 3600))
+
+
+def show_report(items, hours):
+    summary = report(items, hours)
+    book = load(DECISIONS)
+    book["shown"] = [d["id"] for d in summary["decisions"]]
+    write(DECISIONS, book)
+    return summary
+
+
+def pr_version(item):
+    return (item["id"], item["root"], item["pr"], item["sha"], item["history"][-1]["at"])
+
+
+def check_pr(item):
+    try:
+        status = hc.request("gh", "pr", "view", item["pr"], "--json", "state")
+        return status["state"].lower()
+    except hc.ERRORS:
+        return None
+
+
+class Inbox:
+    def __init__(self, portfolio):
+        self.portfolio = portfolio
+        self.items = []
+        self.goals = {}
+        for d in records():
+            if d["state"] == "sent":
+                if age(d["history"][-1]["at"]) >= portfolio.policy["expire_minutes"] * 60:
+                    move(d, "expired")
+                    save(d)
+                elif not portfolio.error:
+                    key = d["project"]
+                    if (key not in portfolio.projects or d["root"] != portfolio.projects[key]["root"]
+                            or self.goal(key)[:2] != ("ok", d["goal_hash"])):
+                        move(d, "cancelled")
+                        save(d)
+            for q in pending(d):
+                allowed = d["project"] not in portfolio.closing and q["scene"] in portfolio.policy["supervisor_answers"]
+                q["answerer"] = "supervisor" if allowed and not (
+                    q.get("escalated") or q.get("unattended")) else "user"
+            self.items.append(d)
+
+    def goal(self, key):
+        if key not in self.goals:
+            self.goals[key] = self.portfolio.goal(key)
+        return self.goals[key]
+
+    def for_root(self, root):
+        return [d for d in self.items if d["root"] == root]
+
+    def poll(self, items, space, ready, available, pr_states):
+        for item in items:
+            if item["state"] not in OPEN:
+                continue
+            for q in item["questions"]:
+                event = dict(id=item["id"], question_id=q["id"])
+                if q["answer"] and not q.get("delivered"):
+                    q["delivered"] = True
+                    save(item)
+                    return dict(event, event="answer")
+                if (q in pending(item) and not q.get("unattended") and not q.get("escalated")
+                        and (not available or age(q["at"]) >= self.portfolio.policy["unattended_minutes"] * 60)):
+                    q.update(unattended=stamp(), answerer="user")
+                    save(item)
+                    return dict(event, event="unattended")
+            if item["state"] == "pr":
+                state = pr_states.get(pr_version(item))
+                if state in ("merged", "closed") and not item.get("pr_state"):
+                    item["pr_state"] = state
+                    save(item)
+                    return dict(event="pr", id=item["id"], question_id=None, pr_state=state)
+        active = [d for d in items if d["state"] in ACTIVE]
+        if ready and available and not self.portfolio.error and len(active) == 1:
+            for item in items:
+                if item["state"] == "sent":
+                    if age(item["history"][-1]["at"]) >= self.portfolio.policy["expire_minutes"] * 60:
+                        move(item, "expired")
+                        save(item)
+                        continue
+                    item["receiver_ref"] = space.me
+                    move(item, "received")
+                    save(item)
+                    return dict(event="directive", id=item["id"], question_id=None)

@@ -25,7 +25,7 @@ review, QAともに前段がPassを報告したことを理由に自身の確認
 
 ## PRとマージ・完了確認
 
-リポジトリと GitHub の操作は manager のみが行う。
+リポジトリと GitHub の操作は manager のみが行う（[SI-01 の例外](rules.md#gitリポジトリの運用)を除く）。
 PR には目的、検証、issue 連携を記載する。
 紐付くissueがある場合は `Fixes #<issue-number>` のような closing keyword を使用する。マージ結果とユーザーの完了確認を記録する。
 マージの可否と担当は [進め方](autonomy.md) で決める。`auto` の報告・完了確認・cleanup は同書の[表](autonomy.md#報告と終了)に従う。

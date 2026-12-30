@@ -5,7 +5,7 @@ mgr は、macOS 上で Claude Code や Codex に GitHub の開発作業を分担
 mgr coordinates Claude Code and Codex agents on macOS for planning, implementation, review and QA.<br>
 It can push branches, open pull requests and merge them when authorized. Instructions and documentation are in Japanese.
 
-**実装を頼むと、manager は作業ブランチで commit、push、PR 作成を行い、条件によってはマージまで行います。** main に直接 push はしません。複数のエージェントが動くため、CLI の利用枠を多く消費します。自分でマージしたいときは、依頼に「PR で止めて」と明記してください。
+**実装を頼むと、manager は作業ブランチで commit、push、PR 作成を行い、条件によってはマージまで行います。** 作業先の main に直接 push はしません（例外は、[統括役](#複数のリポジトリを任せる)を使う場合の管理用リポジトリだけです）。複数のエージェントが動くため、CLI の利用枠を多く消費します。自分でマージしたいときは、依頼に「PR で止めて」と明記してください。
 
 ## 必要なもの
 
@@ -33,7 +33,7 @@ tools/install-mgr.sh
 export PATH="${MGR_INSTALL_DIR:-$HOME/.local/bin}:$PATH"
 ```
 
-最初のスクリプトは `~/.claude/skills/mgr` と `${CODEX_HOME:-$HOME/.codex}/skills/mgr` にスキルを登録します。次のスクリプトは `mgr-herdr`、`mgr-hc`、`mgr-notify`、`mgr-init` を `~/.local/bin`（変更する場合は実行前に `MGR_INSTALL_DIR` を設定）に置きます。新しい端末でも使えるよう、必要なら最後の行をシェルの起動設定にも加えてください。
+最初のスクリプトは `~/.claude/skills/` と `${CODEX_HOME:-$HOME/.codex}/skills/` に、スキル `mgr` と `mgr-supervisor` を登録します。次のスクリプトは `mgr-herdr`、`mgr-hc`、`mgr-sup`、`mgr-notify`、`mgr-init` を `~/.local/bin`（変更する場合は実行前に `MGR_INSTALL_DIR` を設定）に置きます。新しい端末でも使えるよう、必要なら最後の行をシェルの起動設定にも加えてください。
 
 [担当ごとのモデル設定](skills/mgr/references/persona-llm-map.yaml)を確認し、使えない CLI やモデルは自分が使えるものに変更してください。`instances` 内の指定も対象です。
 
@@ -96,6 +96,31 @@ mode:
 auto_scope: pr
 ```
 
+### マージ範囲の設定
+
+`auto_scope` には次の3つを指定できます。設定を変える PR は、内容を確認して自分でマージしてください。この PR を[統括役](#複数のリポジトリを任せる)の依頼で作った場合、manager はマージしないので、GitHub でマージします。
+
+| 値 | 合格した PR の扱い |
+| --- | --- |
+| `pr` | manager が報告して止まり、自分でマージする |
+| `merge` | manager がマージする。マージで本番 deploy が起きる場合や、起きるか分からない場合は、先に確認する |
+| `merge_deploy` | manager がマージする。**マージに伴う本番 deploy と、それに含まれる migration も確認なしで進む** |
+
+`merge_deploy` は設定でだけ指定でき、依頼文では指定できません。この値でも、別に行う release、データの削除、`mgr_prompts/` や `.github/` などを変える PR のマージは確認を求めます。プロジェクトに deploy を禁じる決まりがあれば、それに従います。
+
+## 複数のリポジトリを任せる
+
+統括役（`/mgr-supervisor`）に goal と優先順位を伝えると、次の作業を決めて各リポジトリの manager に依頼します。manager の質問の一部にも代わりに答えます。hc と Claude Code が必要です。**同時に進める数や利用率に固定の上限はなく、CLI の利用枠を短時間で使い切ることがあります。**
+
+goal を置く非公開の GitHub リポジトリを用意し、その clone を登録して始めます。
+
+```sh
+mgr-sup init /path/to/mgr-goals
+mgr-sup open
+```
+
+準備、任せる範囲、止め方は[統括役の使い方](docs/supervisor.md)を参照してください。
+
 ## 通知
 
 Mac の画面にログインしていると、判断や完了確認の依頼が通知されます。`alerter` があれば「開く」で manager タブかエディタ（既定は Zed）に移れます。[通知の設定](docs/agent-operation.md#通知の処理)と[別のマシンからの中継](docs/agent-operation.md#通知の中継)を参照してください。
@@ -104,22 +129,24 @@ Mac の画面にログインしていると、判断や完了確認の依頼が�
 
 1. 使っている環境で `hc ls --json` または `herdr session list --json` を確認し、各 manager の作業が区切りに達するまで待ちます。リンク先の変更は次の読み込みから反映されます。
 2. mgr の clone で `git status --short --branch` を確認します。main にモデル設定などの変更があれば、`git stash push -u -m "mgr 更新前"` で未追跡ファイルも含めて退避し、`git stash list` で確認します。無視対象の `tasks/` などは別に保管してください。
-3. main に未コミットの変更がないことを確認し、`git rev-parse HEAD` の結果を控えます。`git pull --ff-only`、`tools/install-mgr.sh` の順に実行します。
+3. main に未コミットの変更がないことを確認し、`git rev-parse HEAD` の結果を控えます。`git pull --ff-only`、`skills/mgr/scripts/install.sh`、`tools/install-mgr.sh` の順に実行します。
 4. 今回退避した場合だけ、一覧で対象を確かめて `git stash apply 'stash@{0}'` で戻します。番号は対象に合わせてください。競合したら解消するまで作業を止めます。モデル設定を確認し、作業先で起動、委譲、通知を試します。復元と動作を確認してから、不要になった退避分だけを `git stash drop 'stash@{0}'` で外せます。
 
 問題があれば作業を止め、変更がある場合は `git stash push -u -m "mgr 切り戻し前"` で別に退避します。`git switch --detach <更新前のSHA>` で控えた版に戻します。手順2で退避した場合だけ、`git stash list` で今回の「mgr 更新前」の番号を調べ、その番号で `git stash apply` を実行してください。退避を追加すると番号が変わります。修正版へ更新するときも変更を保全してから main に戻ります。
 
 ## 外し方
 
-作業を終え、起動中のエージェントや定期的な中継を停止します。[導入](#導入)で作成したスキル2本とコマンド4本を `ls -l` で確認し、この clone を指すシンボリックリンクだけを `unlink` で外します。次の例は、導入時と同じ環境変数を使い、mgr の clone のルートで実行します。
+作業を終え、起動中のエージェントや定期的な中継を停止します。統括役を使っていた場合は、先に[やめ方](docs/supervisor.md#場所の変更とやめ方)の手順を済ませます。[導入](#導入)で作成したスキルのリンク4本とコマンド5本を `ls -l` で確認し、この clone を指すシンボリックリンクだけを `unlink` で外します。次の例は、導入時と同じ環境変数を使い、mgr の clone のルートで実行します。
 
 ```sh
-for link in "$HOME/.claude/skills/mgr" "${CODEX_HOME:-$HOME/.codex}/skills/mgr"; do
-  if [ -L "$link" ] && [ "$(readlink "$link")" = "$PWD/skills/mgr" ]; then
-    unlink "$link"
-  fi
+for skill in mgr mgr-supervisor; do
+  for link in "$HOME/.claude/skills/$skill" "${CODEX_HOME:-$HOME/.codex}/skills/$skill"; do
+    if [ -L "$link" ] && [ "$(readlink "$link")" = "$PWD/skills/$skill" ]; then
+      unlink "$link"
+    fi
+  done
 done
-for cmd in mgr-herdr mgr-hc mgr-notify mgr-init; do
+for cmd in mgr-herdr mgr-hc mgr-sup mgr-notify mgr-init; do
   link="${MGR_INSTALL_DIR:-$HOME/.local/bin}/$cmd"
   if [ -L "$link" ] && [ "$(readlink "$link")" = "$PWD/tools/$cmd" ]; then
     unlink "$link"

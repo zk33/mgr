@@ -115,3 +115,16 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 - `rejected` の場合は `cause` を見る。`user_tab` なら閉じずにユーザーに任せる。`status` なら停止を待ち、条件を再確認してやり直す。`offered` なら [転生](hc-reincarnation.md) の決着まで閉じない。`identity`、`pane_count`、`check_failed` は操作を止めてユーザーに報告する。
 - `unverified` は再実行や強制終了をせずユーザーに報告する。
+
+## 統括役との受付と回答
+
+[対象の manager](manager.md#統括役からの依頼) 本人だけが自分の root で使う。以下のコマンドには `mgr-hc directive` を付ける。`list` の `directives` と `show <ID>` で状態を復元する。本人確認が取れなければ進めない。
+
+- `wait` はバックグラウンドで1つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`pr`（merged / closed）は `show <ID>` で照合して処理する。PR 報告・完了確認を含め、manager が通知するのは `unattended` のときだけ。未回答・未通知を確認して直接知らせる。通知は重複させない。`stop` による `stopped` では受領処理をしない。
+- `stop` が `stop_timeout`（終了コード3）なら受付は未停止として扱い、直接の作業も転生も始めない。通信中の `wait` は通信後に抜ける。バックグラウンドの `wait` の終了を確かめてから `stop` を再実行し、`stopped` を確認する。
+- `update <ID> --state accepted --task <タスク名>` か、受領を断るなら `declined --note <理由>`。以後は失敗時に `failed --note <理由> --decisions <JSON>`、完了時に `done --note <結果1行と証拠の場所> --decisions <JSON>`。対応する issue があれば accepted・pr・done・failed の更新に `--issue <URL>` を付ける。
+- ユーザーのマージ待ちは `update <ID> --state pr --pr <URL> --sha <head SHA> --decisions <JSON>` でマージ確認も置く。本番 deploy が伴えば明記する。`github_only: true` なら「マージして」と言われても回答登録やマージをせず、ユーザーに GitHub でのマージを案内する。manager が合格後そのままマージする場合は pr にしない。
+- pr・done・failed は `--decisions` 必須。B の判断を JSON 配列（各件に `what`、`why`、`impact`、`revert`）かそのファイルのパスで渡す。判断がなければ `--decisions '[]'` を明示する。`cause: invalid` で `missing` があれば、列挙された不足項目をすべて補って再実行する。
+- pr から別の質問（未マージでの close 後の方針、完了確認など）をするときや head SHA が変わったときは、先に `update <ID> --state accepted --task <タスク名>` に戻す。SHA 変更時は旧承認を使わず、新しい SHA の検査後にその SHA で pr に戻す。別の依頼が進行中で戻せなければ、それを終えてから `list` の `pr_state` を確認して再開する。
+- [場面の表](autonomy.md#自動での判断)に従い `ask <ID> --scene <キー> --file <質問>` に背景・選択肢・推奨を書く。操作承認は1件に絞り版や SHA まで指定する（`must_stop` は `--target` 必須）。質問と回答による状態変更はツールに任せ、`wait` で待つ。
+- このタブでの明確な返答は `answer <質問ID> --file <JSON>` に `text` と `quote`（本人の原文）を入れて記録する。先着の回答だけを採り、競合時はこのタブの本人の指示を優先する。中継は回答者・質問・対象を照合し、範囲外、曖昧、対象変更なら進めず聞き直す。

@@ -1,0 +1,422 @@
+"""Local hc identities, receiver leases, and supervisor observations."""
+import fcntl
+import os
+from pathlib import Path
+import re
+import select
+import shlex
+import subprocess
+import time
+
+import mgr_hc as hc
+from mgr_portfolio import STATE, age, digest, load, require, stamp, write
+from mgr_directives import ACTIVE
+
+CURRENT = STATE / "current.json"
+PAUSE = STATE / "paused"
+WAKE = "統括役からの受付再開の確認です。受付可能な場合だけ mgr-hc directive wait を再開してください。"
+
+
+def live(reference, *, reused_is_absent=False):
+    if not reference:
+        return None
+    require(hc.REF.fullmatch(reference), "identity")
+    try:
+        t = hc.get(reference.split("@")[0])
+    except hc.Failure as e:
+        if e.data.get("cause") == "not_found":
+            return None
+        raise
+    if reused_is_absent and hc.ref(t) != reference:
+        return None
+    require(hc.ref(t) == reference, "identity")
+    return t if t["state"] == "live" else None
+
+
+def current():
+    return load(CURRENT, {}).get("ref")
+
+
+def verified(reference):
+    try:
+        registry = load(CURRENT)
+        refs = registry["refs"]
+        return (isinstance(refs, list) and all(hc.REF.fullmatch(r) for r in refs)
+                and registry["ref"] in refs and reference in refs)
+    except hc.ERRORS:
+        return False
+
+
+def supervisor():
+    t = live(current(), reused_is_absent=True)
+    if t:
+        require((t.get("labels") or {}).get("mgr.kind") == "supervisor" and not t.get("parent"), "identity")
+    return None if t and hc.at_shell(t) else t
+
+
+def caller():
+    address = os.getenv("HC_TERMINAL_ID", "")
+    require(hc.LOCAL_ADDRESS.fullmatch(address) and not os.getenv("HERDR_PANE_ID"), "not_hc")
+    return hc.get(address)
+
+
+def authorize():
+    t = caller()
+    require(hc.ref(t) == current() and t["state"] == "live" and not t.get("parent")
+            and hc.inside(t.get("pid")) and not hc.at_shell(t)
+            and (t.get("labels") or {}).get("mgr.kind") == "supervisor", "not_supervisor")
+
+
+def adopt(root):
+    me = caller()
+    ref = hc.ref(me)
+    require(me["state"] == "live" and not me.get("parent") and not hc.at_shell(me)
+            and (me.get("labels") or {}).get("mgr.kind") in (None, "supervisor")
+            and hc.inside(me.get("pid")), "not_plain")
+    require(str(Path.cwd().resolve()) == root, "wrong_home")
+    require(current() == ref or not supervisor(), "exists")
+    registry = load(CURRENT, {})
+    refs = registry.get("refs", [])
+    require(isinstance(refs, list) and all(hc.REF.fullmatch(r) for r in refs), "bad_record")
+    for registered in (registry.get("ref"), ref):
+        if registered and registered not in refs:
+            require(hc.REF.fullmatch(registered), "bad_record")
+            refs.append(registered)
+    hc.hc("label", me["address"], "mgr.kind=supervisor")
+    checked = caller()
+    require(hc.ref(checked) == ref and checked["labels"].get("mgr.kind") == "supervisor", "identity")
+    write(CURRENT, dict(ref=ref, refs=refs))
+    return dict(ref=ref)
+
+
+def launch(root):
+    t = supervisor()
+    if t:
+        return dict(ref=hc.ref(t), address=t["address"])
+    settings = STATE / "claude-settings.json"
+    command = shlex.join(["python3", str(Path(__file__).resolve().with_name("mgr_usage.py"))])
+    write(settings, dict(statusLine=dict(type="command", command=command)))
+    return hc.request("hc", "run", "--bg", "--no-parent", "--cwd", root, "--json",
+                      "--name", "mgr-supervisor", "--", "claude", "--settings", str(settings),
+                      "/mgr-supervisor")
+
+
+def receiver(space):
+    return STATE / "receivers" / (space.sid + ".json")
+
+
+def guard_path(space, ref):
+    return STATE / "receivers" / (space.sid + "." + ref + ".lock")
+
+
+def waiter_alive(space, ref):
+    guard = guard_path(space, ref)
+    try:
+        with guard.open("r") as fd:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
+def fresh(lease, ref):
+    return bool(lease and ref and lease["ref"] == ref and not lease.get("stop")
+                and 0 <= age(lease["at"]) <= 90)
+
+
+def terminal_state(space):
+    members = space.members()
+    if not space.path.exists():
+        require(not members, "missing_record")
+        return None, False, [], 0
+    data = hc.record(space.path)
+    manager = live(data["manager_ref"])
+    offer = data.get("handoff") or {}
+    handoff = offer.get("state") == "offered"
+    if not manager:
+        successor = live(offer["successor_ref"]) if handoff else None
+        if successor:
+            require(space.owns(successor) and successor["labels"]["mgr.kind"] == "manager", "identity")
+        return None, bool(successor), [], 0
+    require(space.owns(manager) and manager["labels"]["mgr.kind"] == "manager", "identity")
+    if hc.at_shell(manager):
+        return None, handoff, [], 0
+    states = [hc.status(t) for t in members if t["labels"]["mgr.kind"] == "persona"
+              or hc.status(t) in ("blocked", "error")]
+    return manager, handoff, states, states.count("working")
+
+
+def classify(manager, offered, states, directives, receiving, stopped):
+    if offered:
+        return "handoff"
+    if not manager:
+        return "absent"
+    if {"blocked", "error"}.intersection([hc.status(manager), *states]):
+        return "attention"
+    if any(d["state"] == "question" for d in directives):
+        return "question"
+    if any(d["state"] in ACTIVE for d in directives):
+        return "in_progress"
+    if "working" in states:
+        return "busy"
+    if receiving:
+        return "ready"
+    return "lapsed" if stopped else "busy"
+
+
+def observation_path(space):
+    return STATE / "observations" / (space.sid + ".json")
+
+
+def wait_started(space):
+    path = observation_path(space)
+    data = load(path, {})
+    if data:
+        data.pop("sent", None)
+        data.update(signature=None, idle_at=None, read=None)
+        write(path, data)
+
+
+SGR = re.compile(r"\x1b\[([0-9;]*)m")
+RULE = re.compile(r"─{3,}")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+TAIL = re.compile(
+    r"\x1b(?:\[(?:([0-9]+);([0-9]+)H|>?[0-9;]*m|[=><][0-9;]*u"
+    r"|\?(?:25|2026)[hl]|[0-9]+ q)|\(B|\][^\x00-\x1f\x7f-\x9f]*(?:\x07|\x1b\\))"
+)
+
+
+def final_cursor(footer):
+    # Before the first non-SGR control, the footer may still contain text.
+    pos = 0
+    while match := CONTROL.search(footer, pos):
+        if match[0] == "\n":
+            pos = match.end()
+        elif sgr := SGR.match(footer, match.start()):
+            pos = sgr.end()
+        else:
+            pos = match.start()
+            break
+    else:
+        return None
+
+    cursor = None
+    while pos < len(footer):
+        control = TAIL.match(footer, pos)
+        if not control:
+            return None
+        if control[1]:
+            cursor = int(control[1]), int(control[2])
+        pos = control.end()
+    return cursor
+
+
+def input_lines(screen, *, observed=False):
+    lines = screen.replace("\r\n", "\n").split("\n")
+    plain = [SGR.sub("", line) if observed else line for line in lines]
+    # The terminal can restore the cursor directly after the bottom rule.
+    if observed:
+        plain[-1] = CONTROL.split(plain[-1], 1)[0]
+    rules = [i for i, line in enumerate(plain) if RULE.fullmatch(line.rstrip(" \xa0"))]
+    if len(rules) < 2:
+        return None
+    top, bottom = rules[-2:]
+    field = plain[top+1:bottom]
+    if (plain[top].rstrip(" \xa0") != plain[bottom].rstrip(" \xa0")
+            or not field or not re.match(r"❯(?:[ \xa0]|$)", field[0])
+            or any(line and not re.match(r"[ \xa0]{2}", line) for line in field[1:])
+            or any(CONTROL.search(line) for line in field)):
+        return None
+    cursor = final_cursor("\n".join(lines[bottom:])) if observed else None
+    return [line.rstrip(" \xa0") for line in field], lines[top+1:bottom], top + 2, cursor
+
+
+def observe(address):
+    deadline = time.monotonic() + 3
+    with subprocess.Popen(["hc", "attach", "--observe", address], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            data = bytearray()
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                if not select.select([proc.stdout], [], [], min(.3, remaining))[0]:
+                    if time.monotonic() >= deadline or proc.poll() not in (None, 0):
+                        return None
+                    break
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    if proc.wait(timeout=max(0, deadline-time.monotonic())):
+                        return None
+                    break
+                data.extend(chunk)
+            return data.decode()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+
+def gray_index(index):
+    if index < 16:
+        return index == 8
+    if index < 232:
+        # The six neutral cells of the 6x6x6 cube are 43 indices apart.
+        return index in (59, 102, 145)
+    return 64 <= 8 + 10 * (index - 232) <= 192
+
+
+def style(params, dim, gray, reverse):
+    codes = iter(int(n or 0) for n in params.split(";"))
+    for code in codes:
+        if code == 0:
+            dim = gray = reverse = False
+        elif code in (2, 22):
+            dim = code == 2
+        elif code in (7, 27):
+            reverse = code == 7
+        elif code in (38, 48, 58):
+            mode = next(codes)
+            if mode == 5:
+                neutral = gray_index(next(codes))
+            elif mode == 2:
+                r, g, b = next(codes), next(codes), next(codes)
+                neutral = r == g == b and 64 <= r <= 192
+            else:
+                raise ValueError
+            if code == 38:
+                gray = neutral
+        elif 30 <= code <= 39 or 90 <= code <= 97:
+            gray = code == 90
+    return dim, gray, reverse
+
+
+def input_state(screen, address):
+    field = input_lines(screen)
+    if not field:
+        return "unknown"
+    plain, _, row, _ = field
+    try:
+        frame = observe(address)
+        colored = input_lines(frame, observed=True) if frame else None
+        if not colored or colored[0] != plain or colored[3] is None:
+            return "unknown"
+        at_start = colored[3] == (row, 3)
+        if not "".join(plain)[1:].strip():
+            return "empty" if len(plain) == 1 and at_start else "unknown"
+        dim = gray = reverse = False
+        prompt = True
+        cursor = False
+        colors = []
+        for line in colored[1]:
+            pos = 0
+            while pos < len(line):
+                match = SGR.match(line, pos)
+                if match:
+                    dim, gray, reverse = style(match[1], dim, gray, reverse)
+                    pos = match.end()
+                    continue
+                char = line[pos]
+                pos += 1
+                if ord(char) < 32 or 127 <= ord(char) <= 159:
+                    return "unknown"
+                if char.isspace():
+                    continue
+                if prompt:
+                    prompt = False
+                elif reverse and not cursor:
+                    cursor = True
+                else:
+                    colors.append(dim or gray)
+        if not colors or not all(colors):
+            return "draft"
+        return "suggestion" if at_start else "unknown"
+    except (OSError, ValueError, StopIteration, subprocess.TimeoutExpired):
+        return "unknown"
+
+
+class Observation:
+    def __init__(self, space, items, sample=None):
+        self.path = observation_path(space)
+        self.data = load(self.path, {})
+        self.manager = None
+        self.working = None
+        self.reference = None
+        self.can_wake = False
+        self.wake_failed = False
+        try:
+            t, offered, states, self.working = sample or terminal_state(space)
+            self.manager = t
+            self.reference = hc.ref(t) if t else None
+            lease = load(receiver(space))
+            receiving = fresh(lease, self.reference) and waiter_alive(space, self.reference)
+            signature = [self.reference, t["turn"], t.get("status_ms")] if t else None
+            if not t or hc.status(t) not in ("idle", "done") or receiving:
+                signature = None
+            if not signature or self.data.get("signature") != signature:
+                self.data.update(signature=signature, idle_at=stamp() if signature else None, read=None)
+            stopped = signature is not None and age(self.data["idle_at"]) >= 120
+            state = classify(t, offered, states, items, receiving, stopped)
+            answered = any(q["answer"] and not q.get("delivered") for d in items
+                           if d["state"] in ("accepted", "pr") for q in d["questions"])
+            eligible = stopped and not self.working and (
+                state == "lapsed" or (state == "in_progress" and answered))
+            self.wake_failed = eligible and self.data.get("sent") == self.reference
+            self.can_wake = eligible and not self.wake_failed
+        except hc.ERRORS:
+            state = "unknown"
+            self.data.update(signature=None, read=None)
+        if self.data.get("state") != state or self.data.get("manager") != self.reference:
+            self.data.update(state=state, since=stamp(), manager=self.reference)
+        self.state = state
+        write(self.path, self.data)
+
+    def screen(self):
+        require(self.manager and self.state != "unknown", "not_available")
+        t = self.manager
+        result = hc.execute("hc", "read", t["address"])
+        require(not result.returncode, "read_failed")
+        screen = result.stdout.decode()
+        token = [self.data.get("signature"), digest(screen), input_state(screen, t["address"])]
+        return screen, token
+
+    def read(self):
+        screen, token = self.screen()
+        self.data["read"] = token if self.can_wake else None
+        write(self.path, self.data)
+        return dict(ref=self.reference, turn=self.manager["turn"], screen=screen, input=token[2])
+
+    def wake(self, turn):
+        require(self.can_wake and turn == self.manager["turn"], "not_lapsed")
+        _, token = self.screen()
+        require(token[2] in ("empty", "suggestion"), "input_" + token[2])
+        require(self.data.get("read") == token, "screen_changed")
+        t = live(self.reference)
+        require(t and not hc.at_shell(t) and t["turn"] == turn and hc.status(t) in ("idle", "done")
+                and t.get("status_ms") == self.manager.get("status_ms")
+                and t.get("labels") == self.manager.get("labels"), "changed")
+        require(not PAUSE.exists(), "paused")
+        self.data.update(sent=self.reference, read=None)
+        write(self.path, self.data)
+        try:
+            return hc.send(t, WAKE)
+        except hc.Failure as exc:
+            if exc.data["result"] in ("not_sent", "rejected"):
+                self.data.pop("sent")
+                write(self.path, self.data)
+            raise
+
+
+def start(space):
+    if space.path.exists():
+        handoff = hc.record(space.path).get("handoff") or {}
+        if handoff.get("state") == "offered":
+            require(not live(handoff["successor_ref"]), "offered")
+    with hc.common_lock():
+        name = space.next_name(space.managers())
+        t = space.launch(name, "manager", space.root, ["claude", "/mgr"])
+        hc.save(space.path, dict(manager_ref=hc.ref(t)))
+    return dict(ref=hc.ref(t))

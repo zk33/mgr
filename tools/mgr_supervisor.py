@@ -1,0 +1,655 @@
+"""CLI for mgr-sup and mgr-hc directive."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+import fcntl
+import json
+import os
+from pathlib import Path
+import time
+import uuid
+
+import mgr_hc as hc
+import mgr_directives as directives
+import mgr_terminals as terminals
+from mgr_portfolio import (APPROVALS, CONFIG, DIRECTIVE_ID, MAIN, STATE, Portfolio, age, home_check,
+                           init, link, load, parse, require, revision, stamp, state_lock, text, write)
+from mgr_usage import usage
+
+PAUSE = terminals.PAUSE
+WATCH = STATE / "watch.json"
+
+
+def arguments(argv, manager):
+    sub = hc.Parser()
+    commands = sub.add_subparsers(dest="op", required=True)
+    if manager:
+        for name in ("list", "wait", "stop"):
+            commands.add_parser(name)
+        commands.add_parser("show").add_argument("id")
+        ask = commands.add_parser("ask")
+        ask.add_argument("id")
+        ask.add_argument("--scene", required=True)
+        ask.add_argument("--target")
+        ask.add_argument("--file", type=Path, required=True)
+        update = commands.add_parser("update")
+        update.add_argument("id")
+        update.add_argument("--state", required=True)
+        for name in ("task", "pr", "sha", "note", "decisions", "issue"):
+            update.add_argument("--" + name)
+    else:
+        for name in ("open", "adopt", "status", "watch", "policy", "pause", "resume"):
+            commands.add_parser(name)
+        commands.add_parser("init").add_argument("clone")
+        register = commands.add_parser("link")
+        register.add_argument("id")
+        register.add_argument("clone")
+        diff = commands.add_parser("diff")
+        diff.add_argument("id", nargs="?")
+        diff.add_argument("--draft", action="store_true")
+        save = commands.add_parser("save")
+        save.add_argument("target", nargs="?")
+        save.add_argument("--retry", action="store_true")
+        save.add_argument("--quote")
+        commands.add_parser("seen").add_argument("ids", nargs="+")
+        cancel = commands.add_parser("cancel")
+        cancel.add_argument("id")
+        cancel.add_argument("--quote")
+        approval = commands.add_parser("approve")
+        approval.add_argument("id")
+        approval.add_argument("sha", nargs="?")
+        approval.add_argument("--quote", required=True)
+        approval.add_argument("--next", action="store_true")
+        approval.add_argument("--file", type=Path)
+        for name in ("read", "start", "show", "escalate"):
+            commands.add_parser(name).add_argument("id")
+        wake = commands.add_parser("wake")
+        wake.add_argument("id")
+        wake.add_argument("--turn", type=int, required=True)
+        assign = commands.add_parser("assign")
+        assign.add_argument("id")
+        assign.add_argument("--kind", choices=("survey", "work"), required=True)
+        assign.add_argument("--condition", required=True)
+        assign.add_argument("--file", type=Path, required=True)
+        commands.add_parser("note").add_argument("--file", type=Path, required=True)
+        commands.add_parser("report").add_argument("--done", action="store_true")
+    answer = commands.add_parser("answer")
+    answer.add_argument("id")
+    answer.add_argument("--file", type=Path, required=True)
+    if not manager:
+        answer.add_argument("--by", choices=("supervisor", "user"), required=True)
+    return sub.parse_args(argv)
+
+
+def version(path):
+    try:
+        st = path.stat()
+        return st.st_ino, st.st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def find(items, key):
+    for item in items:
+        if item["id"] == key:
+            return item
+    require(False, "not_found")
+
+
+def task_counts(root):
+    counts = {}
+    try:
+        for path in Path(root, "tasks").glob("TASK-*/status.txt"):
+            if not path.is_symlink() and not path.parent.is_symlink():
+                value = path.read_text().strip()
+                counts[value] = counts.get(value, 0) + 1
+    except (OSError, UnicodeError):
+        return None
+    return counts
+
+
+def observe_all(watch):
+    if watch:
+        terminals.authorize()
+    while True:
+        before = version(CONFIG), version(APPROVALS), version(terminals.CURRENT)
+        portfolio = directives.include_closing(Portfolio())
+        if watch:
+            try:
+                portfolio.refresh()
+            except hc.ERRORS:
+                pass
+        samples = {}
+        for key, project in portfolio.projects.items():
+            try:
+                space = hc.Space(*hc.identity(project["root"], require_git=True))
+                marker = version(space.path)
+                samples[key] = space, marker, None
+                samples[key] = space, marker, terminals.terminal_state(space)
+            except hc.ERRORS:
+                pass
+        try:
+            count = len(hc.listing())
+        except hc.ERRORS:
+            count = None
+        rates = usage()
+        with state_lock():
+            if before != (version(CONFIG), version(APPROVALS), version(terminals.CURRENT)):
+                if watch:
+                    terminals.authorize()
+                continue
+            if (portfolio.root and not portfolio.error and
+                    revision(portfolio.root, MAIN) != portfolio.latest):
+                continue
+            inbox = directives.Inbox(portfolio)
+            data = status(portfolio, inbox, samples, count, rates)
+            if data is None:
+                continue
+            if watch:
+                data["changes"] = changes(data)
+                if not data["changes"]:
+                    return None
+            return data
+
+
+def status(portfolio, inbox, samples, count, rates):
+    projects = []
+    for key, project in portfolio.projects.items():
+        root = project["root"]
+        items = [d for d in inbox.for_root(root) if d["state"] in directives.OPEN]
+        state, since, manager, working = "unknown", None, None, None
+        can_wake = wake_failed = False
+        try:
+            space, marker, sample = samples[key]
+            with space.space_lock():
+                if marker != version(space.path):
+                    return None
+                require(sample is not None, "unknown")
+                obs = terminals.Observation(space, items, sample)
+            state, since, manager, working = obs.state, obs.data["since"], obs.reference, obs.working
+            can_wake, wake_failed = obs.can_wake, obs.wake_failed
+        except hc.ERRORS:
+            pass
+        fetch = load(STATE / "fetch" / (key + ".json"), {})
+        goal, goal_hash, _ = inbox.goal(key)
+        projects.append(dict(id=key, root=root, state=state, since=since, manager=manager, wake_allowed=can_wake,
+                             wake_failed=wake_failed, working_terminals=working,
+                             task_counts=task_counts(root), goal=goal, goal_hash=goal_hash,
+                             goal_fetched_at=fetch.get("at"), goal_error=fetch.get("error"),
+                             closing=key in portfolio.closing,
+                             directives=[directives.summary(d) for d in items],
+                             questions=[q for d in items for q in directives.pending(d)]))
+    report = directives.report(inbox.items, portfolio.policy["report_hours"])
+    report.pop("decisions")
+    waiting = [dict(project=p["id"], manager=p["manager"], question=q)
+               for p in projects for q in p["questions"] if q["answerer"] == "user"]
+    return dict(projects=projects, waiting_user=waiting, paused=PAUSE.exists(), policy_error=portfolio.error,
+                usage=rates, home=portfolio.home(), report=report, live_terminals=count,
+                finished=[directives.summary(d) for d in inbox.items
+                          if d["state"] in directives.FINISHED and not d.get("seen")])
+
+
+def question_state(q):
+    return [q["answerer"], q.get("escalated"), q.get("unattended")]
+
+
+def acknowledge(item, question=None):
+    # Leave other changes pending, including concurrent manager responses.
+    previous = load(WATCH, {})
+    project = previous.setdefault(item["project"], {})
+    if item["state"] == "cancelled" or item.get("seen"):
+        project.pop(item["id"], None)
+    else:
+        project[item["id"]] = item["state"]
+    if item["state"] == "cancelled" and project.get("state") == "in_progress":
+        # Cancellation may expose the same waiting receiver again.
+        space = hc.Space(*hc.identity(item["root"]))
+        if terminals.fresh(load(terminals.receiver(space)), item["receiver_ref"]):
+            project["state"] = "ready"
+    if question:
+        if question["answer"]:
+            project.pop(question["id"], None)
+        else:
+            project[question["id"]] = question_state(question)
+    write(WATCH, previous)
+
+
+def recoveries(summary, previous, current):
+    pending = previous.get("", {}).get("limits", {})
+    resets = {}
+    result = []
+    for cli, at in pending.items():
+        if age(at) >= 0:
+            result.append({"project": None, "kind": "usage", "from": {cli: at}, "to": None})
+        else:
+            resets[cli] = at
+    for cli, data in summary.get("usage", {}).items():
+        for window in data["windows"]:
+            if (window.get("used_percent") or 0) >= 100 and window.get("resets_at"):
+                resets[cli] = max(resets.get(cli, ""), window["resets_at"])
+    current[""]["limits"] = resets
+    return result
+
+
+def changes(summary):
+    current = {"": dict(home={k: v for k, v in summary["home"].items() if k != "fetched_at"},
+                        report=summary["report"]["due"], paused=summary["paused"])}
+    for p in summary["projects"]:
+        current[p["id"]] = dict(state=p["state"], goal=[p["goal"], p["goal_hash"], p["goal_error"]],
+                                wake_allowed=p["wake_allowed"], wake_failed=p["wake_failed"])
+        project = current[p["id"]]
+        for d in p["directives"]:
+            project[d["id"]] = d["state"]
+        for q in p["questions"]:
+            project[q["id"]] = question_state(q)
+    for d in summary.get("finished", []):
+        current.setdefault(d["project"], {})[d["id"]] = d["state"]
+    previous = load(WATCH, {})
+    result = recoveries(summary, previous, current)
+    for key in current.keys() | previous.keys():
+        before, after = previous.get(key, {}), current.get(key, {})
+        for kind in before.keys() | after.keys():
+            old, new = before.get(kind), after.get(kind)
+            if kind == "limits":
+                continue
+            if kind == "state" and new not in ("ready", "absent", "attention", "unknown", "lapsed"):
+                continue
+            if old != new and (kind not in ("report", "wake_allowed", "wake_failed") or new):
+                result.append({"project": key or None, "kind": kind, "from": old, "to": new})
+    if current != previous:
+        write(WATCH, current)
+    return result
+
+
+def command(args):
+    op = args.op
+    if op in ("status", "watch"):
+        return observe_all(op == "watch")
+    if op == "pause":
+        write(PAUSE, True)
+        return dict(paused=True)
+    updates = {"init", "link", "adopt", "save", "approve", "diff"}
+    with hc.file_lock(STATE / "updates.lock") if op in updates else nullcontext():
+        if op == "init":
+            return init(args.clone)
+        if op == "diff" and args.draft:
+            terminals.authorize()
+            require(not args.id)
+            return Portfolio().draft()
+        if op == "save":
+            terminals.authorize()
+            result = Portfolio().save(args.target, args.quote, args.retry)
+            with state_lock():
+                directives.Inbox(Portfolio())
+            return result
+        with state_lock():
+            return locked_command(args)
+
+
+def locked_command(args):
+    op = args.op
+    if op in ("link", "open", "adopt"):
+        require(CONFIG.exists(), "not_initialized")
+    if op == "link":
+        return link(load(CONFIG), args.id, args.clone)
+    if op in ("open", "adopt"):
+        config = load(CONFIG)
+        home_check(config)
+        return (terminals.launch if op == "open" else terminals.adopt)(config["home"])
+    if op != "policy":
+        terminals.authorize()
+    if op == "resume":
+        PAUSE.unlink(missing_ok=True)
+        return dict(paused=False)
+    if op in ("assign", "wake", "start") or (op == "answer" and args.by == "supervisor"):
+        require(not PAUSE.exists(), "paused")
+    portfolio = Portfolio()
+    if op == "policy":
+        return dict(values=portfolio.policy, changes=portfolio.changes, instructions=portfolio.instructions,
+                    policy_error=portfolio.error)
+    if op == "diff":
+        return portfolio.diff(args.id)
+    if op == "approve":
+        result = portfolio.approve(args)
+        directives.Inbox(Portfolio())
+        return result
+    directives.include_closing(portfolio)
+    inbox = directives.Inbox(portfolio)
+    if op == "show":
+        if DIRECTIVE_ID.fullmatch(args.id):
+            return find(inbox.items, args.id)
+        p = portfolio.project(args.id)
+        state, fingerprint, body = inbox.goal(args.id)
+        if "goal_path" not in p:
+            body = p["supplement"]
+        return dict(goal_text=body if state == "ok" else None, supplement=p["supplement"],
+                    goal_hash=fingerprint, directives=[directives.summary(d) for d in inbox.items
+                                                       if d["project"] == args.id])
+    if op == "seen":
+        items = [find(inbox.items, key) for key in args.ids]
+        require(all(d["state"] in directives.FINISHED for d in items), "transition")
+        for item in items:
+            item["seen"] = stamp()
+            directives.save(item)
+            acknowledge(item)
+        return dict(seen=args.ids)
+    if op == "cancel":
+        item = find(inbox.items, args.id)
+        if item["state"] == "sent":
+            directives.move(item, "cancelled")
+        else:
+            require(item["state"] in directives.OPEN and text(args.quote), "transition")
+            require(not Path(item["root"]).exists(), "clone_exists")
+            item["note"] = args.quote
+            for q in directives.pending(item):
+                q["closed"] = stamp()
+            directives.move(item, "failed")
+        directives.save(item)
+        acknowledge(item)
+        return item
+    if op in ("answer", "escalate"):
+        item, q = directives.question(inbox.items, args.id)
+        if op == "escalate":
+            require(not q.get("escalated") and not q.get("unattended"), "already_notified")
+            q.update(escalated=stamp(), answerer="user")
+            directives.save(item)
+            acknowledge(item, q)
+            return q
+        require(args.by == "user" or item["project"] not in portfolio.closing, "closing")
+        require(args.by == "user" or not PAUSE.exists(), "paused")
+        reply = directives.answer(item, q, args, portfolio.policy, False)
+        acknowledge(item, q)
+        return reply
+    if op in ("report", "note"):
+        hours = portfolio.policy["report_hours"]
+        if op == "note":
+            return directives.report(inbox.items, hours, note=parse(args.file.read_text()))
+        if args.done:
+            return directives.report(inbox.items, hours, done=True)
+        return directives.show_report(inbox.items, hours)
+    p = portfolio.project(args.id)
+    space = hc.Space(*hc.identity(p["root"], require_git=True))
+    items = inbox.for_root(space.root)
+    with space.space_lock():
+        obs = terminals.Observation(space, items)
+        if op == "read":
+            return obs.read()
+        if op == "wake":
+            require(not PAUSE.exists(), "paused")
+            return obs.wake(args.turn)
+        if op == "start":
+            require(obs.state == "absent", "not_absent")
+            require(not PAUSE.exists(), "paused")
+            return terminals.start(space)
+        require(args.id not in portfolio.closing, "closing")
+        require(obs.state == "ready", "not_ready")
+        goal, fingerprint, _ = inbox.goal(args.id)
+        require(goal == "ok", goal)
+        require(not PAUSE.exists(), "paused")
+        item = directives.assign(dict(p, kind=args.kind), args.file.read_text(), args.condition,
+                                 fingerprint,
+                                 terminals.current(), obs.reference)
+        acknowledge(item)
+        return item
+
+
+def manager_queries(space, portfolio, key, poll):
+    # No global or space locks during network calls. Match results to the
+    # precise PR incarnation, not just the directive ID.
+    prs = []
+    if poll:
+        for path in directives.FILES.glob("*.json"):
+            item = load(path)
+            if (item["root"] == space.root and item["project"] == key
+                    and item["state"] == "pr" and not item.get("pr_state")):
+                prs.append(item)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        checks = {directives.pr_version(d): pool.submit(directives.check_pr, d) for d in prs}
+        if not portfolio.error:
+            portfolio.refresh(key)
+        return {signature: future.result() for signature, future in checks.items()}
+
+
+def manager_command(args, space, token, portfolio, observations):
+    data = space.authorize()
+    path = terminals.receiver(space)
+    lease = load(path, {})
+    if args.op == "stop":
+        starting = stop_starting(space.me)
+        if lease.get("ref") == space.me:
+            if not terminals.waiter_alive(space, space.me):
+                path.unlink(missing_ok=True)
+            else:
+                lease["stop"] = True
+                write(path, lease)
+                return lease, starting
+        return {}, starting
+    if args.op == "wait":
+        require(CONFIG.exists(), "not_enrolled")
+    key = next((key for key, p in portfolio.projects.items() if p["root"] == space.root), None)
+    if not key and args.op == "list":
+        return dict(enrolled=False, closing=False, directives=[])
+    require(key, "not_enrolled")
+    if args.op == "wait":
+        if lease.get("token") == token and lease.get("stop"):
+            return stopped()
+        require(lease.get("token") == token, "receiver_changed")
+        if age(lease["at"]) >= 30:
+            lease.update(at=stamp())
+            write(path, lease)
+    inbox = directives.Inbox(portfolio)
+    items = inbox.for_root(space.root)
+    if args.op == "list":
+        return dict(enrolled=True, closing=key in portfolio.closing,
+                    directives=[dict(directives.summary(d), pr_state=d.get("pr_state"), questions=d["questions"])
+                                for d in items if d["state"] in directives.OPEN])
+    if args.op == "wait":
+        available, busy, pr_states = observations
+        offered = (data.get("handoff") or {}).get("state") == "offered"
+        if pr_states:
+            lease["polled"] = stamp()
+            write(path, lease)
+        return inbox.poll(items, space, not offered and not busy,
+                          available and not PAUSE.exists(), pr_states)
+    if args.op == "answer":
+        item, q = directives.question(items, args.id)
+        return directives.answer(item, q, args, portfolio.policy, True)
+    item = find(items, args.id)
+    if args.op == "show":
+        return dict(item, verified=terminals.verified(item["supervisor_ref"]))
+    if args.op == "ask":
+        policy = dict(portfolio.policy, supervisor_answers=[]) if key in portfolio.closing else portfolio.policy
+        return directives.ask(item, args.scene, args.file.read_text(), args.target, policy)
+    if item["state"] == "pr" and args.state == "accepted":
+        require(not any(d["state"] in directives.ACTIVE for d in items), "busy")
+    if args.state == "pr" and text(args.pr):
+        repo = portfolio.project(key)["repo"]
+        require(args.pr.lower().startswith(f"https://github.com/{repo.lower()}/pull/"))
+    return directives.update(item, args, portfolio.policy)
+
+
+def stopped():
+    return dict(event="stopped", id=None, question_id=None)
+
+
+def signals(space):
+    # Atomic replacements change the inode or the containing directory's mtime.
+    return [version(path) for path in (space.path, terminals.receiver(space), terminals.CURRENT,
+                                      PAUSE, directives.FILES, CONFIG, APPROVALS)]
+
+
+def stop_starting(ref):
+    # Only the authenticated manager can request a stop. An address may
+    # be reused, so the waiter checks the full ref after authentication.
+    address = ref.split("@")[0]
+    pids = set()
+    for path in (STATE / "receivers").glob(address + ".*.starting"):
+        with path.open("a") as fd:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fd.write(ref + "\n")
+                pids.add(int(path.name.split(".")[1]))
+            else:
+                path.unlink()  # The waiter died before registration.
+    return pids
+
+
+def run_manager(args):
+    if args.op != "wait":
+        return authenticated_manager(args)
+    address = os.getenv("HC_TERMINAL_ID", "")
+    require(hc.LOCAL_ADDRESS.fullmatch(address), "not_manager")
+    folder = STATE / "receivers"
+    folder.mkdir(mode=0o700, exist_ok=True, parents=True)
+    pending = folder / f"{address}.{os.getpid()}.starting"
+    with state_lock():
+        fd = pending.open("w")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    with fd:
+        try:
+            return authenticated_manager(args, pending)
+        finally:
+            if pending.exists():
+                with state_lock():
+                    pending.unlink(missing_ok=True)
+
+
+def authenticated_manager(args, pending=None):
+    space = hc.Space.current(with_title=False)
+    me = terminals.live(space.me)
+    require(me and hc.inside(me.get("pid")), "not_manager")
+    if args.op == "list" and not CONFIG.exists():
+        space.authorize()
+        return dict(enrolled=False, closing=False, directives=[])
+    if args.op != "wait":
+        require(hc.identity(space.root)[1] == space.sid, "identity")
+        return manager_loop(args, space)
+    guard = terminals.guard_path(space, space.me)
+    guard.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+    path = terminals.receiver(space)
+    token = uuid.uuid4().hex
+    with guard.open("a") as fd:
+        # Switch from the startup marker to the receiver under the same
+        # lock used by stop. A null heartbeat keeps startup out of ready.
+        with state_lock(), space.space_lock():
+            if hc.record(space.path)["manager_ref"] != space.me or space.me in pending.read_text().splitlines():
+                return stopped()
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                require(False, "already_waiting")
+            write(path, dict(token=token, ref=space.me, pid=os.getpid(), at=None))
+            pending.unlink()
+        try:
+            require(hc.identity(space.root)[1] == space.sid, "identity")
+            return manager_loop(args, space, token)
+        finally:
+            with state_lock():
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                if load(path, {}).get("token") == token:
+                    path.unlink(missing_ok=True)
+
+
+def prepare_manager(op, space, token):
+    portfolio = directives.include_closing(Portfolio())
+    key = next((k for k, p in portfolio.projects.items() if p["root"] == space.root), None)
+    if op not in ("wait", "list") or not key:
+        return portfolio, None
+    with state_lock(), space.space_lock():
+        if op == "wait" and hc.record(space.path)["manager_ref"] != space.me:
+            return portfolio, None
+        space.authorize()
+        path = terminals.receiver(space)
+        lease = load(path, {})
+        if op == "wait":
+            require(lease.get("token") == token, "receiver_changed")
+            if lease["at"] is None:
+                require(CONFIG.exists(), "not_enrolled")
+                terminals.wait_started(space)
+                lease["at"] = stamp()
+                write(path, lease)
+            if lease.get("stop"):
+                return portfolio, None
+    poll = op == "wait" and age(lease.get("polled")) >= portfolio.policy["pr_poll_minutes"] * 60
+    states = manager_queries(space, portfolio, key, poll)
+    if op == "list":
+        return portfolio, None
+    try:
+        available = bool(terminals.supervisor())
+    except hc.ERRORS:
+        available = False
+    busy = any(hc.status(t) in ("blocked", "error") or
+               (t["labels"]["mgr.kind"] == "persona" and hc.status(t) == "working")
+               for t in space.members())
+    return portfolio, (available, busy, states)
+
+
+def confirm_stop(space, lease, pids):
+    path = terminals.receiver(space)
+    end = time.monotonic() + 10
+    if lease:
+        pids.add(lease["pid"])
+    while pids:
+        if time.monotonic() >= end:
+            raise hc.Failure(cause="stop_timeout")
+        # Zombies have exited and are waiting for their parent.
+        proc = hc.execute("ps", "-axo", "pid=,stat=")
+        if not proc.returncode:
+            rows = (row.split() for row in proc.stdout.splitlines())
+            pids.intersection_update(int(pid) for pid, state in rows if not state.startswith(b"Z"))
+        if pids:
+            time.sleep(.1)
+    if lease:
+        with state_lock():
+            if load(path, {}).get("token") == lease["token"] and not terminals.waiter_alive(space, space.me):
+                path.unlink(missing_ok=True)
+    return stopped()
+
+
+def manager_loop(args, space, token=None):
+    path = terminals.receiver(space)
+    while True:
+        before = version(CONFIG), version(APPROVALS), version(terminals.CURRENT)
+        try:
+            portfolio, observations = (None, None) if args.op == "stop" else prepare_manager(args.op, space, token)
+        except (hc.Failure, json.JSONDecodeError) as exc:
+            changed = isinstance(exc, hc.Failure) and exc.data.get("cause") == "changed"
+            if args.op == "wait" and (changed or before[0] != version(CONFIG)):
+                continue
+            raise
+        with state_lock(), space.space_lock():
+            if args.op == "wait" and hc.record(space.path)["manager_ref"] != space.me:
+                return stopped()
+            if args.op != "stop" and before != (version(CONFIG), version(APPROVALS), version(terminals.CURRENT)):
+                continue
+            result = manager_command(args, space, token, portfolio, observations)
+            if result is None:
+                baseline = signals(space)
+                heartbeat = load(path)["at"]
+        if args.op == "stop":
+            return confirm_stop(space, *result)
+        if result is not None:
+            return result
+        while age(heartbeat) < 30 and signals(space) == baseline:
+            time.sleep(1)
+
+
+def cli(argv, manager=False):
+    os.umask(0o077)
+    try:
+        args = arguments(argv, manager)
+        if manager:
+            result = run_manager(args)
+        else:
+            while True:
+                result = command(args)
+                if result is not None:
+                    break
+                time.sleep(20)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except hc.ERRORS as e:
+        failure = e if isinstance(e, hc.Failure) else hc.Failure(cause=type(e).__name__)
+        failure.data.setdefault("cause", failure.data["result"])
+        print(json.dumps(failure.data, ensure_ascii=False))
+        return failure.rc

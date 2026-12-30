@@ -7,7 +7,7 @@ install_dir="${MGR_INSTALL_DIR:-$HOME/.local/bin}"
 mkdir -p "$install_dir"
 
 # Install the launcher, notification helper, and project initializer together.
-commands=(mgr-herdr mgr-hc mgr-notify mgr-init)
+commands=(mgr-herdr mgr-hc mgr-sup mgr-notify mgr-init)
 
 check_command() {
   local name="$1"
