@@ -36,6 +36,7 @@ exec /usr/bin/git "$@"
 GH = """#!/bin/sh
 test ! -f "$HOME/no-gh" || exit 1
 if test "$1" = pr; then echo '{"state":"MERGED"}'; exit; fi
+test "$1" = repo && test "$2" = view && test "$3" = https://github.com/example/control || exit 1
 visibility=PRIVATE
 test ! -f "$HOME/public" || visibility=PUBLIC
 printf '{"visibility":"%s","nameWithOwner":"example/control"}\\n' "$visibility"
@@ -106,9 +107,9 @@ class Sandbox(unittest.TestCase):
         self.policy = self.control / "policy.json"
         self.spec = dict(id="a", repo="example/project")
 
-    def invoke(self, *args, me="t1", rc=0, manager=False):
+    def invoke(self, *args, me="t1", rc=0, manager=False, cwd=None):
         argv = [TOOLS / "mgr-hc", "directive"] if manager else [TOOLS / "mgr-sup"]
-        p = subprocess.run([*argv, *args], cwd=self.root if manager else self.control,
+        p = subprocess.run([*argv, *args], cwd=cwd or (self.root if manager else self.control),
                            env=dict(self.env, HC_TERMINAL_ID=me), text=True, capture_output=True, timeout=30)
         if rc is None:
             return p.returncode, json.loads(p.stdout)
@@ -198,6 +199,13 @@ class Sandbox(unittest.TestCase):
 
 
 class TestPortfolio(Sandbox):
+    def test_init_outside_control_clone(self):
+        for cwd in (self.home, self.root):
+            with self.subTest(cwd=cwd.name):
+                config = self.invoke("init", self.control, cwd=cwd)
+                self.assertEqual(config["home"], str(self.control))
+                self.assertEqual(config["repo"], "example/control")
+
     def test_diff_ignores_binary_attributes(self):
         self.setup_home()
         (self.control / ".gitattributes").write_text("policy.json -diff\ngoals/* binary\n")

@@ -103,7 +103,7 @@ def clone(path):
 
 def private(repo):
     try:
-        p = hc.execute("gh", "repo", "view", "github.com/" + repo, "--json", "visibility,nameWithOwner")
+        p = hc.execute("gh", "repo", "view", "https://github.com/" + repo, "--json", "visibility,nameWithOwner")
     except hc.Failure:
         return None
     if p.returncode:
