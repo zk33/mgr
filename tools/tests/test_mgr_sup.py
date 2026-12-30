@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -130,6 +131,8 @@ class Sandbox(unittest.TestCase):
         self.file = self.home / "body"
         self.file.write_text("work")
         self.portfolio = self.control / "portfolio.json"
+        self.settings = self.control / ".claude/settings.local.json"
+        self.exclude = self.control / ".git/info/exclude"
         self.goal = self.control / "goals/a.md"
         self.policy = self.control / "policy.json"
         self.spec = dict(id="a", repo="example/project")
@@ -331,12 +334,17 @@ class TestPortfolio(Sandbox):
 
     def test_first_save_from_readme(self):
         self.invoke("init", self.control)
-        self.invoke("adopt")
+        self.exclude.write_bytes(b"# local")
+        self.assertEqual(self.invoke("adopt")["usage_settings"], "ready")
+        self.assertEqual(self.exclude.read_bytes(), b"# local\n/.claude/settings.local.json\n")
+        self.assertEqual(shlex.split(read(self.settings)["statusLine"]["command"]),
+                         ["python3", str(TOOLS / "mgr_usage.py")])
         draft = self.invoke("diff", "--draft")
         self.assertIsNone(draft["from"])
         self.assertIn("+example", draft["diff"])
         self.assertIn("+++ b/portfolio.json", draft["diff"])
         self.assertTrue(self.invoke("save", draft["to"], "--quote", "yes")["pushed"])
+        self.assertFalse(self.git(self.control, "ls-tree", "-r", "HEAD", "--", ".claude"))
         self.assertIsNone(self.invoke("status")["policy_error"])
 
     def test_registration_and_save(self):
@@ -486,6 +494,92 @@ class TestPortfolio(Sandbox):
 
 
 class TestTerminals(Sandbox):
+    def test_wrong_home(self):
+        self.invoke("init", self.control)
+        before = self.term("t1")
+        result = self.invoke("adopt", cwd=self.root, rc=1)
+        self.assertEqual((result["cause"], result["home"]), ("wrong_home", str(self.control)))
+        self.assertEqual(self.term("t1"), before)
+        self.assertFalse((self.state / "current.json").exists())
+        for folder in (self.root, self.control):
+            self.assertFalse((folder / ".claude").exists())
+
+    def test_update_usage_settings(self):
+        self.invoke("init", self.control)
+        other = dict(permissions=dict(allow=["Read"]), enabled=False)
+        put(self.settings, dict(other, statusLine=dict(type="command", command="python3 'old path/mgr_usage.py'")))
+        self.assertEqual(self.invoke("adopt")["usage_settings"], "ready")
+        command = shlex.join(["python3", str(TOOLS / "mgr_usage.py")])
+        self.assertEqual(read(self.settings), dict(other, statusLine=dict(type="command", command=command)))
+
+        def snapshot():
+            return [(p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in (self.settings, self.exclude)]
+
+        before = snapshot()
+        self.assertEqual(self.invoke("adopt")["usage_settings"], "ready")
+        self.assertEqual(snapshot(), before)
+
+    def test_existing_ignore(self):
+        self.invoke("init", self.control)
+        (self.control / ".gitignore").write_text(".claude/\n")
+        before = self.exclude.read_bytes()
+        self.assertEqual(self.invoke("adopt")["usage_settings"], "ready")
+        self.assertEqual(self.exclude.read_bytes(), before)
+
+    def test_custom_status_line(self):
+        self.invoke("init", self.control)
+        put(self.settings, dict(statusLine=dict(type="command", command="python3 custom.py")))
+        before = self.settings.read_bytes()
+        self.assertEqual(self.invoke("adopt")["usage_settings"], "kept")
+        self.assertEqual(self.settings.read_bytes(), before)
+
+    def assert_settings_failed(self):
+        before = self.settings.read_bytes()
+        result = self.invoke("adopt")
+        self.assertEqual(result["usage_settings"], "failed")
+        self.assertEqual(read(self.state / "current.json")["ref"], result["ref"])
+        self.assertEqual(self.settings.read_bytes(), before)
+
+    def test_invalid_or_tracked_settings(self):
+        self.invoke("init", self.control)
+        self.settings.parent.mkdir()
+        for data in ("{", "[]", "null"):
+            self.settings.write_text(data)
+            self.assert_settings_failed()
+        self.settings.write_text("{}")
+        self.git(self.control, "add", "-f", ".claude/settings.local.json")
+        self.assert_settings_failed()
+
+    def test_symlink_settings(self):
+        self.invoke("init", self.control)
+        target = self.home / self.settings.name
+        put(target, {})
+        self.settings.parent.symlink_to(self.home)
+        self.assert_settings_failed()
+        self.settings.parent.unlink()
+        self.settings.parent.mkdir()
+        self.settings.symlink_to(target)
+        self.assert_settings_failed()
+        self.assertTrue(self.settings.is_symlink())
+
+    def test_linked_settings(self):
+        linked = self.home / "linked"
+        self.git(self.control, "checkout", "-b", "other")
+        self.git(self.control, "worktree", "add", str(linked), "main")
+        self.control = linked
+        self.settings = linked / ".claude/settings.local.json"
+        self.invoke("init", linked)
+        put(self.settings, {})
+        self.assert_settings_failed()
+
+    def test_ignore_overridden(self):
+        self.invoke("init", self.control)
+        (self.control / ".gitignore").write_text("!/.claude/settings.local.json\n")
+        put(self.settings, {})
+        self.assert_settings_failed()
+        self.assert_settings_failed()
+        self.assertEqual(self.exclude.read_text().splitlines().count("/.claude/settings.local.json"), 1)
+
     def test_adopt(self):
         self.invoke("init", self.control)
         self.invoke("adopt", me="", rc=1)
@@ -1094,15 +1188,23 @@ class TestRecovery(Sandbox):
 
     def test_usage_and_settings(self):
         self.invoke("init", self.control)
-        self.invoke("open")
+        address = self.invoke("open")["address"]
         args = self.calls("hc", "run")[-1]
-        self.assertEqual(args[-1], "/mgr-supervisor")
+        self.assertEqual(args[args.index("--")+1:], ["claude", "/mgr-supervisor"])
+        self.assertIn("--no-parent", args)
+        self.assertNotIn("--settings", args)
         self.assertEqual(args[args.index("--cwd")+1], str(self.control))
-        self.assertTrue(read(self.state / "claude-settings.json")["statusLine"]["command"])
+        self.assertFalse((self.state / "claude-settings.json").exists())
+        self.assertFalse(self.settings.exists())
+        sid = terms.hc.identity(self.control)[1]
+        labels = {"herdr.space": sid, "herdr.tab": sid + ".mgr-supervisor"}
+        self.assertEqual(self.term(address)["labels"], labels)
+        self.assertEqual(self.invoke("adopt", me=address)["usage_settings"], "ready")
+        self.assertEqual(self.term(address)["labels"], {**labels, "mgr.kind": "supervisor"})
         limits = dict(five_hour=dict(used_percentage=12, resets_at=time.time()+600))
         subprocess.run([sys.executable, TOOLS / "mgr_usage.py"], env=self.env, check=True,
                        input=json.dumps(dict(rate_limits=limits)), text=True, capture_output=True)
-        self.assertEqual(self.invoke("status")["usage"]["claude"]["windows"][0]["used_percent"], 12)
+        self.assertEqual(self.invoke("status", me=address)["usage"]["claude"]["windows"][0]["used_percent"], 12)
         self.assertEqual((self.state / "claude-usage.json").stat().st_mode & 0o777, 0o600)
 
     def test_unknown_goal_and_expiry_race(self):

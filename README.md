@@ -116,8 +116,9 @@ goal を置く非公開の GitHub リポジトリを用意し、その clone を
 
 ```sh
 mgr-sup init /path/to/mgr-goals
-mgr-sup open
 ```
+
+アプリで登録した clone のフォルダにタブを開き、`claude` を起動します。Claude Code に `/mgr-supervisor` と入力します。
 
 準備、任せる範囲、止め方は[統括役の使い方](docs/supervisor.md)を参照してください。
 
