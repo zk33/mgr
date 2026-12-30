@@ -262,7 +262,7 @@ class Space:
         self.place = place or sid
 
     @classmethod
-    def current(cls):
+    def current(cls, *, with_title=True):
         address = os.getenv("HC_TERMINAL_ID", "")
         denied = Failure("not_manager", 1, hint=MANAGER_HINT)
         if not LOCAL_ADDRESS.fullmatch(address):
@@ -279,7 +279,8 @@ class Space:
                 or not re.fullmatch("[A-Za-z0-9._-]+", sid or "")
                 or not root or not os.path.isabs(root)):
             raise denied
-        return cls(root, sid, identity(root)[2], ref(me), labels.get("herdr.space"))
+        title = identity(root)[2] if with_title else None
+        return cls(root, sid, title, ref(me), labels.get("herdr.space"))
 
     def space_lock(self):
         return file_lock(self.path.with_suffix(".lock"))

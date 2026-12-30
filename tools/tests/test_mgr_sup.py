@@ -198,6 +198,61 @@ class Sandbox(unittest.TestCase):
 
 
 class TestPortfolio(Sandbox):
+    def test_first_approval_shows_whole_tree(self):
+        self.setup_home()
+        put(self.policy, dict(supervisor_answers=["completion"]))
+        (self.control / "CLAUDE.md").write_text("example instructions")
+        sha = self.commit(self.control)
+        tree = self.git(self.control, "rev-parse", "HEAD^{tree}")
+
+        def check_full():
+            remote = self.invoke("diff")
+            draft = self.invoke("diff", "--draft")
+            self.assertEqual(remote["to"], sha)
+            self.assertEqual(draft["to"], tree)
+            self.assertIsNone(remote["from"])
+            self.assertIsNone(draft["from"])
+            self.assertEqual(remote["diff"], draft["diff"])
+            for name in ("README.md", "portfolio.json", "goals/a.md", "policy.json", "CLAUDE.md"):
+                self.assertIn("+++ b/" + name, draft["diff"])
+                for line in (self.control / name).read_text().splitlines():
+                    self.assertIn("+" + line, draft["diff"])
+            self.assertFalse(self.invoke("status")["projects"])
+            self.assertEqual(self.invoke("policy")["values"]["supervisor_answers"], [])
+
+        check_full()
+        self.invoke("save", tree, "--quote", "ok")
+        self.assertEqual(self.invoke("policy")["values"]["supervisor_answers"], ["completion"])
+        self.control = self.home / "second"
+        self.git(self.home, "clone", str(self.home / "remotes/control"), str(self.control))
+        self.git(self.control, "remote", "set-url", "origin", "https://github.com/example/control")
+        self.invoke("init", self.control)
+        self.invoke("link", "a", self.root)
+        check_full()
+        (self.control / "README.md").write_text("draft")
+        draft = self.invoke("diff", "--draft")
+        self.assertIsNone(draft["from"])
+        self.assertNotEqual(draft["to"], tree)
+        for line in ("+draft", "+example instructions", '+{"supervisor_answers": ["completion"]}'):
+            self.assertIn(line, draft["diff"])
+        self.invoke("approve", "home", sha, "--quote", "ok")
+        delta = self.invoke("diff", "--draft")
+        self.assertEqual(delta["from"], sha)
+        self.assertEqual(delta["to"], draft["to"])
+        self.assertIn("+draft", delta["diff"])
+        self.assertNotIn("policy.json", delta["diff"])
+        self.assertNotIn("CLAUDE.md", delta["diff"])
+
+    def test_first_save_from_readme(self):
+        self.invoke("init", self.control)
+        self.invoke("adopt")
+        draft = self.invoke("diff", "--draft")
+        self.assertIsNone(draft["from"])
+        self.assertIn("+example", draft["diff"])
+        self.assertIn("+++ b/portfolio.json", draft["diff"])
+        self.assertTrue(self.invoke("save", draft["to"], "--quote", "yes")["pushed"])
+        self.assertIsNone(self.invoke("status")["policy_error"])
+
     def test_registration_and_save(self):
         for name in ("public", "no-gh"):
             (self.home / name).touch()
@@ -780,6 +835,107 @@ class TestRecovery(Sandbox):
 
 
 class TestReviewFixes(Sandbox):
+    def await_condition(self, condition):
+        deadline = time.monotonic() + 10
+        while not condition():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.05)
+
+    def hold_startup(self, command="remote"):
+        self.lease.unlink()
+        tool = self.bin / "git"
+        tool.write_text(GIT.replace('for arg in "$@"; do', '''
+if test "$3" = COMMAND && mkdir "$HOME/reading" 2>/dev/null; then
+    while ! test -e "$HOME/release"; do sleep .05; done
+fi
+for arg in "$@"; do'''.replace("COMMAND", command)))
+        proc = self.waiting()
+        self.addCleanup((self.home / "release").touch)
+        self.await_condition((self.home / "reading").exists)
+        return proc
+
+    def test_stop_during_startup(self):
+        self.boot()
+        proc = self.hold_startup()
+        with ThreadPoolExecutor(1) as pool:
+            stop = pool.submit(self.mgr, "stop")
+            try:
+                self.await_condition(lambda: stop.done() or portfolio.load(self.lease, {}).get("stop"))
+                self.assertFalse(stop.done())
+                self.assertNotEqual(self.project()["state"], "ready")
+            finally:
+                (self.home / "release").touch()
+            self.assertEqual(stop.result()["event"], "stopped")
+        self.assertFalse(self.lease.exists())
+        self.assertEqual(proc.poll(), 0)
+        self.assertEqual(json.loads(proc.communicate(timeout=5)[0])["event"], "stopped")
+
+    def test_stop_timeout_during_identity_only_stops_original_wait(self):
+        self.boot()
+        proc = self.hold_startup("rev-parse")
+        try:
+            self.assertEqual(self.mgr("stop", rc=3)["cause"], "stop_timeout")
+            self.assertTrue(read(self.lease)["stop"])
+        finally:
+            (self.home / "release").touch()
+        self.assertEqual(json.loads(proc.communicate(timeout=8)[0])["event"], "stopped")
+        self.assertEqual(self.mgr("stop")["event"], "stopped")
+        self.ready()
+        key = self.assign()["id"]
+        self.assertEqual(self.receive()["id"], key)
+
+    def test_wait_retries_link_during_refresh(self):
+        self.boot()
+        other = self.repo("other")
+        key = self.assign()["id"]
+        proc = self.hold_startup()
+        self.invoke("link", "other", other)
+        (self.home / "release").touch()
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertEqual(json.loads(out)["id"], key)
+
+    def test_status_retries_replaced_record(self):
+        self.boot()
+        self.env["PAUSE"] = "hc ls --label"
+        with ThreadPoolExecutor(1) as pool:
+            status = pool.submit(self.project)
+            try:
+                self.await_condition((self.home / "paused").exists)
+                replacement = self.record.with_suffix(".new")
+                replacement.write_bytes(self.record.read_bytes())
+                replacement.replace(self.record)
+            finally:
+                (self.home / "release").touch()
+            self.assertEqual(status.result()["state"], "ready")
+
+    def test_receiver_probe_does_not_own_guard(self):
+        self.boot()
+        guard = Path(self.guards["t2"].name)
+        self.guards.pop("t2").close()
+        self.lease.unlink()
+        with sup.hc.file_lock(self.state / "state.lock"), guard.open() as probe:
+            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with patch.object(terms, "guard_path", return_value=guard):
+                self.assertFalse(terms.waiter_alive(None, None))
+            proc = self.waiting()
+        self.await_condition(self.lease.exists)
+        self.mgr("stop")
+        self.assertEqual(json.loads(proc.communicate(timeout=5)[0])["event"], "stopped")
+
+    def test_watch_question_keeps_original_from(self):
+        key = self.accepted()
+        q = self.ask(key)["question_id"]
+        self.invoke("watch")
+        path = self.state / "watch.json"
+        previous = read(path)
+        old = previous["a"][q]
+        old.insert(1, "extra")
+        put(path, previous)
+        with patch.object(sup, "WATCH", path):
+            changes = sup.changes(self.invoke("status"))
+        self.assertEqual(next(c["from"] for c in changes if c["kind"] == q), old)
+
     def test_dead_receiver(self):
         self.boot()
         self.lease.unlink()

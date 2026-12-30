@@ -108,7 +108,7 @@ def waiter_alive(space, ref):
     guard = guard_path(space, ref)
     try:
         with guard.open("r") as fd:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except FileNotFoundError:
         return False
     except BlockingIOError:

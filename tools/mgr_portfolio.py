@@ -396,12 +396,12 @@ class Portfolio:
             result = "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True)))
             return {"from": source_id(p, old) if old else None, "to": source_id(p, new), "diff": result}
         require(self.latest)
-        if self.approved:
-            result = git(self.root, "diff", "--no-ext-diff", self.approved, self.latest, "--")
-        else:
-            names = git(self.root, "ls-tree", "-rz", "--name-only", self.latest).split("\0")
-            result = "".join(f"--- {n}\n{blob(self.root, self.latest, n)}\n" for n in names if allowed(n))
-        return {"from": self.approved, "to": self.latest, "diff": result}
+        return self.home_diff(self.latest)
+
+    def home_diff(self, target):
+        base = self.approved or git(self.root, "hash-object", "-t", "tree", os.devnull).strip()
+        result = git(self.root, "diff", "--no-ext-diff", "--no-textconv", base, target, "--")
+        return {"from": self.approved, "to": target, "diff": result}
 
     def record(self, sha, quote, projects, unpushed):
         entry = dict(sha=sha, quote=quote, at=stamp(), projects=projects, unpushed=unpushed)
@@ -493,8 +493,7 @@ class Portfolio:
         head, _ = self.save_base()
         tree, _ = self.candidate(head)
         snapshot(self.config, tree)
-        diff = git(self.root, "diff", "--no-ext-diff", "--no-textconv", head, tree, "--")
-        return {"from": head, "to": tree, "diff": diff}
+        return self.home_diff(tree)
 
     def save(self, target, quote, retry):
         if retry:
