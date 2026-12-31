@@ -27,6 +27,13 @@ import mgr_usage as usage
 GIT = """#!/bin/sh
 for arg in "$@"; do
     case "$arg" in
+        commit-tree) test ! -f "$HOME/fail-commit" || exit 1 ;;
+        update-ref)
+            if test -f "$HOME/stage-draft"; then
+                file=$(cat "$HOME/stage-draft")
+                cp "$file" "$HOME/original" && echo draft > "$file" &&
+                    /usr/bin/git add "$file" && cp "$HOME/original" "$file" || exit 1
+            fi ;;
         fetch|push)
             echo "$*" >> "$HOME/network"
             test ! -e "$HOME/fail-$arg" || exit 1
@@ -448,6 +455,57 @@ class TestPortfolio(Sandbox):
         self.assertEqual(self.git(self.control, "rev-parse", "HEAD"), original)
         self.assertEqual(self.git(self.home / "remotes/control", "rev-parse", "main"), sha)
         self.assertFalse(folder.exists())
+        editor = self.home / "editor"
+        name = "reports/2000-01-01.md"
+        (editor / "reports").mkdir()
+        (editor / name).write_text("remote")
+        sha = self.commit(editor)
+        self.git(self.control, "fetch", "origin")
+        folder.mkdir()
+        self.exclude.write_text(self.exclude.read_text() + "\nreports/\n")
+        draft = self.control / name
+        draft.write_text("draft")
+        self.assertEqual(self.invoke("approve", "home", sha, "--quote", "ok", rc=1)["cause"], "local_changes")
+        self.assertEqual(draft.read_text(), "draft")
+        draft.unlink()
+        self.invoke("approve", "home", sha, "--quote", "ok")
+        (self.home / "fail-push").touch()
+        self.assertFalse(self.invoke("save", "--daily", stdin="判断")["pushed"])
+        (self.home / "fail-push").unlink()
+        (editor / "README.md").write_text("update")
+        sha = self.commit(editor)
+        self.git(self.control, "fetch", "origin")
+        self.invoke("approve", "home", sha, "--quote", "ok")
+        report = self.invoke("report")
+        self.assertNotIn("saved", report)
+        self.assertEqual(report["pending"], 1)
+
+    def test_daily_git_guards(self):
+        self.setup_home()
+        head = self.save()["approved"]
+        put(self.file, dict(CHOICE, project="a"))
+        self.invoke("note", "--file", self.file)
+        self.invoke("report")
+        put(self.policy, dict(report_hours=3))
+        self.git(self.control, "add", "policy.json")
+        tree = self.git(self.control, "write-tree")
+        other = self.git(self.control, "commit-tree", tree, "-m", "local")
+        self.git(self.control, "replace", head, other)
+        self.assertFalse(self.git(self.control, "status", "--porcelain"))
+        self.invoke("save", "--daily", stdin="判断", rc=1)
+        self.assertEqual(self.git(self.home / "remotes/control", "rev-parse", "main"), head)
+        self.git(self.control, "replace", "-d", head)
+        self.git(self.control, "rm", "-f", "policy.json")
+        fail = self.home / "fail-commit"
+        fail.touch()
+        self.assertEqual(self.invoke("save", "--daily", stdin="判断", rc=1)["cause"], "git_failed")
+        self.assertFalse((self.control / "reports").exists())
+        fail.unlink()
+        name = time.strftime("reports/%Y-%m-%d.md")
+        (self.home / "stage-draft").write_text(name)
+        self.assertTrue(self.invoke("save", "--daily", stdin="判断")["pushed"])
+        self.assertEqual(self.git(self.control, "show", ":" + name), "draft")
+        self.assertEqual(self.git(self.home / "remotes/control", "show", "main:" + name), "判断")
 
     def test_align_and_save(self):
         self.setup_home()
@@ -1255,6 +1313,9 @@ class TestTerminals(Sandbox):
             summary["report"]["due"] = True
             self.assertEqual(sup.changes(summary)[0]["kind"], "report")
             self.assertFalse(sup.changes(summary))
+            with patch.object(time, "strftime", return_value="next day"):
+                self.assertEqual(sup.changes(summary)[0]["kind"], "report")
+                self.assertFalse(sup.changes(summary))
         observed = portfolio.stamp(1)
         data = usage.windows({"five_hour": dict(used_percentage=10, resets_at=2)}, observed)
         self.assertEqual((data["state"], data["observed_at"]), ("unknown", observed))
@@ -1612,10 +1673,16 @@ test ! -f"""))
         self.assertEqual(self.git(self.control, "rev-parse", "HEAD"), head)
         self.invoke("save", "--retry")
         (self.home / "fail-push").touch()
-        self.assertFalse(self.invoke("save", "--daily", stdin="判断")["pushed"])
+        saved = self.invoke("save", "--daily", stdin="判断")
+        self.assertFalse(saved["pushed"])
+        self.invoke("note", "--file", self.file)
+        self.assertEqual(self.invoke("report")["saved"], saved["path"])
+        self.invoke("report", "--done", rc=1)
         (self.home / "fail-push").unlink()
         self.assertTrue(self.invoke("save", "--retry")["pushed"])
-        self.assertEqual(self.invoke("report")["pending"], 1)
+        self.assertEqual(self.invoke("report")["pending"], 2)
+        self.invoke("report", "--done")
+        self.assertEqual(self.invoke("report")["decisions"][0]["id"], "note/1")
 
     def test_policy_report(self):
         key = self.accepted()

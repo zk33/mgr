@@ -74,7 +74,7 @@ def parse(raw):
 
 def git(root, *args, optional=False, index=None, errors="strict"):
     prefix = ("env", "GIT_INDEX_FILE=" + str(index)) if index else ()
-    p = hc.execute(*prefix, "git", "-C", root, *args)
+    p = hc.execute(*prefix, "git", "--no-replace-objects", "-C", root, *args)
     if p.returncode:
         if optional:
             return None
@@ -429,6 +429,12 @@ class Portfolio:
                 git(root, "merge-base", "--is-ancestor", head, self.latest, optional=True) is not None,
                 "local_commits")
         working_changes(root)
+        # reset --keep can overwrite even an ignored, untracked report.
+        added = git(root, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A",
+                    head, self.latest, "--", "reports/")
+        for name in filter(None, added.split("\0")):
+            require(not (Path(root) / "reports").is_symlink()
+                    and not os.path.lexists(Path(root) / name), "local_changes")
         require(git(root, "reset", "--keep", self.latest, optional=True) is not None, "local_changes")
 
     def approve(self, args):
@@ -506,7 +512,7 @@ class Portfolio:
         snapshot(self.config, tree)
         return self.home_diff(tree)
 
-    def save_daily(self, body):
+    def commit_daily(self, body):
         require(text(body) and len(body) <= 600 and "\0" not in body)
         root = self.root
         head, latest = self.save_base()
@@ -531,6 +537,7 @@ class Portfolio:
             tree = git(root, "write-tree", index=index).strip()
         require(git(root, "diff", "--name-status", "--no-renames", "-z", head, tree, "--")
                 == "A\0" + path + "\0", "unexpected_file")
+        commit = git(root, "commit-tree", tree, "-p", head, "-m", "Add " + path).strip()
         directory.mkdir(exist_ok=True)
         fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -538,14 +545,10 @@ class Portfolio:
                 f.write(body)
         finally:
             os.close(fd)
-        commit = git(root, "commit-tree", tree, "-p", head, "-m", "Add " + path).strip()
+        # Git locks the real index and refuses a conflicting staged addition.
+        git(root, "read-tree", "-m", head, commit)
         git(root, "update-ref", "refs/heads/main", commit, head)
-        git(root, *add)
-        with state_lock():
-            self.approvals = load(APPROVALS)
-            require(self.config == load(CONFIG) and self.approvals["home"]["sha"] == head, "changed")
-            self.record(commit, None, self.projects, True)
-        return dict(self.publish(commit, latest), path=path)
+        return commit, head, path
 
     def save(self, target, quote, retry):
         if retry:

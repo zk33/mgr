@@ -332,6 +332,7 @@ def report(items, hours, done=False, note=NO_NOTE):
             if uid not in book["reported"]:
                 rows.append(dict(entry, id=uid, pr=entry.get("pr") or pr))
     if done:
+        book.pop("saved", None)
         book["reported"].extend(row["id"] for row in rows if row["id"] in book.get("shown", []))
         book.update(since=book.pop("shown_at", None) or stamp(), shown=[])
         rows = [row for row in rows if row["id"] not in book["reported"]]
@@ -347,6 +348,8 @@ def show_report(items, hours):
     result = report(items, hours)
     book = load(DECISIONS)
     result["progress"] = [summary(d) for d in items if d["history"][-1]["at"] > result["since"]]
+    if book.get("saved"):
+        return dict(result, saved=book["saved"])
     book["shown_at"] = stamp() if result["progress"] or result["decisions"] else None
     book["shown"] = [d["id"] for d in result["decisions"]]
     write(DECISIONS, book)
