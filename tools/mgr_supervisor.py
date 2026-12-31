@@ -54,6 +54,11 @@ def arguments(argv, manager):
         for name in ("task", "pr", "sha", "note", "decisions", "issue", "card"):
             update.add_argument("--" + name)
     else:
+        handoff = commands.add_parser("handoff").add_subparsers(dest="action", required=True)
+        handoff.add_parser("start").add_argument("--file", type=Path, required=True)
+        handoff.add_parser("reject").add_argument("--reason", required=True)
+        for name in ("show", "accept", "cancel", "status"):
+            handoff.add_parser(name)
         inbox = commands.add_parser("inbox")
         inbox.add_argument("number", nargs="?")
         inbox.add_argument("--json", action="store_true")
@@ -334,7 +339,7 @@ def status(portfolio, inbox, samples, count, rates, trackers):
         launch = llm.manager(wakeup.cli(terminals.supervisor()))
     except hc.Failure as exc:
         launch = exc.data
-    return dict(manager_launch=launch, projects=projects, waiting_user=waiting,
+    return dict(handoff=terminals.handoff_status(), manager_launch=launch, projects=projects, waiting_user=waiting,
                 paused=PAUSE.exists(), policy_error=portfolio.error,
                 usage=rates, home=portfolio.home(), report=report, live_terminals=count,
                 finished=[directives.summary(d) for d in inbox.items
@@ -439,7 +444,7 @@ def command(args):
     if op == "pause":
         write(PAUSE, True)
         return dict(paused=True)
-    updates = {"init", "link", "adopt", "save", "approve", "diff"}
+    updates = {"init", "link", "adopt", "handoff", "save", "approve", "diff"}
     with hc.file_lock(STATE / "updates.lock") if op in updates else nullcontext():
         if op == "init":
             return init(args.clone)
@@ -467,6 +472,14 @@ def command(args):
 
 def locked_command(args):
     op = args.op
+    if op == "handoff":
+        root = None
+        if args.action in ("start", "accept"):
+            require(CONFIG.exists(), "not_initialized")
+            config = load(CONFIG)
+            home_check(config)
+            root = config["home"]
+        return terminals.handoff(args, root)
     if op in ("link", "open", "adopt"):
         require(CONFIG.exists(), "not_initialized")
     if op == "link":
@@ -1114,4 +1127,6 @@ def cli(argv, manager=False):
         if manager:
             hc.add_answers(failure.data, getattr(args, "space", None))
         print(json.dumps(failure.data, ensure_ascii=False))
+        if args and args.op == "handoff" and args.action == "start":
+            return 1
         return failure.rc

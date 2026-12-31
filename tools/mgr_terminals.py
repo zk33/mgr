@@ -12,12 +12,16 @@ import tempfile
 import time
 
 import mgr_hc as hc
+import mgr_inbox as cards
 import mgr_llm as llm
 import mgr_wake as wake
-from mgr_portfolio import STATE, age, digest, git, load, parse, require, stamp, write
+from mgr_usage import context_percent
+from mgr_portfolio import STATE, age, digest, git, load, parse, require, stamp, state_lock, write
 from mgr_directives import ACTIVE, OPEN, held, outstanding, pending
 
 CURRENT = STATE / "current.json"
+HANDOFF = STATE / "handoff.json"
+HANDOFF_PERCENT = 70
 PAUSE = STATE / "paused"
 WAKE = ("統括役からの確認です。回答でも承認でもありません。mgr-hc directive list で依頼を確認し、"
         "作者の答えか操作を待っているなら mgr-hc directive ask で登録してください。それ以外は作業か受付を再開してください。")
@@ -68,9 +72,12 @@ def caller():
 
 def authorize():
     t = caller()
-    require(hc.ref(t) == current() and t["state"] == "live" and not t.get("parent")
+    registry = load(CURRENT, {})
+    require(hc.ref(t) == registry.get("ref") and t["state"] == "live" and not t.get("parent")
             and (hc.MONITOR or hc.inside(t.get("pid"))) and not hc.at_shell(t)
             and (t.get("labels") or {}).get("mgr.kind") == "supervisor", "not_supervisor")
+    require((registry.get("handoff") or {}).get("state") != "offered", "offered")
+    return t
 
 
 def ignore_settings(root, relative):
@@ -140,16 +147,29 @@ def configure_usage(root):
 
 def adopt(root):
     me = caller()
+    registry = load(CURRENT, {})
+    offer = registry.get("handoff") or {}
+    if offer.get("state") == "offered":
+        require(hc.ref(me) not in (offer["old_ref"], offer["successor_ref"]), "offered")
+        require(not any(live(offer[key], reused_is_absent=True)
+                        for key in ("old_ref", "successor_ref")), "offered")
+    return register(root, me, registry)
+
+
+def register(root, me, registry, *, accepting=False):
     ref = hc.ref(me)
     require(me["state"] == "live" and not me.get("parent") and not hc.at_shell(me)
             and (me.get("labels") or {}).get("mgr.kind") in (None, "supervisor"), "not_plain")
     require(hc.inside(me.get("pid")), "outside")
     app = wake.cli(me)
     require(app != "unknown", "unknown_cli")
+    if accepting:
+        require(app == "claude", "unsupported_cli")
     if str(Path.cwd().resolve()) != root:
         raise hc.Failure("rejected", 1, cause="wrong_home", home=root)
-    require(current() == ref or not supervisor(), "exists")
-    registry = load(CURRENT, {})
+    if not accepting and registry.get("ref") != ref:
+        require(not supervisor(), "exists")
+        registry.pop("handoff", None)
     refs = registry.get("refs", [])
     require(isinstance(refs, list) and all(hc.REF.fullmatch(r) for r in refs), "bad_record")
     for registered in (registry.get("ref"), ref):
@@ -159,7 +179,10 @@ def adopt(root):
     hc.hc("label", me["address"], "mgr.kind=supervisor")
     checked = caller()
     require(hc.ref(checked) == ref and checked["labels"].get("mgr.kind") == "supervisor", "identity")
-    write(CURRENT, dict(ref=ref, refs=refs))
+    registry.update(ref=ref, refs=refs)
+    if accepting:
+        registry["handoff"]["state"] = "accepted"
+    write(CURRENT, registry)
     try:
         usage_settings = configure_usage(root) if app == "claude" else "not_applicable"
     except (*hc.ERRORS, RecursionError):
@@ -175,12 +198,165 @@ def launch(root, cli="claude"):
         if actual not in ("unknown", cli):
             result["hint"] = "統括役を替えるには今のタブを閉じてください"
         return result
+    return launch_tab(root, cli, "mgr-supervisor")
+
+
+def launch_tab(root, cli, name, place=None, prompt=""):
     _, sid, _ = hc.identity(root)
     result = hc.request("hc", "run", "--bg", "--no-parent", "--cwd", root, "--json",
-                        "--name", "mgr-supervisor", "--label", "herdr.space=" + sid,
-                        "--label", "herdr.tab=" + sid + ".mgr-supervisor", "--",
-                        *llm.command("mgr-supervisor", cli))
+                        "--name", name, "--label", "herdr.space=" + (place or sid),
+                        "--label", "herdr.tab=" + sid + "." + name, "--",
+                        *llm.command("mgr-supervisor", cli, prompt=prompt))
     return dict(result, cli=cli)
+
+
+def handoff_status():
+    registry = load(CURRENT, {})
+    ref = registry.get("ref")
+    offer = registry.get("handoff") or {}
+    state = offer.get("state")
+    used = context_percent(ref)
+    due = None if used is None else used >= HANDOFF_PERCENT
+    if state in ("rejected", "cancelled") and offer["old_ref"] == ref:
+        due = False
+    return dict(due=due, used_percent=used, state=state, reason=offer.get("reason"))
+
+
+def tab_location(offer):
+    address = offer["successor_ref"].split("@")[0]
+    fallback = f"hc の端末 {address}"
+    try:
+        shown = hc.Space.shown(timeout=2)
+        if address in shown:
+            space, tab = shown[address]
+            if space.get("name") and tab.get("name"):
+                return cards.location(shown, address, fallback)
+        return fallback
+    except hc.ERRORS:
+        return fallback
+
+
+def name_tab(t, deadline):
+    end = min(deadline, time.monotonic() + hc.UI)
+    try:
+        while time.monotonic() < end:
+            pair = hc.Space.shown(timeout=max(.01, end - time.monotonic())).get(t["address"])
+            if pair:
+                tab = pair[1]
+                if tab["id"] == t["labels"]["herdr.tab"] and tab["name"] != t["name"]:
+                    hc.app("tab.rename", id=tab["id"], name=t["name"])
+                return
+            time.sleep(.15)
+    except hc.ERRORS:
+        pass
+
+
+def handoff_result(registry, ref, *, failed=False):
+    offer = registry.get("handoff") or {}
+    fields = ("state", "old_ref", "successor_ref", "successor_name", "reason", "at")
+    result = {key: offer.get(key) for key in fields}
+    result.update(you_are_supervisor=registry.get("ref") == ref,
+                  location=tab_location(offer) if offer else None)
+    if failed:
+        raise hc.Failure("rejected", 1, cause=result["state"], **result)
+    return result
+
+
+def offer_handoff(root, path):
+    me = authorize()
+    require(wake.cli(me) == "claude", "unsupported_cli")
+    body = path.read_text(encoding="utf-8")
+    require(body.strip())
+    registry = load(CURRENT)
+    generations = [int(m[1]) for t in hc.listing()
+                   if (m := re.fullmatch(r"mgr-supervisor-g([0-9]+)", t.get("name") or ""))]
+    name = f"mgr-supervisor-g{max([1, *generations]) + 1}"
+    run = launch_tab(root, "claude", name, me["labels"].get("herdr.space"), "引き継いで開始")
+    require(hc.LOCAL_ADDRESS.fullmatch(run["address"]), "identity")
+    t = hc.get(run["address"])
+    require(t["name"] == name and hc.ref(t) != hc.ref(me), "identity")
+    offer = dict(state="offered", old_ref=hc.ref(me), successor_ref=hc.ref(t),
+                 successor_name=name, reason=None, at=stamp())
+    # Bind the body to this offer even if interrupted between the two replacements.
+    write(HANDOFF, dict(at=offer["at"], body=body))
+    write(CURRENT, dict(registry, handoff=offer))
+    return lambda: wait_handoff(offer, t)
+
+
+def wait_handoff(offer, t):
+    deadline = time.monotonic() + hc.DECISION
+    name_tab(t, deadline)
+    blocked = since = None
+    reason = None
+    while True:
+        with state_lock():
+            registry = load(CURRENT)
+            latest = registry.get("handoff") or {}
+            require(latest.get("successor_ref") == offer["successor_ref"], "changed")
+            if latest["state"] == "offered" and (reason or time.monotonic() >= deadline):
+                latest.update(state="cancelled", reason=reason or "timeout")
+                write(CURRENT, registry)
+            if latest["state"] != "offered":
+                break
+        try:
+            successor = hc.get(t["address"], timeout=max(.01, min(3, deadline - time.monotonic())))
+            if hc.ref(successor) != offer["successor_ref"] or successor["state"] == "finished":
+                reason = "exited"
+                continue
+            status = hc.status(successor)
+        except hc.ERRORS as exc:
+            if isinstance(exc, hc.Failure) and exc.data.get("cause") == "not_found":
+                reason = "exited"
+                continue
+            status = None
+        if status not in ("blocked", "error"):
+            blocked = None
+        elif status != blocked:
+            blocked, since = status, time.monotonic()
+        elif time.monotonic() - since >= 5:
+            reason = status
+            continue
+        time.sleep(max(0, min(.4, deadline - time.monotonic())))
+    return handoff_result(registry, offer["old_ref"], failed=latest["state"] != "accepted")
+
+
+def handoff(args, root):
+    action = args.action
+    if action == "start":
+        return offer_handoff(root, args.file)
+    me = caller()
+    ref = hc.ref(me)
+    registry = load(CURRENT, {})
+    offer = registry.get("handoff") or {}
+    state = offer.get("state")
+    if action != "accept" or state != "offered":
+        require(me["state"] == "live" and hc.inside(me.get("pid")), "outside")
+    if action == "status":
+        require(ref in (registry.get("ref"), offer.get("old_ref"), offer.get("successor_ref")), "not_supervisor")
+        return handoff_result(registry, ref)
+    require(offer, "no_handoff")
+    if action == "cancel":
+        require(ref == offer["old_ref"], "not_owner")
+        if state == "offered":
+            offer.update(state="cancelled", reason="cancel")
+            write(CURRENT, registry)
+        return handoff_result(registry, ref, failed=state == "accepted")
+    require(ref == offer["successor_ref"], "not_successor")
+    accepted = state == "accepted" and registry.get("ref") == ref
+    if state != "offered" and not (accepted and action in ("show", "accept")):
+        return handoff_result(registry, ref, failed=True)
+    if action == "show":
+        record = load(HANDOFF, {})
+        require(record.get("at") == offer["at"], "bad_record")
+        return dict(handoff_result(registry, ref), body=record["body"])
+    if action == "reject":
+        require(args.reason.strip())
+        offer.update(state="rejected", reason=args.reason)
+        write(CURRENT, registry)
+    elif not accepted:
+        require(registry["ref"] == offer["old_ref"], "bad_record")
+        register(root, me, registry, accepting=True)
+    return handoff_result(registry, ref)
 
 
 def receiver(space):

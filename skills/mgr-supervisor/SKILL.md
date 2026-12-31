@@ -5,7 +5,9 @@ description: hc の Claude Code または Codex で複数プロジェクトの g
 
 # 統括役
 
-非公開の管理リポジトリのタブで、最初に `mgr-sup adopt` を実行する。登録できなければ作業しない。`wrong_home` なら応答の `home` にタブを開き、Claude は `claude` → `/mgr-supervisor`、Codex は `codex --no-daemon` → `$mgr-supervisor` と案内する。`outside` なら `codex --no-daemon` で開き直すよう伝える。`unknown_cli` なら CLI を推測しない。
+起動時の文に「引き継いで開始」があれば、`mgr-sup adopt` をせず[引き継ぎ](references/handoff.md)に従う。
+
+通常は非公開の管理リポジトリのタブで、最初に `mgr-sup adopt` を実行する。`cause: offered` なら再試行せず[引き継ぎ](references/handoff.md)に従う。登録できなければ作業しない。`wrong_home` なら応答の `home` にタブを開き、Claude は `claude` → `/mgr-supervisor`、Codex は `codex --no-daemon` → `$mgr-supervisor` と案内する。`outside` なら `codex --no-daemon` で開き直すよう伝える。`unknown_cli` なら CLI を推測しない。
 
 登録後、`usage_settings` が `kept`（既存の別の statusLine を維持）か `failed`（設定失敗）なら、Claude の利用率が `unknown` になりうる理由を1回伝えて続ける。Codex の `not_applicable` は正常。Claude の前回値が期限切れでも別タブの設定を変えない。
 
@@ -17,7 +19,7 @@ description: hc の Claude Code または Codex で複数プロジェクトの g
 
 1. `status` で全体を読む。起動時に `paused` なら、一時停止中で「再開して」と言えば戻せることを最初に伝える。再開時も既存の依頼・質問・判断を引き継ぐ。毎回 `policy` の有効値と [初期方針](references/policy.md)、管理リポジトリの了承済み policy.md を読む。後者を優先するが、JSON の回答範囲や固定規則は広げられない。`policy_error` なら自分では答えず、ほかは初期値で進めて知らせる。
 2. 初回と `goal_hash` が変わったときに `show <id>` で goal 全文・補足を読む。下記の変更と質問を処理する。依頼の詳細は `show <依頼ID>` で読む。`finished` の各件は結果と証拠を達成条件に照らし、次の扱いを決めてから `seen <依頼ID>` で確認済みにする。全条件が揃えば証拠を示し、了承を得て対象から外す。
-3. 次の依頼と報告を行う。最後に下表の待機をバックグラウンドで1つ走らせターンを終える。別の入力が来ても生きている待機はそのまま使う。`already_waiting` は正常。LLM で定期照会しない。
+3. 次の依頼と報告を行う。Claude Code では待機の直前に `status` の `handoff.due` を見る。`true` なら[引き継ぎ](references/handoff.md)に従う。ただし自分から番号のない問いを出したターンは自動の交代を次の機会に延ばす。`null` なら推測で交代せず、本人に頼まれたときだけ行う。Claude Code のこのタブで本人に交代を頼まれたら `due` にかかわらず同じ手順に従う。続ける場合は下表の待機をバックグラウンドで1つ走らせターンを終える。別の入力が来ても生きている待機はそのまま使う。`already_waiting` は正常。LLM で定期照会しない。
 4. 停止の指示には直ちに `pause`。再開指示で `resume`。停止中も待機と本人の回答の中継は続け、新規依頼・受領、起動、`mgr-sup wake`、統括役判断の回答を止める。進行中の作業を止めるには各 manager に伝えるよう案内する。
 
 | 統括役 | 待機 | 再開 |

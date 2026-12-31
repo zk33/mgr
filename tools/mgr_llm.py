@@ -90,14 +90,14 @@ def manager(runtime):
     return dict(cli=cli, concreteModel=fields.get("concreteModel"), effort=fields.get("effort"))
 
 
-def command(skill, cli, concreteModel=None, effort=None):
+def command(skill, cli, concreteModel=None, effort=None, *, prompt=""):
     if cli == "claude":
         args = ["claude"]
         if concreteModel:
             args.extend(["--model", concreteModel])
         if effort:
             args.extend(["--effort", effort])
-        return args + ["/" + skill]
+        return args + [("/" + skill + " " + prompt).rstrip()]
     if cli != "codex":
         raise hc.Failure("rejected", 1, cause="unknown_cli")
     args = ["codex", "--no-daemon", "-c", "check_for_update_on_startup=false"]

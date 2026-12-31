@@ -58,6 +58,9 @@ def paint(screen):
 
 
 ATTACH = r"""
+if cmd == "get" and w.get("offline_after_launch") and args[1] == w["offline_after_launch"]:
+    w["offline"] = w.pop("offline_after_launch")
+    finish(terms[args[1]])
 if cmd == "read":
     (home / "read_address").write_text(args[1])
 if cmd == "attach":
@@ -509,6 +512,198 @@ class TestPortfolio(Sandbox):
         goal.write_text("next")
         self.commit(self.root)
         self.assertEqual(self.project()["goal"], "ok")
+
+
+class TestSupervisorHandoff(Sandbox):
+    def start_offer(self, *, timeout=None):
+        self.registry = self.state / "current.json"
+        command = [TOOLS / "mgr-sup"]
+        if timeout is not None:
+            command = [sys.executable, "-c", "import sys, mgr_supervisor as s; "
+                       f"s.hc.DECISION = {timeout}; sys.exit(s.cli(sys.argv[1:]))"]
+        proc = subprocess.Popen([*command, "handoff", "start", "--file", self.file],
+                                cwd=self.control, env=dict(self.env, HC_TERMINAL_ID="t1", PYTHONPATH=str(TOOLS)),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.stop_offer, proc)
+        limit = time.monotonic() + 10
+        while time.monotonic() < limit:
+            if proc.poll() is not None:
+                self.fail(proc.communicate())
+            offer = read(self.registry).get("handoff", {})
+            if offer.get("state") == "offered":
+                self.new = offer["successor_ref"].split("@")[0]
+                return proc
+            time.sleep(.03)
+        self.fail("missing offer")
+
+    def stop_offer(self, proc):
+        if proc.poll() is None:
+            proc.terminate()
+        proc.communicate(timeout=5)
+
+    def settled(self, proc, rc):
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, rc, (out, err))
+        result = json.loads(out)
+        self.assertEqual(result["state"], read(self.registry)["handoff"]["state"])
+        return result
+
+    def test_transfer(self):
+        key = self.accepted()
+        q = self.ask(key)["question_id"]
+        self.put(app=True, names={"work": "group"})
+        self.file.write_text("private text")
+        proc = self.start_offer()
+        self.assertEqual(self.invoke("handoff", "show", rc=1)["cause"], "not_successor")
+        shown = self.invoke("handoff", "show", me=self.new)
+        self.assertEqual(shown["body"], "private text")
+        self.assertFalse(shown["you_are_supervisor"])
+        self.assertEqual((self.state / "handoff.json").stat().st_mode & 0o777, 0o600)
+        run = self.calls("hc", "run")[-1]
+        self.assertNotIn("private text", str(run))
+        self.assertEqual(run[-2:], ["claude", "/mgr-supervisor 引き継いで開始"])
+        self.assertIn("herdr.space=work", run)
+        before = read(self.state / "watch.json")
+        item = self.mgr("show", key)
+        for cause in ("offered", "not_supervisor"):
+            self.assertEqual(self.assign(rc=1)["cause"], cause)
+            self.assertEqual(self.answer(q, rc=1)["cause"], cause)
+            self.assertEqual(self.invoke("save", rc=1)["cause"], cause)
+            self.assertEqual(self.invoke("watch", rc=1)["cause"], cause)
+            self.assertEqual(read(self.state / "watch.json"), before)
+            self.assertEqual(self.mgr("show", key), item)
+            if cause == "offered":
+                accepted = self.invoke("handoff", "accept", me=self.new)
+        self.assertTrue(accepted["you_are_supervisor"])
+        self.assertEqual(accepted, self.invoke("handoff", "accept", me=self.new))
+        self.assertEqual(self.invoke("handoff", "show", me=self.new)["body"], shown["body"])
+        result = self.settled(proc, 0)
+        self.assertEqual(result["state"], "accepted")
+        self.assertEqual(result["successor_name"], "mgr-supervisor-g2")
+        self.assertIn("group", result["location"])
+        self.assertIn(result["successor_name"], result["location"])
+        self.assertFalse(result["you_are_supervisor"])
+        self.assertFalse(self.calls("herdr-app", "do", "space.rename"))
+        registry = read(self.registry)
+        self.assertEqual(registry["ref"], shown["successor_ref"])
+        self.assertEqual(registry["refs"], ["t1@1", shown["successor_ref"]])
+        self.assertTrue(self.mgr("show", key)["verified"])
+        put(self.file, dict(CHOICE, choice="a", rev=1, text="ok"))
+        self.answer(q, me=self.new)
+        self.assertEqual(self.receive()["event"], "answer")
+        self.mgr("receive", q)
+        self.assertNotIn("answers_waiting", self.mgr("list"))
+        self.assertEqual(self.mgr("wait", "--collect")["event"], "none")
+
+    def failed_offer(self, reason):
+        self.boot()
+        if reason in ("blocked", "error"):
+            self.put(status=dict(state=reason, app="claude-code"))
+        elif reason == "exited":
+            self.put(state="finished")
+        elif reason == "timeout":
+            self.put(offline_after_launch="t3")
+        proc = self.start_offer(timeout=1 if reason == "timeout" else None)
+        if reason == "missing":
+            self.invoke("handoff", "reject", "--reason", reason, me=self.new)
+        result = self.settled(proc, 1)
+        self.assertEqual(result["reason"], reason)
+        self.assertEqual(result["state"], "rejected" if reason == "missing" else "cancelled")
+        self.assertEqual(read(self.registry)["ref"], "t1@1")
+        self.assertTrue(result["you_are_supervisor"])
+        if reason == "timeout":
+            self.assertGreaterEqual(len(self.calls("hc", "get", self.new)), 2)
+        self.put(offline=None)
+        self.edit(self.new, state="live")
+        self.assertEqual(self.invoke("handoff", "accept", me=self.new, rc=1)["state"], result["state"])
+        self.assertFalse(self.invoke("status")["handoff"]["due"])
+        self.assign()
+
+    def test_reject(self):
+        self.failed_offer("missing")
+
+    def test_exit(self):
+        self.failed_offer("exited")
+
+    def test_blocked(self):
+        self.failed_offer("blocked")
+
+    def test_error(self):
+        self.failed_offer("error")
+
+    def test_timeout(self):
+        self.failed_offer("timeout")
+
+    def test_race(self):
+        self.setup_home()
+        proc = self.start_offer()
+        with ThreadPoolExecutor(2) as pool:
+            accept = pool.submit(self.invoke, "handoff", "accept", me=self.new, rc=None)
+            cancel = pool.submit(self.invoke, "handoff", "cancel", rc=None)
+        a, c = accept.result(), cancel.result()
+        self.assertEqual(sorted([a[0], c[0]]), [0, 1])
+        state = "accepted" if a[0] == 0 else "cancelled"
+        self.assertEqual(a[1]["state"], state)
+        self.assertEqual(c[1]["state"], state)
+        self.assertEqual(self.settled(proc, a[0])["state"], state)
+        self.assertEqual(read(self.registry)["ref"], a[1]["successor_ref"] if not a[0] else "t1@1")
+
+    def test_interrupt(self):
+        self.setup_home()
+        self.stop_offer(self.start_offer())
+        self.assertEqual(self.invoke("handoff", "status")["state"], "offered")
+        cancelled = self.invoke("handoff", "cancel")
+        self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(self.invoke("handoff", "cancel"), cancelled)
+        self.stop_offer(self.start_offer())
+        result = self.invoke("handoff", "accept", me=self.new)
+        self.assertEqual(result["successor_name"], "mgr-supervisor-g3")
+        self.assertEqual(self.invoke("handoff", "cancel", rc=1)["state"], "accepted")
+
+    def test_old_gone(self):
+        self.setup_home()
+        self.stop_offer(self.start_offer())
+        for me in ("t1", self.new, "t2"):
+            self.assertEqual(self.invoke("adopt", me=me, rc=1)["cause"], "offered")
+        self.edit("t1", state="finished")
+        self.assertEqual(self.invoke("adopt", me="t2", rc=1)["cause"], "offered")
+        self.assertEqual(self.invoke("handoff", "accept", me=self.new, cwd=self.root, rc=1)["cause"], "wrong_home")
+        self.assertTrue(self.invoke("handoff", "accept", me=self.new)["you_are_supervisor"])
+
+    def test_invalid(self):
+        self.setup_home()
+        self.file.write_text("  ")
+        self.assertEqual(self.invoke("handoff", "start", "--file", self.file, rc=1)["cause"], "invalid")
+        self.file.write_text("body")
+        self.edit("t1", status=dict(state="idle", app="codex"))
+        self.assertEqual(self.invoke("handoff", "start", "--file", self.file, rc=1)["cause"], "unsupported_cli")
+        self.assertFalse(self.calls("hc", "run"))
+        self.edit("t1", status=dict(state="idle", app="claude-code"))
+        self.put(taken=True)
+        self.assertEqual(self.invoke("handoff", "start", "--file", self.file, rc=1)["cause"], "name_taken")
+        self.assertNotIn("handoff", read(self.state / "current.json"))
+
+    def test_context(self):
+        self.setup_home()
+        self.assertNotIn("handoff", read(self.state / "current.json"))
+        self.assertIsNone(self.invoke("status")["handoff"]["due"])
+        for me, used, due in (("t2", 80, None), ("t1", None, None), ("t1", 69, False), ("t1", 70, True)):
+            data = dict(context_window=dict(used_percentage=used),
+                        rate_limits=dict(five_hour=dict(used_percentage=12, resets_at=time.time()+600)))
+            output = subprocess.check_output([sys.executable, TOOLS / "mgr_usage.py"], text=True,
+                                             input=json.dumps(data), env=dict(self.env, HC_TERMINAL_ID=me))
+            self.assertEqual(output.strip(), "300m 12%")
+            summary = self.invoke("status")
+            self.assertIs(summary["handoff"]["due"], due)
+            self.assertEqual(summary["usage"]["claude"]["windows"][0]["used_percent"], 12)
+        context = self.state / "context.json"
+        sample = read(context)
+        put(context, dict(sample, at=portfolio.stamp(0)))
+        self.assertIsNone(self.invoke("status")["handoff"]["due"])
+        put(context, sample)
+        self.stop_offer(self.start_offer())
+        self.invoke("handoff", "cancel")
+        self.assertIs(self.invoke("status")["handoff"]["due"], False)
 
 
 class TestTerminals(Sandbox):
