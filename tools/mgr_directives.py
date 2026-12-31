@@ -281,14 +281,26 @@ def answer_checks(key, root=None):
     return {}
 
 
+def mark_closed_answer(item, at=None):
+    if not item["questions"]:
+        return False
+    latest = item["questions"][-1]
+    if (latest["scene"] != "merge_approval" or not latest["answer"]
+            or latest.get("pr_closed_at") or latest.get("pr_closed_time_unknown")):
+        return False
+    if at is None:
+        latest["pr_closed_time_unknown"] = True
+    else:
+        latest["pr_closed_at"] = at
+    return True
+
+
 def observe_pr(item, state):
     if state in ("merged", "closed"):
         item.pop("pr_state", None)
         item["pr_notice"] = state
-    if state == "closed" and item["questions"]:
-        latest = item["questions"][-1]
-        if latest["answer"] and latest["scene"] == "merge_approval":
-            latest.setdefault("pr_closed_at", stamp())
+    if state == "closed":
+        mark_closed_answer(item, stamp())
     for q in pending(item):
         close(item, q, state)
         if state == "sha_changed":
@@ -311,7 +323,14 @@ def prompt_state(q, readings):
             continue
         now = readings.get(ref)
         previous = start.pop("candidate", None)
+        failed_before = start.pop("read_failed", False)
         if now is None:
+            start["read_failed"] = True
+            if failed_before:
+                unknown = True
+            elif not unknown:
+                unknown = None
+        elif now.get("identity_mismatch"):
             unknown = True
         elif now.get("finished") or now["turn"] > start["turn"]:
             start["ended"] = True
@@ -362,6 +381,10 @@ def observe_questions(item, states, readings):
     version = pr_version(item) if item["state"] == "pr" else None
     state = states.get(version)
     previous = item.get("pr_notice") or item.get("pr_state")
+    # Legacy records may only identify the close by its outcome. Preserve
+    # that evidence before a reopening clears the outcome, without dating it.
+    if version and previous in ("closed", "unverified_close", "reopened") and mark_closed_answer(item):
+        save(item)
     if version in states and state is None and item.get("pr_notice") == "closed":
         # Don't deliver a cached close after an unsuccessful collection.
         item["pr_notice"] = "unverified_close"
@@ -475,6 +498,8 @@ class Inbox:
                         save(item)
                     if q.get("pr_closed_at"):
                         event["pr_closed_at"] = q["pr_closed_at"]
+                    elif q.get("pr_closed_time_unknown"):
+                        event["pr_closed_time_unknown"] = True
                     return dict(event, event="answer")
                 if (q in pending(item) and not q.get("unattended") and not q.get("escalated")
                         and (not available or age(q["at"]) >= self.portfolio.policy["unattended_minutes"] * 60)):

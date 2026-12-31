@@ -2213,6 +2213,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         terms_left = self.world()["terms"]
         del terms_left["t3"]
         self.put(terms=terms_left, offline="t4")
+        self.assertEqual(self.collect()["event"], "none")
         self.assertEqual(self.collect()["reason"], "unknown")
         del terms_left["t4"]
         self.put(terms=terms_left, offline=None)
@@ -2226,11 +2227,13 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         key = self.accepted()
         qid = self.prompt(key)
         self.put(offline="t4")
+        self.assertEqual(self.collect()["event"], "none")
         self.assertEqual(self.collect()["reason"], "unknown")
         self.put(offline=None)
         self.assertEqual(self.collect()["event"], "none")
         self.mgr("keep", qid)
         self.put(offline="t4")
+        self.assertEqual(self.collect()["event"], "none")
         self.assertEqual(self.collect()["reason"], "unknown")
         self.assertEqual(self.collect()["event"], "none")
 
@@ -2555,11 +2558,55 @@ class TestRecheckOrder(unittest.TestCase):
     def poll(self, unknown=False, consume=True):
         readings = {}
         if unknown is not None:
-            readings["question"] = {"ref": None if unknown else dict(status="blocked", turn=0)}
+            readings["question"] = {"ref": dict(identity_mismatch=True) if unknown else dict(status="blocked", turn=0)}
         return self.inbox.poll([self.item], None, False, True, {}, consume=consume, readings=readings)
 
     def keep(self):
         sup.directives.maintain(self.item, self.q, self.keep_args)
+
+    def test_intermittent_terminal_reads(self):
+        self.start()
+        self.q["terminals"]["other"] = dict(turn=0, status="blocked")
+        live = dict(turn=0, status="blocked")
+
+        def read(first, other=live):
+            readings = {"question": {"ref": first, "other": other}}
+            return self.inbox.poll([self.item], None, False, True, {}, readings=readings)
+
+        for _ in range(3):
+            self.assertIsNone(read(None))
+            self.assertIsNone(read(live))
+        self.assertIsNone(read(None))
+        self.assertIsNone(read(live, None))
+        self.assertIsNone(self.poll(None))
+        self.assertEqual(read(live, None)["reason"], "unknown")
+        self.assertIsNone(read(live, None))
+        self.assertIsNone(read(live))
+        self.assertIsNone(read(live, None))
+        self.assertEqual(read(live, None)["reason"], "unknown")
+        self.assertIsNone(self.q["answer"])
+
+    def test_legacy_closed_answer(self):
+        for state, delivered in product(("open", "sha_changed"), (False, True)):
+            with self.subTest(state=state, delivered=delivered):
+                self.start()
+                self.item.update(state="pr", root="root", pr="url", sha="sha", pr_state="closed",
+                                 history=[dict(at=portfolio.stamp())])
+                self.q.update(scene="merge_approval", answer=dict(by="user", quote="yes"), delivered=delivered)
+                version = sup.directives.pr_version(self.item)
+                event = self.inbox.poll([self.item], None, False, True, {version: state})
+                self.assertEqual(event["reason"], "reopened")
+                self.assertNotIn("pr_state", self.item)
+                self.assertNotIn("pr_notice", self.item)
+                self.assertTrue(self.q["pr_closed_time_unknown"])
+                self.assertNotIn("pr_closed_at", self.q)
+                self.assertEqual(self.q["answer"]["quote"], "yes")
+                if not delivered:
+                    reply = self.inbox.poll([self.item], None, False, True, {version: state})
+                    self.assertEqual(reply["event"], "answer")
+                    self.assertTrue(reply["pr_closed_time_unknown"])
+                    self.assertNotIn("pr_closed_at", reply)
+                self.assertIsNone(self.poll())
 
     def test_all_trigger_orders(self):
         # Place the deadline before or after the age threshold, with a keep

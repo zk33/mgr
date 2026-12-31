@@ -743,6 +743,10 @@ def prompt_readings(space):
                         current[ref] = dict(finished=True)
                     elif space.owns(t):
                         current[ref] = directives.snapshot(t)
+                    else:
+                        current[ref] = dict(identity_mismatch=True)
+                except hc.Failure as exc:
+                    current[ref] = dict(identity_mismatch=True) if exc.data.get("cause") == "identity" else None
                 except hc.ERRORS:
                     current[ref] = None
     return readings
