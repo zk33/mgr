@@ -392,9 +392,9 @@ def locked_command(args):
             require(item["state"] in directives.OPEN and text(args.quote), "transition")
             require(not Path(item["root"]).exists(), "clone_exists")
             item["note"] = args.quote
-            for q in directives.pending(item):
-                q["closed"] = stamp()
             directives.move(item, "failed")
+            for q in directives.pending(item):
+                directives.close(item, q, args.quote, "supervisor")
         directives.save(item)
         acknowledge(item)
         return item
@@ -452,7 +452,7 @@ def manager_queries(space, portfolio, key, poll):
         for path in directives.FILES.glob("*.json"):
             item = load(path)
             if (item["root"] == space.root and item["project"] == key
-                    and item["state"] == "pr" and not item.get("pr_state")):
+                    and item["state"] == "pr" and item.get("pr_state") != "merged"):
                 prs.append(item)
     with ThreadPoolExecutor(max_workers=4) as pool:
         checks = {directives.pr_version(d): pool.submit(directives.check_pr, d) for d in prs}
@@ -738,8 +738,11 @@ def prompt_readings(space):
                 if start.get("ended"):
                     continue
                 try:
-                    t = space.target(ref, finished=True)
-                    current[ref] = dict(finished=True) if t["state"] == "finished" else directives.snapshot(t)
+                    t = terminals.live(ref)
+                    if t is None:
+                        current[ref] = dict(finished=True)
+                    elif space.owns(t):
+                        current[ref] = directives.snapshot(t)
                 except hc.ERRORS:
                     current[ref] = None
     return readings

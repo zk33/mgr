@@ -77,7 +77,8 @@ def assign(project, body, condition, goal_hash, supervisor, manager):
 
 
 def ask(item, scene, body, target, policy, merge=False, github_only=False, terminals=None, due=None):
-    required = ("scene", "body", "target") if scene in ("must_stop", "merge_approval") else ("scene", "body")
+    require(merge or scene != "merge_approval", "use_pr")
+    required = ("scene", "body", "target") if scene == "must_stop" or merge else ("scene", "body")
     fields(dict(scene=scene, body=body, target=target), required)
     require(scene in SCENES | FIXED)
     require(item["state"] == ("pr" if merge else "accepted"), "transition")
@@ -125,6 +126,8 @@ def maintain(item, q, args):
         close(item, q, args.reason, "manager")
     else:
         require(q.get("recheck"), "not_due")
+        if q["recheck"]["reason"] == "unknown":
+            q["unknown_kept"] = True
         q.setdefault("checks", []).append(dict(q.pop("recheck"), kept=stamp()))
     save(item)
     return dict(id=item["id"], question_id=q["id"], state=item["state"])
@@ -138,6 +141,7 @@ def answer(item, q, args, policy, direct):
     require(not q.get("github_only"), "github_only")
     by = "user" if direct else args.by
     require(q["scene"] != "cli_prompt", "local_only")
+    require(q["scene"] != "merge_approval" or item["state"] == "pr", "use_pr")
     if item["state"] == "pr":
         status = args.pr_checks.get(pr_version(item))
         if not status:
@@ -190,6 +194,10 @@ def update(item, args, policy):
         item["issue"] = args.issue
     if state == "accepted":
         item["task"] = args.task
+        if item["state"] == "pr":
+            item.pop("pr_notice", None)
+            for q in item["questions"]:
+                q.pop("notify_closed", None)
     if state == "pr":
         require(text(args.pr) and re.fullmatch(r"https://github\.com/[^/]+/[^/]+/pull/[0-9]+", args.pr)
                 and text(args.sha) and re.fullmatch("[0-9a-fA-F]{7,64}", args.sha))
@@ -275,6 +283,7 @@ def answer_checks(key, root=None):
 
 def observe_pr(item, state):
     if state in ("merged", "closed"):
+        item.pop("pr_state", None)
         item["pr_notice"] = state
     for q in pending(item):
         close(item, q, state)
@@ -324,28 +333,51 @@ def recheck_reason(q, unknown):
             return "due"
     if age(since) >= 86400:
         return "age"
-    if unknown and not checks:
+    if unknown and not q.get("unknown_kept"):
         return "unknown"
 
 
 def observe_questions(item, states, readings):
     version = pr_version(item) if item["state"] == "pr" else None
     state = states.get(version)
+    previous = item.get("pr_notice") or item.get("pr_state")
+    if version in states and state is None and item.get("pr_notice") == "closed":
+        # Don't deliver a cached close after an unsuccessful collection.
+        item["pr_notice"] = "unverified_close"
+        save(item)
+    if state in ("open", "sha_changed") and previous in ("closed", "unverified_close"):
+        # Reopening never revives the old approval, even at the same head.
+        item.pop("pr_state", None)
+        item["pr_notice"] = "reopened"
+        save(item)
+        return
     if state in ("merged", "closed", "sha_changed"):
-        if pending(item) or (state != "sha_changed" and state != item.get("pr_notice")):
+        if pending(item) or (state != "sha_changed" and state != previous):
             observe_pr(item, state)
         return
     for q in pending(item):
-        unknown = version in states and state is None
         before = deepcopy(q)
+        unknown = False
+        if version in states:
+            if state is None:
+                unknown = q.get("pr_failed", False)
+                q["pr_failed"] = True
+            else:
+                q.pop("pr_failed", None)
+                q.pop("unknown_kept", None)
         if q["scene"] == "cli_prompt" and q["id"] in readings:
             complete, unknown = prompt_state(q, readings[q["id"]])
+            if not unknown:
+                q.pop("unknown_kept", None)
             if complete:
                 close(item, q, "cli_prompt")
                 q["notify_closed"] = True
-        if not q.get("closed") and not q.get("recheck"):
+        if not q.get("closed"):
             reason = recheck_reason(q, unknown)
-            if reason:
+            current = q.get("recheck")
+            if current and current["reason"] == "unknown" and reason in ("due", "age"):
+                q.setdefault("superseded", []).append(q.pop("recheck"))
+            if reason and not q.get("recheck"):
                 q["recheck"] = dict(reason=reason, at=stamp(), message="まだ必要か確認中")
         if q != before:
             save(item)
@@ -418,6 +450,11 @@ class Inbox:
                     return dict(event, event="unattended")
             if item["state"] == "pr":
                 state = item.get("pr_notice")
+                if state == "reopened":
+                    if consume:
+                        item.pop("pr_notice")
+                        save(item)
+                    return dict(event="recheck", id=item["id"], question_id=None, reason=state)
                 if state in ("merged", "closed") and not item.get("pr_state"):
                     if consume:
                         item["pr_state"] = item.pop("pr_notice")
