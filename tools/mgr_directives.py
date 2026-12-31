@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
+import json
 import re
 import unicodedata
 
@@ -207,12 +208,18 @@ def answer(item, q, args, policy, manager=None):
     by = "user" if manager else args.by
     require(q["scene"] != "cli_prompt", "local_only")
     require(q["scene"] != "merge_approval" or item["state"] == "pr", "use_pr")
+    pr_error = None
     if item["state"] == "pr":
-        status = args.pr_checks.get(pr_version(item))
-        if not status:
-            observe_questions(item, args.pr_checks, {})
-            require(False, "pr_unknown")
-        if status != "open":
+        version = pr_version(item)
+        key = (version, q["id"])
+        require(key in args.pr_checks, "pr_changed")
+        status, pr_error = args.pr_checks[key]
+        if pr_error:
+            if (manager or by != "user" or q["scene"] != "merge_approval"
+                    or q.get("target") != item["pr"] + " " + item["sha"]):
+                observe_questions(item, {version: None}, {})
+                raise hc.Failure("rejected", 1, cause="pr_unknown", pr_error=pr_error)
+        elif status != "open":
             observe_pr(item, status)
             require(False, "closed")
     data = parse(args.file.read_text())
@@ -233,6 +240,8 @@ def answer(item, q, args, policy, manager=None):
         values = fields(data, ("text", "quote"))
     if q.get("options"):
         values["choice"] = choice
+    if pr_error:
+        values["pr_error"] = pr_error
     q["answer"] = dict(values, by=by, at=stamp(), direct=bool(manager), via="manager" if manager else "supervisor")
     q["received_at"] = None
     if item["state"] == "question" and not pending(item):
@@ -343,25 +352,49 @@ def pr_version(item):
     return (item["id"], item["root"], item["pr"], item["sha"], item["history"][-1]["at"], len(item["questions"]))
 
 
-def check_pr(item):
+def gh_error(stderr):
+    message = stderr.lower()
+    for reason, markers in (
+        ("rate_limit", (b"rate limit", b"http 429")),
+        ("permission", (b"http 401", b"http 403", b"bad credentials", b"not accessible", b"gh auth login", b"forbidden")),
+        ("network", (b"connect", b"timeout", b"no such host", b"tls", b"network", b"dial tcp")),
+        ("not_found", (b"http 404", b"could not resolve to")),
+    ):
+        if any(marker in message for marker in markers):
+            return reason
+    return "gh_failed"
+
+
+def query_pr(item):
     try:
-        status = hc.request("gh", "pr", "view", item["pr"], "--json", "state,headRefOid")
+        result = hc.execute("gh", "pr", "view", item["pr"], "--json", "state,headRefOid")
+        if result.returncode:
+            return None, gh_error(result.stderr)
+        status = json.loads(result.stdout)
         state = status["state"].lower()
         if state in ("merged", "closed"):
-            return state
+            return state, None
         head = status.get("headRefOid")
         if state == "open" and isinstance(head, str) and re.fullmatch("[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", head):
-            return "open" if head.lower() == item["sha"].lower() else "sha_changed"
-    except hc.ERRORS:
-        return None
+            return ("open" if head.lower() == item["sha"].lower() else "sha_changed"), None
+    except hc.Failure as error:
+        return None, "execution_failed" if error.data["result"] == "execution_failed" else "timeout"
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None, "invalid_response"
+
+
+def check_pr(item):
+    return query_pr(item)[0]
 
 
 def answer_checks(key, root=None):
     # Query outside the locks. The authoritative question is read again under lock.
     for item in records():
         if item["state"] == "pr" and (root is None or item["root"] == root):
-            if any(matches(q, key) and not q.get("github_only") for q in pending(item)):
-                return {pr_version(item): check_pr(item)}
+            for q in pending(item):
+                if matches(q, key) and not q.get("github_only"):
+                    return {(pr_version(item), q["id"]): query_pr(item)}
     return {}
 
 
@@ -486,6 +519,13 @@ def observe_questions(item, states, readings):
         item["pr_notice"] = "reopened"
         save(item)
         return
+    if state == "sha_changed" and item["questions"]:
+        latest = item["questions"][-1]
+        reply = latest["answer"] or {}
+        if not latest.get("closed") and reply.get("pr_error") and reply.get("choice", "a") == "a":
+            close(item, latest, state)
+            latest["notify_closed"] = True
+            save(item)
     if state in ("merged", "closed", "sha_changed"):
         if pending(item) or (state != "sha_changed" and state != previous):
             observe_pr(item, state)

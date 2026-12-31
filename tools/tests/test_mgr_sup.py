@@ -1119,12 +1119,54 @@ class TestDirectives(Sandbox):
         self.mgr("update", key, "--state", "accepted", "--task", "example")
         self.assertNotEqual(self.register_pr(key)["questions"][-1]["id"], qid)
 
+    def test_gh_error_categories(self):
+        for message, reason in ((b"HTTP 403: API rate limit exceeded", "rate_limit"),
+                                (b"error connecting to server", "network"),
+                                (b"unexpected response", "gh_failed")):
+            self.assertEqual(sup.directives.gh_error(message), reason)
+
+    def test_supervisor_pr_failure(self):
+        key = self.accepted()
+        pr = self.register_pr(key)
+        qid = pr["questions"][0]["id"]
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
+        (self.bin / "gh").write_text(GH.replace('test ! -f', """
+if test "$1" = pr && test "$HC_TERMINAL_ID" = t1; then
+    echo 'HTTP 403: Resource not accessible (private-detail)' >&2
+    exit 1
+fi
+test ! -f"""))
+        put(self.file, dict(choice="a", quote="2 a"))
+        self.assertEqual(self.answer("1", "user", rc=1)["cause"], "quote_mismatch")
+        put(self.file, dict(choice="a", quote="1 a"))
+        reply = self.answer("1", "user")
+        self.assertEqual(reply["answer"]["pr_error"], "permission")
+        self.assertNotIn("private-detail", str(reply))
+        event = self.receive()
+        self.assertEqual((event["event"], event["question_id"]), ("answer", qid))
+        q = self.mgr("show", key)["questions"][0]
+        self.assertEqual(q["answer"], reply["answer"])
+        self.assertEqual(q["target"], pr["pr"] + " " + pr["sha"])
+        self.assertEqual(self.mgr("receive", qid)["question_id"], qid)
+
+    def test_pr_changed_after_unknown(self):
+        key = self.accepted()
+        qid = self.register_pr(key)["questions"][0]["id"]
+        put(self.file, dict(choice="a", quote="1 a"))
+        put(self.home / "pr.json", dict(state="OPEN"))
+        self.assertEqual(self.answer(qid, "user")["answer"]["pr_error"], "invalid_response")
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid="0"*40))
+        self.assertEqual(self.receive()["reason"], "sha_changed")
+        self.assertEqual(self.mgr("receive", qid, rc=1)["cause"], "closed")
+        self.assertEqual(self.mgr("show", key)["questions"][0]["answer"]["quote"], "1 a")
+
     def test_pr_late_answer(self):
         key = self.accepted()
         qid = self.register_pr(key)["questions"][0]["id"]
         put(self.file, dict(text="yes", quote="yes"))
         put(self.home / "pr.json", dict(state="OPEN"))
-        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "pr_unknown")
+        error = self.mgr("answer", qid, "--file", self.file, rc=1)
+        self.assertEqual((error["cause"], error["pr_error"]), ("pr_unknown", "invalid_response"))
         (self.home / "pr.json").unlink()
         self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
         self.assertEqual(self.receive()["pr_state"], "merged")
