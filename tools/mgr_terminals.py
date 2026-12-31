@@ -15,7 +15,7 @@ import mgr_hc as hc
 import mgr_llm as llm
 import mgr_wake as wake
 from mgr_portfolio import STATE, age, digest, git, load, parse, require, stamp, write
-from mgr_directives import ACTIVE, OPEN, outstanding, pending
+from mgr_directives import ACTIVE, OPEN, held, outstanding, pending
 
 CURRENT = STATE / "current.json"
 PAUSE = STATE / "paused"
@@ -246,10 +246,13 @@ class Unasked:
         self.data = load(self.path, {})
         self.stage = 0
 
-    def interrupt(self):
-        # Keep sent markers across a restart or a turn spent checking CI.
-        if self.data.pop("since", None):
-            self.data.pop("last", None)
+    def interrupt(self, *, unknown=False):
+        # A failed read suspends the alert until the same stop is confirmed.
+        # Observing work resume invalidates it even if we missed earlier polls.
+        fields = ("since", "last") if unknown else ("since", "last", "remote_since")
+        if any(key in self.data for key in fields):
+            for key in fields:
+                self.data.pop(key, None)
             write(self.path, self.data)
         self.stage = 0
 
@@ -266,7 +269,7 @@ class Unasked:
             self.path.unlink(missing_ok=True)
             self.data = {}
         if not manager or members is None:
-            self.interrupt()
+            self.interrupt(unknown=members is None)
             return
         personas = [t for t in members if t["labels"]["mgr.kind"] == "persona"]
         if (excluded or not finished_reply(manager)
@@ -282,16 +285,27 @@ class Unasked:
             if queued:
                 self.data["queued"] = queued
         now = stamp()
-        if self.data.get("turn") != manager.get("turn") or not 0 <= age(self.data.get("last")) <= 90:
+        if self.data.get("turn") != manager.get("turn"):
+            self.data.pop("remote_since", None)
+            self.data["since"] = now
+        elif not 0 <= age(self.data.get("last")) <= 90:
             self.data["since"] = now
         self.data.update(last=now, turn=manager.get("turn"))
         write(self.path, self.data)
         elapsed = age(self.data["since"])
         self.stage = int(elapsed >= minutes * 60) + int(elapsed >= minutes * 120)
 
+    def remote_due(self):
+        # A gap resets the observation clock, not an alert already issued
+        # for this same stop. Only a fresh eligible observation can use it.
+        return self.stage == 2 or bool(self.data.get("remote_since") and self.data.get("since"))
+
     def summary(self):
-        if self.stage:
-            return dict(id=self.data["key"][0], since=self.data["since"])
+        if self.stage or self.remote_due():
+            return dict(id=self.data["key"][0], since=self.data.get("remote_since", self.data["since"]))
+
+    def queued_for(self, ref):
+        return self.data.get("manager") == ref and bool(self.data.get("queued")) and not self.data.get("local")
 
     def manager_event(self, ref, *, wake, collect):
         if self.data.get("manager") != ref or self.data.get("local"):
@@ -313,10 +327,11 @@ class Unasked:
         write(self.path, self.data)
 
     def supervisor_event(self, project, *, consume):
-        if self.stage == 2 and not self.data.get("remote"):
+        if self.remote_due() and not self.data.get("remote"):
+            self.data.setdefault("remote_since", self.data["since"])
             if consume:
                 self.data["remote"] = stamp()
-                write(self.path, self.data)
+            write(self.path, self.data)
             return {"kind": "unasked", "project": project, "from": None, "to": self.data["key"][0]}
 
 
@@ -538,16 +553,16 @@ class Observation:
             stopped = signature is not None and age(self.data["idle_at"]) >= 120
             state = classify(t, offered, states, items, receiving and not lease.get("answers"), stopped)
             self.unasked.observe(items, t, members, offered or (receiving and lease.get("answers")), minutes)
-            answered = bool(outstanding(items))
+            answered = bool(outstanding(d for d in items if not held(d)))
             unreceived = any(d["state"] == "sent" for d in items)
             eligible = stopped and (
-                self.unasked.stage == 2 or (answered and state in ("busy", "question", "lapsed", "in_progress"))
+                self.unasked.remote_due() or (answered and state in ("busy", "question", "lapsed", "in_progress"))
                 or (not self.working and (state == "lapsed" or (state == "in_progress" and unreceived))))
             self.wake_failed = eligible and self.data.get("sent") == self.reference
             self.can_wake = eligible and not self.wake_failed
         except hc.ERRORS:
             state = "unknown"
-            self.unasked.interrupt()
+            self.unasked.interrupt(unknown=True)
             self.data.update(signature=None, read=None)
         if self.data.get("state") != state or self.data.get("manager") != self.reference:
             self.data.update(state=state, since=stamp(), manager=self.reference)

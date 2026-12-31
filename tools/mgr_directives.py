@@ -115,6 +115,10 @@ def outstanding(items):
     return [q for d in items if d["state"] in OPEN for q in d["questions"] if waiting(q)]
 
 
+def held(item):
+    return item.get("pr_notice") == "unverified_close"
+
+
 def awaiting_execution(item, q):
     # Only an explicit update ends this interval. Asking or resolving
     # another question also appends history, but does not finish the work.
@@ -134,7 +138,7 @@ def record_receipt(item, q, manager):
 def receive(item, q, manager):
     if not q.get("received_at"):
         require(item["state"] in OPEN, "transition")
-        require(item.get("pr_notice") != "unverified_close", "answer_held")
+        require(not held(item), "answer_held")
         record_receipt(item, q, manager)
         save(item)
     return dict(id=item["id"], question_id=q["id"], received_at=q["received_at"], received_by=q["received_by"])
@@ -163,8 +167,8 @@ def maintain(item, q, args):
     if args.op == "withdraw":
         require(text(args.reason))
         if q["answer"]:
-            require(item["state"] in OPEN and item.get("pr_state") != "merged"
-                    and item.get("pr_notice") != "merged", "transition")
+            merged = item["state"] == "pr" and "merged" in (item.get("pr_state"), item.get("pr_notice"))
+            require(item["state"] in OPEN and not merged, "transition")
             if q.get("received_at"):
                 require(awaiting_execution(item, q), "transition")
         close(item, q, args.reason, "manager")
@@ -221,6 +225,11 @@ def update(item, args, policy):
         raise hc.Failure("rejected", 1, cause="question_open", questions=pending(item),
                          hint="mgr-hc directive withdraw <質問ID> --reason <理由>")
     require(state in transitions.get(item["state"], set()), "transition")
+    if state in ("done", "failed") or (item["state"] == "pr" and state == "accepted"):
+        ids = [q["id"] for q in outstanding([item])]
+        if ids:
+            raise hc.Failure("rejected", 1, cause="answers_waiting", question_ids=ids,
+                             hint="mgr-hc directive receive <質問ID>")
     required = {"accepted": ("task",), "declined": ("note",), "pr": ("pr", "sha", "decisions"),
                 "done": ("note", "decisions"), "failed": ("note", "decisions")}[state]
     missing = missing_fields(vars(args), required)
@@ -522,12 +531,12 @@ class Inbox:
             # earlier answer, even when the head is identical.
             notice = item.get("pr_notice") if item["state"] == "pr" else None
             if notice == "unverified_close":
-                held = outstanding([item])
-                if held and item.get("answer_held") == "pending":
+                answers = outstanding([item])
+                if answers and item.get("answer_held") and item["answer_held"] != recipient:
                     if consume:
-                        item["answer_held"] = "reported"
+                        item["answer_held"] = recipient
                         save(item)
-                    return dict(event="recheck", id=item["id"], question_id=held[-1]["id"], reason="answer_held")
+                    return dict(event="recheck", id=item["id"], question_id=answers[-1]["id"], reason="answer_held")
                 continue
             if notice == "reopened":
                 if consume:

@@ -1073,6 +1073,7 @@ class TestDirectives(Sandbox):
         result = self.mgr("show", key)
         self.assertTrue(result["verified"])
         self.assertEqual(result["supervisor_ref"], item["supervisor_ref"])
+        self.mgr("receive", q)
         self.mgr("update", key, "--state", "done", "--note", "result and evidence", "--decisions", "[]")
         registry.write_text("invalid")
         self.assertFalse(self.mgr("show", key)["verified"])
@@ -1117,6 +1118,7 @@ class TestDirectives(Sandbox):
         self.save()
         self.answer(q["question_id"])
         self.assertEqual(self.receive()["event"], "answer")
+        self.mgr("receive", q["question_id"])
         put(self.file, dict(CHOICE, project="a"))
         self.invoke("note", "--file", self.file)
         self.mgr("update", key, "--state", "done", "--note", "result: evidence",
@@ -1157,6 +1159,7 @@ class TestDirectives(Sandbox):
         put(self.file, dict(text="yes", quote="ok"))
         self.answer(q, "user")
         self.receive()
+        self.mgr("receive", q)
         self.assertEqual(self.mgr(*done, "--decisions", "[]")["state"], "done")
 
     def test_pause_ready(self):
@@ -1798,6 +1801,7 @@ class TestApprovalAndLifecycle(Sandbox):
         self.answer(q["question_id"], rc=1)
         self.answer(q["question_id"], "user")
         self.assertEqual(self.receive()["event"], "answer")
+        self.mgr("receive", q["question_id"])
         self.mgr("update", key, "--state", "done", "--note", "proof", "--decisions", "[]")
         self.assertEqual(self.mgr("wait", rc=1)["cause"], "not_enrolled")
         result = self.invoke("status")
@@ -2293,6 +2297,64 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         path = self.state / "unasked" / self.record.name
         put(path, dict(read(path), since=portfolio.stamp(time.time()-seconds)))
 
+    def test_queued_unasked_before_other_pr(self):
+        first = self.accepted()
+        qid = self.open_pr(first)
+        put(self.file, dict(text="yes", quote="yes"))
+        self.mgr("answer", qid, "--file", self.file)
+        self.ready()
+        second = self.assign()["id"]
+        self.assertEqual(self.receive()["id"], second)
+        self.mgr("update", second, "--state", "accepted", "--task", "other")
+        self.edit("t2", status=dict(app="codex", state="done"))
+        self.backdate_stop(301)
+        self.assertEqual(self.mgr("wait", "--wake")["event"], "unasked")
+        put(self.home / "pr.json", dict(state="MERGED"))
+        self.assertEqual(self.collect(), dict(event="unasked", id=second, question_id=None))
+        self.assertEqual(self.collect(), dict(event="pr", id=first, pr_state="merged", question_id=None))
+        self.assertEqual(self.collect()["event"], "none")
+
+    def test_receipt_before_exit_or_replacement(self):
+        key = self.accepted()
+        qid = self.open_pr(key)
+        put(self.file, dict(text="yes", quote="yes"))
+        self.answer(qid, "user")
+        put(self.home / "pr.json", dict(state="CLOSED"))
+        self.assertEqual(self.collect()["pr_state"], "closed")
+        startup = fixtures.Commands.invoke(self, me="t2", exe=TOOLS / "mgr-hc")
+        self.assertEqual(startup["answers_waiting"], [qid])
+        for state in ("done", "failed", "accepted"):
+            error = self.mgr("update", key, "--state", state, "--task", "other", "--note", "result",
+                             "--decisions", "[]", rc=1)
+            self.assertEqual(error["cause"], "answers_waiting")
+            self.assertEqual(error["question_ids"], [qid])
+            self.assertEqual(self.mgr("list")["answers_waiting"], [qid])
+        self.mgr("receive", qid)
+        self.mgr("update", key, "--state", "accepted", "--task", "other")
+        self.plain("t3", labels=self.term("t2")["labels"])
+        put(self.record, dict(manager_ref="t3@3"))
+        self.assertFalse(self.mgr("list", me="t3")["directives"][0]["carry_over"])
+
+    def test_withdraw_after_merged_pr(self):
+        key = self.accepted()
+        self.open_pr(key)
+        put(self.home / "pr.json", dict(state="MERGED"))
+        self.assertEqual(self.collect()["pr_state"], "merged")
+        self.mgr("update", key, "--state", "accepted", "--task", "other")
+        for received in (False, True):
+            qid = self.mgr("ask", key, "--scene", "must_stop", "--target", "change",
+                           "--file", self.file)["question_id"]
+            put(self.file, dict(text="yes", quote="original"))
+            self.answer(qid, "user")
+            if received:
+                self.mgr("receive", qid)
+            self.mgr("withdraw", qid, "--answered", "--reason", "changed")
+        self.plain("t3", labels=self.term("t2")["labels"])
+        put(self.record, dict(manager_ref="t3@3"))
+        item = self.mgr("list", me="t3")["directives"][0]
+        self.assertFalse(item["carry_over"])
+        self.assertTrue(all(q["closed"] for q in item["questions"][-2:]))
+
     def test_unasked_collect_and_register(self):
         key = self.accepted()
         self.edit("t2", status=dict(app="codex", state="done"))
@@ -2320,6 +2382,9 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
             data = self.invoke("watch", option)
             self.assertEqual([c["to"] for c in data["changes"] if c["kind"] == "unasked"], [key]*count)
             self.assertTrue(data["projects"][0]["wake_allowed"])
+            path = self.state / "unasked" / self.record.name
+            put(path, dict(read(path), last=portfolio.stamp(time.time()-95)))
+        self.assertEqual(self.project()["unasked"]["id"], key)
         self.invoke("read", "a")
         self.invoke("pause")
         args = ("wake", "a", "--turn", "1")
@@ -2512,6 +2577,39 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         original = screen()
         (self.state / "directives" / "broken.json").write_text("{")
         self.assertEqual(screen(), original)
+
+    def test_held_answer_after_handoff(self):
+        key = self.accepted()
+        qid = self.open_pr(key)
+        put(self.file, dict(text="yes", quote="yes"))
+        self.answer(qid, "user")
+        path = self.state / "directives" / (key + ".json")
+        item = read(path)
+        item["questions"][-1]["answer"]["at"] = portfolio.stamp(time.time()-301)
+        put(path, item)
+        put(self.home / "pr.json", dict(state="CLOSED"))
+        self.assertEqual(self.mgr("wait", "--wake")["pr_state"], "closed")
+        offline = self.home / "no-gh"
+        offline.touch()
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertEqual(self.collect()["reason"], "answer_held")
+        self.plain("t3", labels=self.term("t2")["labels"])
+        put(self.record, dict(manager_ref="t3@3"))
+        self.assertEqual(self.mgr("wait", "--collect", me="t3")["reason"], "answer_held")
+        self.assertEqual(self.mgr("wait", "--collect", me="t3")["event"], "none")
+        labels = dict(self.term("t3")["labels"], **{"mgr.kind": "persona"})
+        self.plain("t4", labels=labels, status=dict(app="codex", state="working"))
+        self.project()
+        put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time()-121)))
+        data = self.invoke("watch", "--collect")
+        self.assertEqual(data["projects"][0]["answers_held"], [qid])
+        self.assertFalse(data["projects"][0]["wake_allowed"])
+        self.assertFalse(any(c["kind"] == "answer_waiting" for c in data["changes"]))
+        offline.unlink()
+        self.assertEqual(self.mgr("wait", "--collect", me="t3")["pr_state"], "closed")
+        data = self.invoke("watch", "--collect")
+        self.assertEqual(data["projects"][0]["answers_held"], [])
+        self.assertEqual([c["to"] for c in data["changes"] if c["kind"] == "answer_waiting"], [qid])
 
     def test_reopened_before_answer(self):
         key = self.accepted()
@@ -2797,12 +2895,32 @@ class TestUnasked(unittest.TestCase):
         self.assertEqual(local(first)["event"], "unasked")
         self.assertIsNone(self.observe(119).supervisor_event("a", consume=True))
         self.assertEqual(self.observe(120).supervisor_event("a", consume=True)["to"], "work")
-        self.assertIsNone(self.observe(211).summary())
+        resumed = self.observe(211)
+        self.assertEqual(resumed.stage, 0)
+        self.assertEqual(resumed.data["since"], portfolio.stamp(211))
+        self.assertEqual(resumed.summary(), first.summary())
         self.assertIsNone(local(self.observe(271)))
         self.assertIsNone(self.observe(331).supervisor_event("a", consume=True))
         self.worker["turn"] += 1
         self.assertIsNone(self.observe(332).summary())
         self.assertEqual(local(self.observe(392))["id"], "work")
+
+    def test_remote_alert_rechecks_stop(self):
+        self.observe(0)
+        self.observe(60)
+        notice = self.observe(120).supervisor_event("a", consume=False)
+        missing = self.observe(121)
+        missing.interrupt(unknown=True)
+        self.assertIsNone(missing.summary())
+        self.assertIsNone(missing.supervisor_event("a", consume=True))
+        self.assertEqual(self.observe(215).supervisor_event("a", consume=False), notice)
+        self.manager["turn"] += 1
+        changed = self.observe(216)
+        self.assertIsNone(changed.summary())
+        self.assertIsNone(changed.supervisor_event("a", consume=True))
+        self.observe(276)
+        self.assertEqual(self.observe(336).supervisor_event("a", consume=True), notice)
+        self.assertIsNone(self.observe(431).supervisor_event("a", consume=True))
 
     def test_exclusions_and_gap(self):
         self.observe(0)

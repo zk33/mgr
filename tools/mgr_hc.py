@@ -804,6 +804,8 @@ def startup(preview):
             raise Failure("no_app", 1)
     with nullcontext() if preview else space.space_lock():
         t = space.choose(preview)
+    if not preview:
+        space.me = ref(t)
     commands = ["claude", "codex --no-daemon"]
     if headless:
         if preview:
@@ -812,7 +814,8 @@ def startup(preview):
             else:
                 print("hc attach", t["address"])
             return 0, None
-        return 0, dict(name=t["name"], ref=ref(t), attach="hc attach " + t["address"], commands=commands)
+        guide = dict(name=t["name"], ref=ref(t), attach="hc attach " + t["address"], commands=commands)
+        return with_answers((0, guide), space)
     terms = space.members()
     if preview:
         if opening:
@@ -846,6 +849,7 @@ def startup(preview):
         return 0, None
     rc, results, shown = space.sync(terms)
     guide = dict(name=t["name"], ref=ref(t), commands=commands)
+    add_answers(guide, space)
     if t["address"] not in shown or not any(r["ref"] == ref(t) for r in results):
         return 3, dict(guide, result="unverified", terminals=results)
     current, target = shown[t["address"]]

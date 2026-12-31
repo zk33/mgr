@@ -187,6 +187,8 @@ def observe_all(watch, *, waiter=None, collect=False):
 def answer_alerts(inbox, *, consume):
     threshold = inbox.portfolio.policy["answer_wait_minutes"] * 60
     for item in inbox.items:
+        if directives.held(item):
+            continue
         for q in directives.outstanding([item]):
             if not q.get("waiting_notified") and age(q["answer"]["at"]) >= threshold:
                 if consume:
@@ -209,7 +211,7 @@ def status(portfolio, inbox, samples, count, rates, trackers):
                 if marker != version(space.path):
                     return None
                 if sample is None:
-                    terminals.Unasked(space).interrupt()
+                    terminals.Unasked(space).interrupt(unknown=True)
                     require(False, "unknown")
                 obs = terminals.Observation(space, items, portfolio.policy["unasked_minutes"], sample)
                 trackers[key] = obs.unasked
@@ -227,6 +229,7 @@ def status(portfolio, inbox, samples, count, rates, trackers):
                              closing=key in portfolio.closing,
                              unasked=trackers[key].summary() if key in trackers else None,
                              answers_waiting=[q["id"] for q in directives.outstanding(items)],
+                             answers_held=[q["id"] for q in directives.outstanding(filter(directives.held, items))],
                              directives=[directives.summary(d) for d in items],
                              questions=[q for d in items for q in directives.pending(d)]))
     report = directives.report(inbox.items, portfolio.policy["report_hours"])
@@ -540,11 +543,17 @@ def manager_command(args, space, token, portfolio, observations):
         if pr_states and not args.collect:
             lease["polled"] = stamp()
             write(path, lease)
-        result = inbox.poll(items, space, not args.answers and not offered and not busy,
-                            available and not PAUSE.exists(), pr_states, consume=not args.wake, readings=readings)
         tracker = terminals.Unasked(space)
         manager = next((t for t in members or [] if hc.ref(t) == space.me), None)
         tracker.observe(items, manager, members, offered or args.answers, portfolio.policy["unasked_minutes"])
+        # A queued turn collects exactly once. Preserve other events for the
+        # next wait even when this poll observes a new PR outcome.
+        reserved = args.collect and not args.answers and not offered and tracker.queued_for(space.me)
+        result = inbox.poll(items, space, not args.answers and not offered and not busy,
+                            available and not PAUSE.exists(), pr_states,
+                            consume=not args.wake and not reserved, readings=readings)
+        if reserved:
+            return tracker.manager_event(space.me, wake=False, collect=True)
         if args.waiter and args.waiter.delay():
             return None
         if not result and not args.answers and not offered:
@@ -840,7 +849,7 @@ def prepare_manager(op, space, token, collect=False):
     except hc.ERRORS:
         if not readings:
             with state_lock():
-                terminals.Unasked(space).interrupt()
+                terminals.Unasked(space).interrupt(unknown=True)
             raise
         members = None
     return portfolio, (available, members, states, readings)
