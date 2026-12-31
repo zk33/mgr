@@ -62,8 +62,16 @@ Codex は、背景の待機コマンドが終わっても次のターンを始�
 - 端末を `hc kill` で終了しても、`--wake` 付きの待機のプロセスはすぐには消えない。待機が端末の終了を検出して自分で終わる（終了から3.4秒と6.0秒、各1回）。
 - CLI の種類は `hc get` の `status.app` で判別する。値は Codex が `codex`、Claude Code が `claude-code` である。値が変わると CLI を判別できず、`mgr-sup adopt` は `unknown_cli` で拒否される。
 
+### 登録のない停止の検知が依存する契約
+
+[質問が登録されないまま止まったこと](supervisor.md#質問が登録されないまま止まったとき)は、manager が返答を終えたかどうかで判定する。
+
+- `hc get` の `status.state` が `idle` か `done` なら、返答を終えたとみなす。Codex は、質問して止まると `done` になる（codex-cli 0.180.0、1回）。
+- Claude Code は、背景の待機を残して返答を終えると `working` のままになる。そのため、`status.msg` の全体が `<数> shell still running` か `<数> shells still running` のときだけ、返答を終えたとみなす（単数形を Claude Code 2.1.358 で確認）。
+- ほかの文は作業中とみなす。更新で文が変わると、受付中の Claude Code の停止を検知できなくなるが、作業中の manager を停止と誤ることはない。
+
 ### 更新手順
 
-1. 作業の区切りで現在の版と候補版を記録し、上記の JSON、終了コード、ラベル、タブ操作と [モデル引数](../skills/mgr/references/core/hc.md#モデル起動) の変更を確認する。hc、Claude Code、Codex のどれを更新する場合も、`status.app` の値を確認する。hc か Codex を更新する場合は、[再開の契約](#codex-の再開が依存する契約)も確認する。
+1. 作業の区切りで現在の版と候補版を記録し、上記の JSON、終了コード、ラベル、タブ操作と [モデル引数](../skills/mgr/references/core/hc.md#モデル起動) の変更を確認する。hc、Claude Code、Codex のどれを更新する場合も、`status.app` の値を確認する。hc か Codex を更新する場合は、[再開の契約](#codex-の再開が依存する契約)も確認する。hc、Claude Code、Codex のどれを更新する場合も、[停止の検知の契約](#登録のない停止の検知が依存する契約)を確認する。
 2. `python3 -m unittest discover -s tools/tests` を実行する。次に専用 HOME、XDG ディレクトリ、HC_SESSION、HERDR_APP_HOME と偽エージェントで隔離した core とアプリを確認する。既定 core と別の ID で専用端末だけを操作できることを確認できなければ中止する。
 3. 切替前にユーザーが更新設定を `notify` にし、専用の確認用リポジトリで実際の CLI を使い、起動、委譲、報告の回収、通知、終了を確認する。Codex では、待機の後に入力なしで再開すること、書きかけの文が残ること、作業中、許可画面の表示中、Esc の後の動作、端末の終了後に待機のプロセスが残らないことも確認する。不合格・未検証を残したまま切り替えない。同期前後は [更新と切り戻し](../README.md#更新と切り戻し)に従う。

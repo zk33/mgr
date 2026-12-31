@@ -15,11 +15,12 @@ import mgr_hc as hc
 import mgr_llm as llm
 import mgr_wake as wake
 from mgr_portfolio import STATE, age, digest, git, load, parse, require, stamp, write
-from mgr_directives import ACTIVE
+from mgr_directives import ACTIVE, OPEN, outstanding, pending
 
 CURRENT = STATE / "current.json"
 PAUSE = STATE / "paused"
-WAKE = "統括役からの受付再開の確認です。受付可能な場合だけ mgr-hc directive wait を再開してください。"
+WAKE = ("統括役からの確認です。回答でも承認でもありません。mgr-hc directive list で依頼を確認し、"
+        "作者の答えか操作を待っているなら mgr-hc directive ask で登録してください。それ以外は作業か受付を再開してください。")
 
 
 def live(reference, *, reused_is_absent=False):
@@ -211,7 +212,7 @@ def terminal_state(space):
     members = space.members()
     if not space.path.exists():
         require(not members, "missing_record")
-        return None, False, [], 0
+        return None, False, []
     data = hc.record(space.path)
     manager = live(data["manager_ref"])
     offer = data.get("handoff") or {}
@@ -220,13 +221,103 @@ def terminal_state(space):
         successor = live(offer["successor_ref"]) if handoff else None
         if successor:
             require(space.owns(successor) and successor["labels"]["mgr.kind"] == "manager", "identity")
-        return None, bool(successor), [], 0
+        return None, bool(successor), []
     require(space.owns(manager) and manager["labels"]["mgr.kind"] == "manager", "identity")
     if hc.at_shell(manager):
-        return None, handoff, [], 0
-    states = [hc.status(t) for t in members if t["labels"]["mgr.kind"] == "persona"
-              or hc.status(t) in ("blocked", "error")]
-    return manager, handoff, states, states.count("working")
+        return None, handoff, []
+    return manager, handoff, members
+
+
+def finished_reply(manager):
+    if not manager or hc.at_shell(manager):
+        return False
+    if hc.status(manager) in ("idle", "done"):
+        return True
+    msg = manager["status"].get("msg") if manager.get("status") else None
+    return (hc.status(manager) == "working" and wake.cli(manager) == "claude" and isinstance(msg, str)
+            and re.fullmatch(r"[0-9]+ shells? still running", msg) is not None)
+
+
+class Unasked:
+    """One observation clock shared by wait, watch and status under the state lock."""
+
+    def __init__(self, space):
+        self.path = STATE / "unasked" / (space.sid + ".json")
+        self.data = load(self.path, {})
+        self.stage = 0
+
+    def interrupt(self):
+        # Keep sent markers across a restart or a turn spent checking CI.
+        if self.data.pop("since", None):
+            self.data.pop("last", None)
+            write(self.path, self.data)
+        self.stage = 0
+
+    def observe(self, items, manager, members, excluded, minutes):
+        self.stage = 0
+        active = next((d for d in items if d["state"] in ("received", "accepted")), None)
+        if not active or any(pending(d) for d in items if d["state"] in OPEN) or outstanding(items):
+            if self.data:
+                self.path.unlink(missing_ok=True)
+                self.data = {}
+            return
+        key = [active["id"], active["state"], len(active["questions"]), len(active["history"])]
+        if self.data and self.data["key"] != key:
+            self.path.unlink(missing_ok=True)
+            self.data = {}
+        if not manager or members is None:
+            self.interrupt()
+            return
+        personas = [t for t in members if t["labels"]["mgr.kind"] == "persona"]
+        if (excluded or not finished_reply(manager)
+                or any(hc.status(t) in ("blocked", "error") for t in members)
+                or any(hc.status(t) not in ("idle", "done") or type(t.get("turn")) is not int
+                       or t["turn"] < 0 for t in personas)):
+            self.interrupt()
+            return
+        workers = sorted([hc.ref(t), t["turn"]] for t in personas)
+        if self.data.get("manager") != hc.ref(manager) or self.data.get("workers") != workers:
+            queued = self.data.get("queued") if self.data.get("manager") == hc.ref(manager) else None
+            self.data = dict(key=key, manager=hc.ref(manager), workers=workers)
+            if queued:
+                self.data["queued"] = queued
+        now = stamp()
+        if self.data.get("turn") != manager.get("turn") or not 0 <= age(self.data.get("last")) <= 90:
+            self.data["since"] = now
+        self.data.update(last=now, turn=manager.get("turn"))
+        write(self.path, self.data)
+        elapsed = age(self.data["since"])
+        self.stage = int(elapsed >= minutes * 60) + int(elapsed >= minutes * 120)
+
+    def summary(self):
+        if self.stage:
+            return dict(id=self.data["key"][0], since=self.data["since"])
+
+    def manager_event(self, ref, *, wake, collect):
+        if self.data.get("manager") != ref or self.data.get("local"):
+            return
+        # The queued turn itself makes the manager working. A change to the
+        # directive or a new question already invalidated the saved event.
+        if self.data.get("queued"):
+            if not collect:
+                return
+        elif not self.stage:
+            return
+        self.data.pop("queued", None)
+        self.data["queued" if wake else "local"] = stamp()
+        write(self.path, self.data)
+        return dict(event="unasked", id=self.data["key"][0], question_id=None)
+
+    def cancel_queue(self):
+        self.data.pop("queued")
+        write(self.path, self.data)
+
+    def supervisor_event(self, project, *, consume):
+        if self.stage == 2 and not self.data.get("remote"):
+            if consume:
+                self.data["remote"] = stamp()
+                write(self.path, self.data)
+            return {"kind": "unasked", "project": project, "from": None, "to": self.data["key"][0]}
 
 
 def classify(manager, offered, states, directives, receiving, stopped):
@@ -420,7 +511,7 @@ def input_state(screen, address):
 
 
 class Observation:
-    def __init__(self, space, items, sample=None):
+    def __init__(self, space, items, minutes, sample=None):
         self.space = space
         self.path = observation_path(space)
         self.data = load(self.path, {})
@@ -429,8 +520,12 @@ class Observation:
         self.reference = None
         self.can_wake = False
         self.wake_failed = False
+        self.unasked = Unasked(space)
         try:
-            t, offered, states, self.working = sample or terminal_state(space)
+            t, offered, members = sample or terminal_state(space)
+            states = [hc.status(m) for m in members if m["labels"]["mgr.kind"] == "persona"
+                      or hc.status(m) in ("blocked", "error")]
+            self.working = states.count("working")
             self.manager = t
             self.reference = hc.ref(t) if t else None
             lease = load(receiver(space))
@@ -441,16 +536,18 @@ class Observation:
             if not signature or self.data.get("signature") != signature:
                 self.data.update(signature=signature, idle_at=stamp() if signature else None, read=None)
             stopped = signature is not None and age(self.data["idle_at"]) >= 120
-            state = classify(t, offered, states, items, receiving, stopped)
-            answered = any(q["answer"] and not q.get("delivered") for d in items
-                           if d["state"] in ("accepted", "pr") for q in d["questions"])
+            state = classify(t, offered, states, items, receiving and not lease.get("answers"), stopped)
+            self.unasked.observe(items, t, members, offered or (receiving and lease.get("answers")), minutes)
+            answered = bool(outstanding(items))
             unreceived = any(d["state"] == "sent" for d in items)
-            eligible = stopped and not self.working and (
-                state == "lapsed" or (state == "in_progress" and (answered or unreceived)))
+            eligible = stopped and (
+                self.unasked.stage == 2 or (answered and state in ("busy", "question", "lapsed", "in_progress"))
+                or (not self.working and (state == "lapsed" or (state == "in_progress" and unreceived))))
             self.wake_failed = eligible and self.data.get("sent") == self.reference
             self.can_wake = eligible and not self.wake_failed
         except hc.ERRORS:
             state = "unknown"
+            self.unasked.interrupt()
             self.data.update(signature=None, read=None)
         if self.data.get("state") != state or self.data.get("manager") != self.reference:
             self.data.update(state=state, since=stamp(), manager=self.reference)
@@ -494,7 +591,7 @@ class Observation:
             self.data.update(sent=self.reference, read=None)
             write(self.path, self.data)
             if app == "codex":
-                if not wake.queue(data, "受付可能なら mgr-hc directive list で受付を再開してください。"):
+                if not wake.queue(data, WAKE):
                     raise hc.Failure("wake_failed", 3, cause="wake_failed")
                 return lambda: wake.remote_result(t)
         try:

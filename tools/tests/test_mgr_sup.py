@@ -195,10 +195,10 @@ class Sandbox(unittest.TestCase):
         return self.invoke("assign", key, "--kind", "work", "--condition", condition,
                            "--file", self.file, **kwargs)
 
-    def waiting(self, me="t2"):
+    def waiting(self, me="t2", *options):
         if me in self.guards:
             self.guards.pop(me).close()
-        p = subprocess.Popen([TOOLS / "mgr-hc", "directive", "wait"], cwd=self.root,
+        p = subprocess.Popen([TOOLS / "mgr-hc", "directive", "wait", *options], cwd=self.root,
                              env=dict(self.env, HC_TERMINAL_ID=me), text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         def cleanup():
@@ -2288,6 +2288,231 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
                       "--sha", sha, "--decisions", "[]")
         return pr["questions"][-1]["id"]
 
+    def backdate_stop(self, seconds):
+        self.assertIsNone(self.project()["unasked"])
+        path = self.state / "unasked" / self.record.name
+        put(path, dict(read(path), since=portfolio.stamp(time.time()-seconds)))
+
+    def test_unasked_collect_and_register(self):
+        key = self.accepted()
+        self.edit("t2", status=dict(app="codex", state="done"))
+        self.backdate_stop(301)
+        self.assertEqual(self.mgr("wait", "--wake")["event"], "unasked")
+        self.assertEqual(self.term("t2")["status"]["state"], "working")
+        self.assertEqual(self.collect(), dict(event="unasked", id=key, question_id=None))
+        self.assertEqual(self.collect()["event"], "none")
+        self.edit("t2", status=dict(app="codex", state="done"))
+        self.backdate_stop(601)
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertEqual(self.project()["unasked"]["id"], key)
+        self.assertFalse(self.invoke("status")["waiting_user"])
+        qid = self.ask(key, "other")["question_id"]
+        status = self.invoke("status")
+        self.assertIsNone(status["projects"][0]["unasked"])
+        self.assertEqual([w["question"]["id"] for w in status["waiting_user"]], [qid])
+
+    def test_unasked_remote(self):
+        key = self.accepted()
+        self.edit("t2", status=dict(app="codex", state="done"))
+        self.backdate_stop(601)
+        put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time()-121)))
+        for option, count in (("--wake", 1), ("--collect", 1), ("--collect", 0)):
+            data = self.invoke("watch", option)
+            self.assertEqual([c["to"] for c in data["changes"] if c["kind"] == "unasked"], [key]*count)
+            self.assertTrue(data["projects"][0]["wake_allowed"])
+        self.invoke("read", "a")
+        self.invoke("pause")
+        args = ("wake", "a", "--turn", "1")
+        self.assertEqual(self.invoke(*args, rc=1)["cause"], "paused")
+        self.invoke("resume")
+        self.put(queue_target="t2")
+        self.invoke(*args)
+        self.invoke(*args, rc=1)
+        self.assertEqual(sum(terms.WAKE in call[-1] for call in self.calls("codex")), 1)
+        self.assertEqual(self.mgr("show", key)["questions"], [])
+
+    def test_unasked_claude_and_multiple_questions(self):
+        key = self.accepted()
+        self.edit("t2", status=dict(app="claude-code", state="working", msg="2 shells still running"))
+        self.backdate_stop(301)
+        self.edit("t1", state="finished")
+        self.assertEqual(self.receive(), dict(event="unasked", id=key, question_id=None))
+        self.edit("t1", state="live")
+        first = self.ask(key)["question_id"]
+        second = self.ask(key, "other")["question_id"]
+        put(self.file, dict(text="ok", quote="original"))
+        self.answer(first, "user")
+        self.assertEqual(self.mgr("show", key)["state"], "question")
+        self.assertEqual(self.mgr("withdraw", second, "--reason", "resolved")["state"], "accepted")
+        self.mgr("receive", first)
+        prompt = self.prompt(key)
+        extra = self.ask(key)["question_id"]
+        for ref in ("t3", "t4"):
+            self.edit(ref, turn=1)
+        self.assertEqual(self.collect()["question_id"], prompt)
+        self.assertEqual(self.mgr("show", key)["state"], "question")
+        self.mgr("answer", extra, "--file", self.file)
+        self.assertEqual(self.mgr("show", key)["state"], "accepted")
+
+    def test_receipt_survives_other_questions(self):
+        key = self.accepted()
+        approval = self.mgr("ask", key, "--scene", "must_stop", "--target", "change",
+                            "--file", self.file)["question_id"]
+        put(self.file, dict(text="yes", quote="original"))
+        self.answer(approval, "user")
+        self.mgr("receive", approval)
+        self.plain("t3", labels=self.term("t2")["labels"])
+        put(self.record, dict(manager_ref="t3@3"))
+
+        def check(expected=True):
+            item = self.mgr("list", me="t3")["directives"][0]
+            self.assertEqual(item["carry_over"], expected)
+            return item
+
+        other = self.ask(key, me="t3")["question_id"]
+        check()
+        self.mgr("answer", other, "--file", self.file, me="t3")
+        check()
+        other = self.ask(key, me="t3")["question_id"]
+        self.mgr("withdraw", other, "--reason", "resolved", me="t3")
+        check()
+        other = self.ask(key, me="t3")["question_id"]
+        self.mgr("withdraw", approval, "--answered", "--reason", "changed", me="t3")
+        item = check(False)
+        self.assertEqual(item["state"], "question")
+        self.assertEqual(item["questions"][-1]["id"], other)
+        self.assertFalse(item["questions"][-1].get("closed"))
+
+    def test_receipt_across_handoffs(self):
+        key = self.accepted()
+        qid = self.open_pr(key)
+        self.assertEqual(self.mgr("receive", qid, rc=1)["cause"], "unanswered")
+        put(self.file, dict(text="yes", quote="yes"))
+        self.assertEqual(self.answer(qid, "user")["answer"]["via"], "supervisor")
+        self.assertEqual(self.collect()["answers_waiting"], [qid])
+        self.assertEqual(self.collect()["event"], "none")
+        self.plain("t3", labels=self.term("t2")["labels"])
+        put(self.record, dict(manager_ref="t3@3"))
+        self.assertEqual(self.mgr("receive", qid, rc=1)["result"], "not_manager")
+        self.assertEqual(self.mgr("list", me="t3")["answers_waiting"], [qid])
+        self.assertEqual(self.mgr("wait", "--collect", me="t3")["event"], "answer")
+        receipt = self.mgr("receive", qid, me="t3")
+        self.assertEqual(receipt["received_by"], "t3@3")
+        self.assertEqual(receipt, self.mgr("receive", qid, me="t3"))
+        self.assertNotIn("answers_waiting", self.mgr("list", me="t3"))
+        put(self.record, dict(manager_ref="t2@2"))
+        self.assertTrue(self.mgr("list")["directives"][0]["carry_over"])
+        self.assertEqual(self.collect()["event"], "none")
+        self.mgr("update", key, "--state", "accepted", "--task", "example")
+        self.assertFalse(self.mgr("list")["directives"][0]["carry_over"])
+        self.assertEqual(self.mgr("withdraw", qid, "--answered", "--reason", "late", rc=1)["cause"], "transition")
+
+    def test_direct_and_withdrawn(self):
+        key = self.accepted()
+        qid = self.open_pr(key)
+        args = ("withdraw", qid, "--reason", "changed")
+        self.assertEqual(self.mgr(*args, "--answered", rc=1)["cause"], "unanswered")
+        put(self.file, dict(text="yes", quote="original"))
+        self.assertEqual(self.mgr("answer", qid, "--file", self.file)["answer"]["via"], "manager")
+        q = self.mgr("show", key)["questions"][-1]
+        self.assertEqual(q["received_by"], "t2@2")
+        self.assertEqual(self.mgr("receive", qid)["received_at"], q["received_at"])
+        self.assertEqual(self.mgr(*args, rc=1)["cause"], "answered")
+        self.mgr(*args, "--answered")
+        q = self.mgr("show", key)["questions"][-1]
+        self.assertTrue(q["closed"])
+        self.assertEqual(q["answer"]["quote"], "original")
+        self.assertEqual(self.mgr("receive", qid, rc=1)["cause"], "closed")
+        self.assertEqual(self.collect()["event"], "none")
+
+    def test_answers_only(self):
+        key = self.accepted()
+        qid = self.open_pr(key)
+        proc = self.waiting("t2", "--answers")
+        TestReviewFixes.await_condition(self, lambda: portfolio.load(self.lease, {}).get("at"))
+        self.assertNotEqual(self.project()["state"], "ready")
+        self.assertEqual(self.assign(rc=1)["cause"], "not_ready")
+        put(self.file, dict(text="yes", quote="yes"))
+        self.answer(qid, "user")
+        out, err = proc.communicate(timeout=12)
+        self.assertEqual(json.loads(out)["event"], "answer", err)
+        self.mgr("receive", qid)
+        self.ready()
+        new = self.assign()["id"]
+        self.guards.pop("t2").close()
+        self.lease.unlink()
+        self.assertEqual(self.mgr("wait", "--answers", "--collect")["event"], "none")
+        self.assertEqual(self.mgr("show", new)["state"], "sent")
+        self.assertEqual(self.collect()["id"], new)
+
+    def test_busy_answer_after_transfer(self):
+        key = self.accepted()
+        qid = self.open_pr(key)
+        self.plain("t3", labels=self.term("t2")["labels"], status=dict(app="codex", state="done"))
+        put(self.record, dict(manager_ref="t3@3"))
+        self.ready("t3")
+        other = self.assign()["id"]
+        self.assertEqual(self.receive("t3")["id"], other)
+        self.mgr("update", other, "--state", "accepted", "--task", "other", me="t3")
+        labels = dict(self.term("t3")["labels"], **{"mgr.kind": "persona"})
+        self.plain("t4", labels=labels, status=dict(app="codex", state="working"))
+        put(self.file, dict(text="private", quote="original"))
+        self.answer(qid, "user")
+        self.assertFalse(self.project()["wake_allowed"])
+        self.assertEqual(self.mgr("wait", "--answers", "--wake", me="t3")["event"], "answer")
+        self.assertIn("wait --collect --answers", self.calls("codex")[-1][-1])
+        self.assertEqual(self.mgr("wait", "--answers", "--collect", me="t3")["question_id"], qid)
+        path = self.state / "directives" / (key + ".json")
+        item = read(path)
+        self.assertFalse(any(c["kind"] == "answer_waiting" for c in self.invoke("watch", "--collect")["changes"]))
+        item["questions"][-1]["answer"]["at"] = portfolio.stamp(time.time()-301)
+        put(path, item)
+        for option, count in (("--wake", 1), ("--collect", 1), ("--collect", 0)):
+            changes = self.invoke("watch", option)["changes"]
+            self.assertEqual([c["to"] for c in changes if c["kind"] == "answer_waiting"], [qid]*count)
+        self.assertEqual(self.mgr("receive", qid, me="t3")["received_by"], "t3@3")
+        self.assertEqual(self.mgr("show", other, me="t3")["state"], "accepted")
+
+    def test_codex_persona_wait_and_remote_wake(self):
+        key = self.accepted()
+        qid = self.open_pr(key)
+        labels = dict(self.term("t2")["labels"], **{"mgr.kind": "persona"})
+        self.plain("t3", labels=labels, status=dict(app="codex", state="working"))
+        self.edit("t2", status=dict(app="codex", state="done"))
+        self.put(queue_target="t2", events=["done"])
+        self.project()
+        put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time()-121)))
+        self.assertFalse(self.project()["wake_allowed"])
+        self.cli = TOOLS / "mgr-hc"
+        with fixtures.Commands.paused(self, "hc wait", "wait", "t3@3", "--wake", me="t2") as proc:
+            put(self.file, dict(text="secret", quote="original"))
+            self.answer(qid, "user")
+            self.assertTrue(self.project()["wake_allowed"])
+            self.invoke("read", "a")
+            self.invoke("pause")
+            wake = ("wake", "a", "--turn", "1")
+            self.assertEqual(self.invoke(*wake, rc=1)["cause"], "paused")
+            self.invoke("resume")
+            self.assertEqual(self.invoke(*wake)["result"], "started")
+            self.assertEqual(self.collect()["question_id"], qid)
+            self.assertIsNone(proc.poll())
+            (self.home / "release").touch()
+            out, err = proc.communicate(timeout=10)
+            self.assertEqual(json.loads(out)["result"], "stopped", err)
+        messages = [call[-1] for call in self.calls("codex", "queue")]
+        self.assertEqual(len(messages), 2)
+        self.assertIn("directive list", messages[0])
+        self.assertIn("mgr-hc read t3@3", messages[1])
+        self.assertNotIn("secret", str(messages))
+        self.assertNotIn("original", str(messages))
+        def screen():
+            return fixtures.Commands.invoke(self, "read", "t3@3", raw=True, me="t2")
+        self.assertEqual(json.loads(screen().splitlines()[-1]), dict(answers_waiting=[qid]))
+        self.mgr("receive", qid)
+        original = screen()
+        (self.state / "directives" / "broken.json").write_text("{")
+        self.assertEqual(screen(), original)
+
     def test_reopened_before_answer(self):
         key = self.accepted()
         qid = self.open_pr(key)
@@ -2297,6 +2522,10 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertEqual(self.mgr("wait", "--wake")["pr_state"], "closed")
         offline = self.home / "no-gh"
         offline.touch()
+        self.assertEqual(self.collect()["event"], "none")
+        held = self.collect()
+        self.assertEqual((held["event"], held["reason"], held["question_id"]), ("recheck", "answer_held", qid))
+        self.assertEqual(self.mgr("receive", qid, rc=1)["cause"], "answer_held")
         self.assertEqual(self.collect()["event"], "none")
         offline.unlink()
         put(self.home / "pr.json", dict(state="OPEN", headRefOid=self.git(self.root, "rev-parse", "HEAD")))
@@ -2537,6 +2766,112 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertFalse((self.state / "current.json").exists())
 
 
+class TestUnasked(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from types import SimpleNamespace
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(terms, "STATE", Path(stack.enter_context(tempfile.TemporaryDirectory()))))
+        self.clock = stack.enter_context(patch.object(portfolio.time, "time"))
+        self.space = SimpleNamespace(sid="sample")
+        self.manager = dict(address="t1", created_ms=1, turn=1, status=dict(app="codex", state="idle"))
+        self.worker = dict(address="t2", created_ms=2, labels={"mgr.kind": "persona"}, turn=1,
+                           status=dict(state="done"))
+        self.item = dict(id="work", state="received", questions=[], history=[])
+
+    def observe(self, second, *, excluded=False, members=None, items=None):
+        self.clock.return_value = second
+        tracker = terms.Unasked(self.space)
+        tracker.observe(items or [self.item], self.manager, [self.worker] if members is None else members,
+                        excluded, 1)
+        return tracker
+
+    def test_thresholds_and_restarts(self):
+        self.assertIsNone(self.observe(0).summary())
+        self.assertIsNone(self.observe(59).summary())
+        first = self.observe(60)
+        self.assertEqual(first.summary(), dict(id="work", since=portfolio.stamp(0)))
+        def local(tracker):
+            return tracker.manager_event("t1@1", wake=False, collect=False)
+        self.assertEqual(local(first)["event"], "unasked")
+        self.assertIsNone(self.observe(119).supervisor_event("a", consume=True))
+        self.assertEqual(self.observe(120).supervisor_event("a", consume=True)["to"], "work")
+        self.assertIsNone(self.observe(211).summary())
+        self.assertIsNone(local(self.observe(271)))
+        self.assertIsNone(self.observe(331).supervisor_event("a", consume=True))
+        self.worker["turn"] += 1
+        self.assertIsNone(self.observe(332).summary())
+        self.assertEqual(local(self.observe(392))["id"], "work")
+
+    def test_exclusions_and_gap(self):
+        self.observe(0)
+        self.assertIsNone(self.observe(91).summary())
+        self.assertIsNone(self.observe(151, excluded=True).summary())
+        self.assertIsNone(self.observe(211).summary())
+        for state in ("working", "blocked", "error", None):
+            self.worker["status"]["state"] = state
+            self.assertIsNone(self.observe(271).summary())
+        self.worker["status"]["state"] = "done"
+        self.assertIsNone(self.observe(272).summary())
+        self.observe(300).interrupt()
+        self.assertIsNone(self.observe(340).summary())
+        for msg in ("1 shell still running", "2 shells still running", "busy", "1 shell still running.",
+                    "1 shell still running\n", None):
+            for app in ("codex", "claude-code"):
+                self.manager["status"] = dict(state="working", app=app, msg=msg)
+                self.assertEqual(terms.finished_reply(self.manager),
+                                 app == "claude-code" and msg in ("1 shell still running", "2 shells still running"))
+        self.manager["status"] = dict(state="done")
+        pr = dict(self.item, state="pr", id="other")
+        self.assertIsNone(self.observe(400, items=[pr]).summary())
+        for answer in (None, {"text": "reply"}):
+            self.observe(400)
+            pr["questions"] = [dict(answer=answer)]
+            self.assertIsNone(self.observe(460, items=[self.item, pr]).summary())
+
+    def test_handoff_and_answers_lease(self):
+        def sample(second, offered=False):
+            self.clock.return_value = second
+            return terms.Observation(self.space, [self.item], 1, (self.manager, offered, [self.worker]))
+        with patch.object(terms, "waiter_alive", return_value=True):
+            sample(0)
+            self.assertIsNone(sample(60, offered=True).unasked.summary())
+            self.assertIsNone(sample(61).unasked.summary())
+            put(terms.receiver(self.space), dict(ref="t1@1", at=portfolio.stamp(), answers=True))
+            self.assertIsNone(sample(121).unasked.summary())
+            put(terms.receiver(self.space), dict(ref="t1@1", at=portfolio.stamp(), answers=False))
+            self.assertIsNone(sample(122).unasked.summary())
+            self.assertEqual(sample(182).unasked.stage, 1)
+            put(terms.receiver(self.space), dict(ref="t1@1", at=portfolio.stamp(), answers=False))
+            second = sample(242)
+            self.assertEqual(second.unasked.stage, 2)
+            self.assertFalse(second.can_wake)
+            self.manager["turn"] += 1
+            self.assertIsNone(sample(243).unasked.summary())
+
+    def test_queue_retry(self):
+        self.observe(0)
+        tracker = self.observe(60)
+        self.assertTrue(tracker.manager_event("t1@1", wake=True, collect=False))
+        tracker.cancel_queue()
+        self.assertTrue(self.observe(61).manager_event("t1@1", wake=True, collect=False))
+        self.assertIsNone(self.observe(62).manager_event("t1@1", wake=True, collect=False))
+        self.manager["status"]["state"] = "working"
+        self.assertTrue(self.observe(63).manager_event("t1@1", wake=False, collect=True))
+        self.assertIsNone(self.observe(64).manager_event("t1@1", wake=False, collect=True))
+
+    def test_saved_event_invalidation(self):
+        for change in ("ask", "update"):
+            self.observe(0)
+            self.assertTrue(self.observe(60).manager_event("t1@1", wake=True, collect=False))
+            if change == "ask":
+                self.item["questions"].append(dict(answer=None, closed=True))
+            else:
+                self.item["state"] = "accepted"
+            self.assertIsNone(self.observe(61).manager_event("t1@1", wake=False, collect=True))
+
+
 class TestRecheckOrder(unittest.TestCase):
     def setUp(self):
         from types import SimpleNamespace
@@ -2585,6 +2920,37 @@ class TestRecheckOrder(unittest.TestCase):
         self.assertIsNone(read(live, None))
         self.assertEqual(read(live, None)["reason"], "unknown")
         self.assertIsNone(self.q["answer"])
+
+    def test_receipt_alert_threshold(self):
+        from types import SimpleNamespace
+        self.start()
+        self.item.update(state="accepted", project="a")
+        self.inbox.items = [self.item]
+        self.inbox.portfolio = SimpleNamespace(policy=dict(answer_wait_minutes=5))
+        self.q.update(answer=dict(at=portfolio.stamp()), delivered=True)
+        self.clock.return_value = 300
+        self.assertFalse(list(sup.answer_alerts(self.inbox, consume=True)))  # legacy delivery
+        self.q["received_at"] = None
+        self.clock.return_value = 299
+        self.assertFalse(list(sup.answer_alerts(self.inbox, consume=True)))
+        self.clock.return_value = 300
+        expected = [{"project": "a", "kind": "answer_waiting", "from": None, "to": self.q["id"]}]
+        self.assertEqual(list(sup.answer_alerts(self.inbox, consume=False)), expected)
+        self.assertEqual(list(sup.answer_alerts(self.inbox, consume=True)), expected)
+        self.assertFalse(list(sup.answer_alerts(self.inbox, consume=True)))
+
+    def test_withdraw_before_receipt(self):
+        from types import SimpleNamespace
+        self.start()
+        self.q.update(answer=dict(quote="original"), received_at=None)
+        other = dict(self.q, id="other", answer=None)
+        self.item["questions"].append(other)
+        sup.directives.maintain(self.item, self.q, SimpleNamespace(op="withdraw", reason="changed"))
+        self.assertEqual(self.item["state"], "question")
+        self.assertEqual(sup.directives.pending(self.item), [other])
+        self.assertFalse(sup.directives.outstanding([self.item]))
+        self.assertEqual(self.q["answer"]["quote"], "original")
+        self.assertIsNone(self.poll())
 
     def test_legacy_closed_answer(self):
         for state, delivered in product(("open", "sha_changed"), (False, True)):
@@ -2865,6 +3231,8 @@ class TestCliCombinations(Sandbox):
                 put(self.file, dict(CHOICE, text="chosen"))
                 self.answer(question, me=supervisor)
                 self.assertEqual(receive()["event"], "answer")
+                self.assertEqual(self.mgr("receive", question)["question_id"], question)
+                self.mgr("withdraw", question, "--answered", "--reason", "changed")
                 self.mgr("update", key, "--state", "done", "--note", "result", "--decisions", "[]")
                 if replacement == "codex":
                     self.invoke("watch", "--wake", me=supervisor)
@@ -3158,7 +3526,7 @@ class TestWaitGuard(unittest.TestCase):
             stack.enter_context(patch.object(sup.directives, "records", return_value=[]))
             clock = stack.enter_context(patch.object(self.wake.time, "time"))
             space = SimpleNamespace(me="t1@1", sid="a", root="project", authorize=lambda: {})
-            project = SimpleNamespace(projects={"a": {"root": space.root}}, policy={}, error=None)
+            project = SimpleNamespace(projects={"a": {"root": space.root}}, policy=dict(unasked_minutes=5), error=None)
             stack.enter_context(patch.object(sup.directives, "save"))
             for state in ("merged", "closed"):
                 item = dict(id="item", root=space.root, project="a", state="pr",
@@ -3174,7 +3542,7 @@ class TestWaitGuard(unittest.TestCase):
                 for second in (100, 159, 160):
                     clock.return_value = second
                     checks = {sup.directives.pr_version(item): state} if second == 100 else {}
-                    result = sup.manager_command(args, space, "token", project, (True, False, checks, {}))
+                    result = sup.manager_command(args, space, "token", project, (True, [], checks, {}))
                     if second < 160:
                         self.assertIsNone(result)
                 self.assertEqual(result["pr_state"], state)

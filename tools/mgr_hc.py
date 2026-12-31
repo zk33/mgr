@@ -773,7 +773,7 @@ def adopt():
         raise Failure("rejected", 1, cause="not_plain")
     if not inside(me.get("pid")):
         raise Failure("rejected", 1, cause="outside")
-    return space.adopt(me)
+    return with_answers(space.adopt(me), space)
 
 
 def startup(preview):
@@ -968,11 +968,46 @@ def dispatch(args, space):
         p = execute("hc", "read", t["address"], *flags)
         if p.returncode:
             raise Failure()
+        hint = {}
+        add_answers(hint, space)
         sys.stdout.buffer.write(p.stdout)
+        if hint:
+            if p.stdout and not p.stdout.endswith(b"\n"):
+                print()
+            print(json.dumps(hint))
         return 0, None
 
 
 ERRORS = (Failure, OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError)
+
+
+def add_answers(output, space):
+    # Hints are a best-effort read of atomically replaced files. Never wait
+    # on the supervisor lock or change a command's success on a bad record.
+    try:
+        if not space or not (BASE / "supervisor/directives").is_dir():
+            return
+        import mgr_directives as directives
+        space.authorize()
+        items = (d for d in directives.records() if d["root"] == space.root)
+        ids = [q["id"] for q in directives.outstanding(items)]
+        if not all(re.fullmatch(r"D-\d{8}-\d+-Q\d+", key) for key in ids):
+            return
+    except (ImportError, RecursionError, *ERRORS):
+        return
+    if ids:
+        if isinstance(output, list):  # sync returns one row per terminal
+            for row in output:
+                row["answers_waiting"] = ids
+        else:
+            output["answers_waiting"] = ids
+
+
+def with_answers(result, space):
+    rc, output = result
+    if output is not None:
+        add_answers(output, space)
+    return rc, output
 
 
 def main(argv):
@@ -996,17 +1031,17 @@ def main(argv):
                 space = Space.current()
                 result = mgr_wake.wait_for_target(args, space, waiter)
             waiter.confirm()
-            return result
+            return with_answers(result, space)
         space = Space.current()
-        return dispatch(args, space)
+        return with_answers(dispatch(args, space), space)
     except TerminalGone:
         return 1, dict(result="terminal_gone", cause="terminal_gone")
     except ERRORS as e:
         failure = e if isinstance(e, Failure) else Failure(message=str(e))
         if argv[:1] == ["wait"] and not remaining():
-            return 1, dict(result="timeout")
+            return with_answers((1, dict(result="timeout")), space)
         if argv[:1] == ["send"] and failure.rc == 3 and not isinstance(e, DeliveryUnknown):
-            return 1, dict(result="not_sent", cause="check_failed")
+            return with_answers((1, dict(result="not_sent", cause="check_failed")), space)
         if argv[:1] == ["handoff"]:
             info = dict(state="unknown", manager_ref=None, old_ref=None, successor_ref=None,
                         successor_name=None, you_are_manager=None)
@@ -1018,4 +1053,4 @@ def main(argv):
             failure.data.update(info)
             if argv[:2] == ["handoff", "start"]:
                 failure.data["tab_named"] = unnamed_tab()
-        return failure.rc, failure.data
+        return with_answers((failure.rc, failure.data), space)

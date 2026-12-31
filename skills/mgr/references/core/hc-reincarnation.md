@@ -4,7 +4,7 @@
 
 **作業主体は主体記録の `manager_ref` である**。受領が確定するまで主体は旧のままだが、申し出中は双方ともタスクの作業を止める。受領後は後継が作業する。どちらも、迷ったら `mgr-hc handoff status` で確かめる。確かめられなければ、双方とも作業を進めずユーザーへ報告する。
 
-1. [統括役の受付対象](manager.md#統括役からの依頼)なら旧は先に `mgr-hc directive stop` で停止を確認し、進行中の依頼 ID（質問中・PR 待ちを含む）も引き継ぐ。受付中でも Codex は `done` と表示されるため、表示で停止を判断しない。旧が `tasks/HANDOFF.md` を書く。[通常の引き継ぎ](manager.md#引き継ぎ) の内容と、転生を伴うことと受領後の旧端末の扱い（普通のタブはユーザーに任せる）に加え、旧の名前と ref、引き継ぐ goal、全ペルソナの一覧を含める。一覧の項目は、名前、ref、`chat.md` の依頼 ID、送達の状態（未送信 / 待機中 / 送達不明 / 回収済み）、`turn_before`。
+1. [統括役の受付対象](manager.md#統括役からの依頼)なら旧は `--answers` を含め先に `mgr-hc directive stop` で停止を確認し、進行中の依頼 ID（質問中・PR 待ちを含む）と受け取り済みで未実行の回答の質問 ID も引き継ぐ。受付中でも Codex は `done` と表示されるため、表示で停止を判断しない。旧が `tasks/HANDOFF.md` を書く。[通常の引き継ぎ](manager.md#引き継ぎ) の内容と、転生を伴うことと受領後の旧端末の扱い（普通のタブはユーザーに任せる）に加え、旧の名前と ref、引き継ぐ goal、全ペルソナの一覧を含める。一覧の項目は、名前、ref、`chat.md` の依頼 ID、送達の状態（未送信 / 待機中 / 送達不明 / 回収済み）、`turn_before`。
    旧の ref は `mgr-hc handoff status` の `manager_ref`、名前は `mgr-hc sync` の同じ ref から得る。前回の試行と区別できるよう、起動前の `successor_ref` も控える。
 2. 旧が後継を起動する。後継は旧と同じ space に1タブで開き、上下分割はしない。
    - `mgr-hc handoff start --cwd <旧の cwd> -- claude <モデル引数> '/mgr 引き継いで作業開始。転生を伴う'`
@@ -29,7 +29,7 @@
    2. [背景の待機](hc.md#背景の待機) に従い `mgr-hc handoff wait` を1つ走らせ、時間制限なしで決着を待つ。待つ間は、ペルソナの待機が戻っても回収や送信をせず、別の依頼を受けたら、引き継ぎの完了か取り消しが先に要ると答える。
    3. `wait` が戻ったら、手順4の分岐に従う（rc=3 や途中で切れた場合に `status` を見るのも同じ）。待機中断後の `status` でまだ `offered` なら、通知は繰り返さず `wait` をやり直す。`wait` が `cause` を付けて `offered` のまま戻るのは、新たに `blocked` / `error` になったときなので、1から繰り返す。
    4. ユーザーが取り消しを選んだら `mgr-hc handoff cancel` を実行し、手順4と同じく中断や rc=3 では `mgr-hc handoff status` で確かめる。`you_are_manager` が true で `cancelled` と確かめてから作業を再開する。先に受領されていれば `you_are_manager` が false になるので、引き継ぎ成立として扱う。
-5. 受領確定後、後継は [directive list と受付](manager.md#統括役からの依頼) の手順で `tasks/HANDOFF.md` の依頼 ID と照合して引き継ぐ。Codex の後継はこの `directive list` で自分の会話 ID を記録し、旧の ID を使わない。受付と担当の待機は後継自身の CLI で [背景の待機](hc.md#背景の待機) に従う。`待機中` は `mgr-hc wait <ref> --after <turn_before>` を張る。既に停止していればすぐ戻る。`送達不明` には何もせずユーザーへ報告する。`未送信` は [送信と回収](hc.md#送信と回収) の手順で送る。`回収済み` は待たない。
+5. 受領確定後、後継は [directive list と受付](manager.md#統括役からの依頼) の手順で `tasks/HANDOFF.md` の依頼 ID と照合して引き継ぐ。Codex の後継はこの `directive list` で自分の会話 ID を記録し、旧の ID を使わない。引き継ぎにない回答も含め、別の作業や待機の前に[未受領の回答と `carry_over`](hc.md#回答の受け取り)を処理する。受付と担当の待機は後継自身の CLI で [背景の待機](hc.md#背景の待機) に従う。`待機中` は `mgr-hc wait <ref> --after <turn_before>` を張る。既に停止していればすぐ戻る。`送達不明` には何もせずユーザーへ報告する。`未送信` は [送信と回収](hc.md#送信と回収) の手順で送る。`回収済み` は待たない。
 
 ## 旧 manager の終了
 
