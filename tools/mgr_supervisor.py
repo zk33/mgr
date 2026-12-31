@@ -30,6 +30,8 @@ def arguments(argv, manager):
     mode.add_argument("--wake", action="store_true")
     mode.add_argument("--collect", action="store_true")
     if manager:
+        wait.add_argument("--answers", action="store_true")
+        commands.add_parser("receive").add_argument("id")
         for name in ("list", "stop"):
             commands.add_parser(name)
         commands.add_parser("show").add_argument("id")
@@ -41,6 +43,7 @@ def arguments(argv, manager):
         ask.add_argument("--due")
         withdraw = commands.add_parser("withdraw")
         withdraw.add_argument("id")
+        withdraw.add_argument("--answered", action="store_true")
         withdraw.add_argument("--reason", required=True)
         commands.add_parser("keep").add_argument("id")
         ask.add_argument("--file", type=Path, required=True)
@@ -156,12 +159,18 @@ def observe_all(watch, *, waiter=None, collect=False):
                     revision(portfolio.root, MAIN) != portfolio.latest):
                 continue
             inbox = directives.Inbox(portfolio)
-            data = status(portfolio, inbox, samples, count, rates)
+            trackers = {}
+            data = status(portfolio, inbox, samples, count, rates, trackers)
             if data is None:
                 continue
             if watch:
                 terminals.authorize()
                 data["changes"] = changes(data, consume=not waiter)
+                data["changes"].extend(answer_alerts(inbox, consume=not waiter))
+                for key, tracker in trackers.items():
+                    event = tracker.supervisor_event(key, consume=not waiter)
+                    if event:
+                        data["changes"].append(event)
                 if not data["changes"]:
                     if not collect:
                         return None
@@ -175,7 +184,21 @@ def observe_all(watch, *, waiter=None, collect=False):
         return data
 
 
-def status(portfolio, inbox, samples, count, rates):
+def answer_alerts(inbox, *, consume):
+    threshold = inbox.portfolio.policy["answer_wait_minutes"] * 60
+    for item in inbox.items:
+        for q in directives.outstanding([item]):
+            if not q.get("waiting_notified") and age(q["answer"]["at"]) >= threshold:
+                if consume:
+                    q["waiting_notified"] = stamp()
+                    directives.save(item)
+                change = {"project": item["project"], "kind": "answer_waiting", "from": None, "to": q["id"]}
+                if directives.held(item):
+                    change["held"] = True
+                yield change
+
+
+def status(portfolio, inbox, samples, count, rates, trackers):
     projects = []
     for key, project in portfolio.projects.items():
         root = project["root"]
@@ -188,8 +211,11 @@ def status(portfolio, inbox, samples, count, rates):
             with space.space_lock():
                 if marker != version(space.path):
                     return None
-                require(sample is not None, "unknown")
-                obs = terminals.Observation(space, items, sample)
+                if sample is None:
+                    terminals.Unasked(space).interrupt(unknown=True)
+                    require(False, "unknown")
+                obs = terminals.Observation(space, items, portfolio.policy["unasked_minutes"], sample)
+                trackers[key] = obs.unasked
             state, since, manager, working = obs.state, obs.data["since"], obs.reference, obs.working
             app = wakeup.cli(obs.manager)
             can_wake, wake_failed = obs.can_wake, obs.wake_failed
@@ -202,6 +228,9 @@ def status(portfolio, inbox, samples, count, rates):
                              task_counts=task_counts(root), goal=goal, goal_hash=goal_hash,
                              goal_fetched_at=fetch.get("at"), goal_error=fetch.get("error"),
                              closing=key in portfolio.closing,
+                             unasked=trackers[key].summary() if key in trackers else None,
+                             answers_waiting=[q["id"] for q in directives.outstanding(items)],
+                             answers_held=[q["id"] for q in directives.outstanding(filter(directives.held, items))],
                              directives=[directives.summary(d) for d in items],
                              questions=[q for d in items for q in directives.pending(d)]))
     report = directives.report(inbox.items, portfolio.policy["report_hours"])
@@ -234,7 +263,8 @@ def acknowledge(item, question=None):
     if item["state"] == "cancelled" and project.get("state") == "in_progress":
         # Cancellation may expose the same waiting receiver again.
         space = hc.Space(*hc.identity(item["root"]))
-        if terminals.fresh(load(terminals.receiver(space)), item["receiver_ref"]):
+        lease = load(terminals.receiver(space))
+        if terminals.fresh(lease, item["receiver_ref"]) and not lease.get("answers"):
             project["state"] = "ready"
     if question:
         if question["answer"]:
@@ -408,7 +438,7 @@ def locked_command(args):
             return q
         require(args.by == "user" or item["project"] not in portfolio.closing, "closing")
         require(args.by == "user" or not PAUSE.exists(), "paused")
-        reply = directives.answer(item, q, args, portfolio.policy, False)
+        reply = directives.answer(item, q, args, portfolio.policy)
         acknowledge(item, q)
         return reply
     if op in ("report", "note"):
@@ -422,7 +452,7 @@ def locked_command(args):
     space = hc.Space(*hc.identity(p["root"], require_git=True))
     items = inbox.for_root(space.root)
     with space.space_lock():
-        obs = terminals.Observation(space, items)
+        obs = terminals.Observation(space, items, portfolio.policy["unasked_minutes"])
         if op == "read":
             return obs.read()
         if op == "wake":
@@ -502,29 +532,53 @@ def manager_command(args, space, token, portfolio, observations):
     items = inbox.for_root(space.root)
     if args.op == "list":
         return dict(enrolled=True, closing=key in portfolio.closing,
-                    directives=[dict(directives.summary(d), pr_state=d.get("pr_state"), questions=d["questions"])
+                    directives=[dict(directives.summary(d), pr_state=d.get("pr_state"), questions=d["questions"],
+                                     carry_over=directives.carry_over(d, space.me))
                                 for d in items if d["state"] in directives.OPEN])
     if args.op == "wait":
-        available, busy, pr_states, readings = observations
+        available, members, pr_states, readings = observations
+        busy = members is None or any(hc.status(t) in ("blocked", "error") or
+                                      (t["labels"]["mgr.kind"] == "persona" and hc.status(t) == "working")
+                                      for t in members)
         offered = (data.get("handoff") or {}).get("state") == "offered"
         if pr_states and not args.collect:
             lease["polled"] = stamp()
             write(path, lease)
-        result = inbox.poll(items, space, not offered and not busy,
-                            available and not PAUSE.exists(), pr_states, consume=not args.wake, readings=readings)
+        tracker = terminals.Unasked(space)
+        manager = next((t for t in members or [] if hc.ref(t) == space.me), None)
+        tracker.observe(items, manager, members, offered or args.answers, portfolio.policy["unasked_minutes"])
+        # A queued turn collects exactly once. Preserve other events for the
+        # next wait even when this poll observes a new PR outcome.
+        reserved = args.collect and not args.answers and not offered and tracker.queued_for(space.me)
+        result = inbox.poll(items, space, not args.answers and not offered and not busy,
+                            available and not PAUSE.exists(), pr_states,
+                            consume=not args.wake and not reserved, readings=readings)
+        if reserved:
+            return tracker.manager_event(space.me, wake=False, collect=True)
+        if args.waiter and args.waiter.delay():
+            return None
+        if not result and not args.answers and not offered:
+            result = tracker.manager_event(space.me, wake=args.wake, collect=args.collect)
         if args.collect and not result:
             return dict(event="none")
         if args.waiter and result:
-            if args.waiter.delay():
-                return None
             args.waiter.notify = True if result["event"] == "unattended" else unattended
-            args.waiter.send("mgr-hc directive wait --collect を実行してください。")
+            try:
+                args.waiter.send(collect_instruction(args))
+            except wakeup.Retry:
+                # No message left the process. Let the next poll reserve it again.
+                if result["event"] == "unasked":
+                    tracker.cancel_queue()
+                raise
         return result
-    if args.op in ("answer", "withdraw", "keep"):
-        item, q = directives.question(items, args.id)
+    if args.op in ("answer", "withdraw", "keep", "receive"):
+        answered = args.op == "receive" or (args.op == "withdraw" and args.answered)
+        item, q = directives.question(items, args.id, answered=answered)
+        if args.op == "receive":
+            return directives.receive(item, q, space.me)
         if args.op != "answer":
             return directives.maintain(item, q, args)
-        return directives.answer(item, q, args, portfolio.policy, True)
+        return directives.answer(item, q, args, portfolio.policy, space.me)
     item = find(items, args.id)
     if args.op == "show":
         return dict(item, verified=terminals.verified(item["supervisor_ref"]))
@@ -612,6 +666,7 @@ def register_wait(args):
 
 def manager_session(args, pending):
     space = hc.Space.current(with_title=False)
+    args.space = space
     me = terminals.live(space.me)
     require(me and (args.waiter or hc.inside(me.get("pid"))), "not_manager")
     if args.waiter:
@@ -651,7 +706,7 @@ def manager_session(args, pending):
                     if args.collect:
                         args.pending = pending
                     else:
-                        write(path, dict(token=token, ref=space.me, pid=os.getpid(), at=None))
+                        write(path, dict(token=token, ref=space.me, pid=os.getpid(), at=None, answers=args.answers))
                         pending.unlink()
                 break
             except wakeup.Retry:
@@ -690,6 +745,11 @@ def wait_error(exc):
     return exc if isinstance(exc, hc.Failure) else hc.Failure(cause=type(exc).__name__)
 
 
+def collect_instruction(args):
+    mode = " --answers" if args.answers else ""
+    return f"mgr-hc directive wait --collect{mode} を実行してください。"
+
+
 def receiver_wait(args, space, token, release):
     waiter = args.waiter
     failure = None
@@ -713,7 +773,7 @@ def receiver_wait(args, space, token, release):
                 if manager != space.me or lease.get("token") != token or lease.get("stop"):
                     return stopped()
                 if not waiter.delay():
-                    waiter.send("mgr-hc directive wait --collect を実行してください。", failed=True)
+                    waiter.send(collect_instruction(args), failed=True)
                     release()
                     return failure
             time.sleep(1)
@@ -770,6 +830,8 @@ def prepare_manager(op, space, token, collect=False):
                 if not lease.get("stop"):
                     stop_marker(space).unlink(missing_ok=True)
                 terminals.wait_started(space)
+                if lease.get("answers"):
+                    terminals.Unasked(space).interrupt()
                 lease["at"] = stamp()
                 write(path, lease)
             if lease.get("stop"):
@@ -784,14 +846,14 @@ def prepare_manager(op, space, token, collect=False):
         available = False
     readings = prompt_readings(space)
     try:
-        busy = any(hc.status(t) in ("blocked", "error") or
-                   (t["labels"]["mgr.kind"] == "persona" and hc.status(t) == "working")
-                   for t in space.members())
+        members = space.members()
     except hc.ERRORS:
         if not readings:
+            with state_lock():
+                terminals.Unasked(space).interrupt(unknown=True)
             raise
-        busy = True
-    return portfolio, (available, busy, states, readings)
+        members = None
+    return portfolio, (available, members, states, readings)
 
 
 def confirm_stop(space, lease, pids):
@@ -909,6 +971,7 @@ def watch_wait(args):
 
 def cli(argv, manager=False):
     os.umask(0o077)
+    args = None
     try:
         args = arguments(argv, manager)
         if manager:
@@ -921,6 +984,8 @@ def cli(argv, manager=False):
                 if result is not None:
                     break
                 time.sleep(20)
+        if manager:
+            hc.add_answers(result, getattr(args, "space", None))
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except hc.TerminalGone:
@@ -929,5 +994,7 @@ def cli(argv, manager=False):
     except hc.ERRORS as e:
         failure = e if isinstance(e, hc.Failure) else hc.Failure(cause=type(e).__name__)
         failure.data.setdefault("cause", failure.data["result"])
+        if manager:
+            hc.add_answers(failure.data, getattr(args, "space", None))
         print(json.dumps(failure.data, ensure_ascii=False))
         return failure.rc

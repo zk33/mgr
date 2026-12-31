@@ -56,9 +56,10 @@ mgr が起動した端末では、1つの名前を、hc の端末名、タブの
 
 ## 対応依頼と通知
 
+- 統括役の依頼なら、確認画面を含め[登録してから](manager.md#登録してから尋ねる)タブを案内する。
 - 対応依頼: 冒頭に、どの space のどのタブか、何が起きているか、何をしてほしいかを書き、名前に役割の日本語を添える。
   例: 「`mgr/main` の `rv3-herdr-core` タブ（レビュー担当、Codex）が、更新の選択画面で止まっています。タブを開いて選んでください。」
-  引き継ぎ後の旧 manager は `sync` を使えないため、[転生時の案内](hc-reincarnation.md) だけを行う。作業主体はタブを案内する直前に `mgr-hc sync` を実行し、`tab_named` が true なら結果の `space` と `tab` で案内し、false なら先にアプリを開くよう頼む。null なら実際の machine 名、名前、address と開き方を伝える。この Mac の端末なら Herdr を開くか `hc attach t7`、別の machine なら Herdr の該当 machine のタブか `hc attach <machine>/t7` を案内する（`<machine>` は実際の machine 名、t7 は対象の address に置換）。この会話で答えれば足りる場合は「ここで答えてください」と書く。複数あれば1件ずつ名前から始める。
+  引き継ぎ後の旧 manager は `sync` を使えないため、[転生時の案内](hc-reincarnation.md) だけを行う。作業主体はタブを案内する直前に `mgr-hc sync` を実行し、`tab_named` が true なら結果の `space` と `tab` で案内し、false なら先にアプリを開くよう頼む。null なら実際の machine 名、名前、address と開き方を伝える。この Mac の端末なら Herdr を開くか `hc attach t7`、別の machine なら Herdr の該当 machine のタブか `hc attach <machine>/t7` を案内する（`<machine>` は実際の machine 名、t7 は対象の address に置換）。直接頼まれた仕事でこの会話で答えれば足りる場合は「ここで答えてください」と書く。複数あれば1件ずつ名前から始める。
 - 通知文: `<名前>: <してほしいこと>`。例: `mgr-notify --type confirmation --message "rv3-herdr-core: 更新画面の選択が必要"`。特定のペルソナに関わらない通知は作業名で始める。
 
 ## モデル起動
@@ -70,7 +71,7 @@ mgr が起動した端末では、1つの名前を、hc の端末名、タブの
 | `concreteModel` | `--model <値>`  | `-m <値>`                            | `--model <値>`  |
 | `effort`        | `--effort <値>` | `-c 'model_reasoning_effort="<値>"'` | `--effort <値>` |
 
-`agy` は起動前に `agy models` の一覧に `<concreteModel>-<effort>` があることを確認し、起動後は画面冒頭のモデル名と effort を照合する。`idle` でもモデル名がまだ出ていなければ、数秒待って `mgr-hc read <ref>` で読み直す。一覧にない、表示が違う、または確認できない場合は送信せずユーザーに知らせる。信頼画面で止まったら、その担当のタブをユーザーに案内し、そこで判断してもらう。代理応答や `--settings` による信頼の指定はしない。
+`agy` は起動前に `agy models` の一覧に `<concreteModel>-<effort>` があることを確認し、起動後は画面冒頭のモデル名と effort を照合する。`idle` でもモデル名がまだ出ていなければ、数秒待って `mgr-hc read <ref>` で読み直す。一覧にない、表示が違う、または確認できない場合は送信せずユーザーに知らせる。信頼画面で止まったら、[対応依頼](#対応依頼と通知)に従いその担当のタブをユーザーに案内し、そこで判断してもらう。代理応答や `--settings` による信頼の指定はしない。
 
 Codex のペルソナと後継 manager では、更新の選択画面で起動が止まるのを防ぐため、起動ごとに `-c check_for_update_on_startup=false` を付ける。永続設定は変えない。0.180.0 の[設定定義](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/config.schema.json)と[更新判定](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/updates.rs#L150-L158)に基づく。公式の無効化推奨は更新を集中管理する場合に限られ、実 CLI での抑止は未検証。時間切れなら選択を代行せずユーザーへ報告する。
 
@@ -86,15 +87,18 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 ## 背景の待機
 
-待機する manager 自身の CLI で選ぶ。Claude は下表の待機をそのままバックグラウンドで実行し、戻ったら処理する。Codex は各コマンドの末尾に `--wake` を付けてバックグラウンドで実行し、必要な待機を揃えてターンを終える。`[mgr-wake]` では該当行の回収だけを行い、その結果で処理を続ける。
+待機する manager 自身の CLI で選ぶ。Claude は下表の待機をそのままバックグラウンドで実行し、戻ったら処理する。Codex は各コマンドの末尾に `--wake` を付けてバックグラウンドで実行し、必要な待機を揃えてターンを終える。待機からの `[mgr-wake]` では該当行の回収だけを行い、その結果で処理を続ける。
 
 | 待機 | Codex の回収 |
 | --- | --- |
-| `mgr-hc directive wait` | `mgr-hc directive wait --collect` を1回実行する。失敗なら原因をユーザーに伝え、解消まで受付を張り直さない。成功なら [通知の扱い](manager.md#通知とユーザー入力の分離) と下記の受付手順に従う |
+| `mgr-hc directive wait`（通常。確認画面・回答待ちも含む） | `mgr-hc directive wait --collect` |
+| `mgr-hc directive wait --answers`（直接の仕事かその質問が残り、未完了の依頼もあるときだけ） | `mgr-hc directive wait --collect --answers` |
 | `mgr-hc wait <ref> --after <turn_before>` | `mgr-hc read <ref>` が失敗したら `chat.md` の依頼と成果物を照合し、完了とせずユーザーに報告する。同じ担当の待機は張り直さない。成功して担当がまだ作業中なら同じ `turn_before` で張り直し、それ以外は下記の送信後の回収へ |
 | `mgr-hc handoff wait` | `mgr-hc handoff status` で [転生](hc-reincarnation.md) の手順4へ |
 
-別のターンが始まっても生きている待機を重ねない。`already_waiting` は正常。上表の回収前に中断して担当の待機がなくなったら、`chat.md` の ref と `turn_before` で未回収の待機だけを張り直す。受付の再開前には [manager の手順](manager.md#統括役からの依頼) で記録を照合する。
+Codex の受付は、該当する行の回収を1回実行する。失敗なら原因をユーザーに伝え、解消まで受付を張り直さない。成功なら[通知の扱い](manager.md#通知とユーザー入力の分離)と下記の受付手順に従う。
+
+別のターンが始まっても生きている待機を重ねない。`already_waiting` は正常。統括役から `mgr-hc directive list` を促す定型文が届いたら、`--collect` はせず、[受付手順](#統括役との受付と回答)で依頼を確認する。上表の回収前に中断して担当の待機がなくなったら、`chat.md` の ref と `turn_before` で未回収の待機だけを張り直す。受付の再開前には [manager の手順](manager.md#統括役からの依頼) で記録を照合する。
 
 ## 送信と回収
 
@@ -132,21 +136,43 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 [対象の manager](manager.md#統括役からの依頼) 本人だけが自分の root で使う。以下のコマンドには `mgr-hc directive` を付ける。`list` の `directives` と `show <ID>` で状態を復元する。本人確認が取れなければ進めない。
 
-- `wait` は [背景の待機](#背景の待機) に従い1つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`pr`、`closed`、`recheck` は `show <ID>` で照合して処理する。PR 報告・完了確認を含め、manager が通知するのは `unattended` のときだけ。質問が開いていて未回答・未通知と確認して直接知らせる。通知は重複させない。`stop` による `stopped` では受領処理をしない。
+- `wait` は [背景の待機](#背景の待機) に従い1つ。`wait --answers` は新しい依頼を受けず、`ready` にせずに回答・PR の結果・質問に関する通知を待つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`pr`、`closed`、`recheck` は `show <ID>` で照合して処理する。`unattended` は[登録後の通知](manager.md#登録してから尋ねる)に従う。`stop` による `stopped` では受領処理をしない。
+- `event: unasked`（通常の受付で既定5分後、同じ停止につき1回、`id` は依頼 ID、`question_id` は `null`）や統括役からの定型の確認は回答でも承認でもない。`list` と `show <ID>` で依頼を確認し、ユーザーの答えや操作を待っているなら[未登録の分を登録する](manager.md#登録してから尋ねる)。それ以外は作業を続けるか、CI など待っているものを確認して受付を張り直す。Codex の `wait --collect` は保存済みの有効な `unasked` を別件の PR 通知より先に返す。PR 通知は次の受付で扱う。
 - `stop` が `stop_timeout`（終了コード3）なら受付は未停止として扱い、直接の作業も転生も始めない。通信中の `wait` は通信後に抜ける。バックグラウンドの `wait` の終了を確かめてから `stop` を再実行し、`stopped` を確認する。
 - `update <ID> --state accepted --task <タスク名>` か、受領を断るなら `declined --note <理由>`。以後は失敗時に `failed --note <理由> --decisions <JSON>`、完了時に `done --note <結果1行と証拠の場所> --decisions <JSON>`。対応する issue があれば accepted・pr・done・failed の更新に `--issue <URL>` を付ける。
-- ユーザーのマージ待ちは `update <ID> --state pr --pr <URL> --sha <head SHA> --decisions <JSON>` でマージ確認も置く。`ask --scene merge_approval` と、旧形式の `question` にある同場面への回答は `use_pr` で拒否される。旧質問があれば `withdraw` で取り下げ、検査済みの版を上記の更新で登録する。本番 deploy が伴えば明記する。`github_only: true` なら「マージして」と言われても回答登録やマージをせず、ユーザーに GitHub でのマージを案内する。manager が合格後そのままマージする場合は pr にしない。
+- `done`・`failed` への更新や `pr` から `accepted` への変更が `cause: answers_waiting` で拒否されたら、`question_ids` の各回答を[照合・記録して受け取る](#回答の受け取り)。実行前に前提が変わった場合は[回答後の取り下げ](#質問の見直し)もできる。保留中は解消を待つ。未受領分を解消してから更新し直し、閉じた PR や差し替え前の版への承認は使わない。
+
+### 質問の登録と回答のコマンド
+
+[登録してから尋ねる](manager.md#登録してから尋ねる)手順で使う。以下も `mgr-hc directive` を付ける。
+
+- `received` なら[起票と記録](manager.md#統括役からの依頼)を済ませ、`update <ID> --state accepted --task <タスク名>` の後に登録する。受けるかどうかが問題なら尋ねずに `update <ID> --state declined --note <理由>`。
+- `accepted` と `question` ではそのまま `ask` を使う。回答・取り下げ・自動終了で未回答の質問がすべてなくなるまで `question` のまま。最後の1件がなくなると `accepted` に戻る。
+- `pr` のマージ確認は登録済み。別の質問は `update <ID> --state accepted --task <タスク名>` で戻してから登録する。別の依頼が進行中で戻せない間は尋ねない。
+- ユーザーのマージ待ちは `update <ID> --state pr --pr <URL> --sha <head SHA> --decisions <JSON>` でマージ確認も置き、`questions` の該当する `id` を確認する。`ask --scene merge_approval` と、旧形式の `question` にある同場面への回答は `use_pr` で拒否される。旧質問があれば `withdraw` で取り下げ、検査済みの版を上記の更新で登録する。本番 deploy が伴えば明記する。`github_only: true` なら「マージして」と言われても回答登録やマージをせず、ユーザーに GitHub でのマージを案内する。manager が合格後そのままマージする場合は pr にしない。
 - pr・done・failed は `--decisions` 必須。B の判断を JSON 配列（各件に `what`、`why`、`impact`、`revert`）かそのファイルのパスで渡す。判断がなければ `--decisions '[]'` を明示する。`cause: invalid` で `missing` があれば、列挙された不足項目をすべて補って再実行する。
-- マージ確認以外は[場面の表](autonomy.md#自動での判断)に従い `ask <ID> --scene <キー> --file <質問>` に背景・選択肢・推奨を書く。操作承認は1件に絞り版や SHA まで指定する（`must_stop` は `--target` 必須）。`cli_prompt` は確認画面のある全端末について1台ごとに `--terminal <ref>` を付ける。期限があれば `--due <時差付きの ISO 8601 日時>` を付ける。質問と回答による状態変更はツールに任せ、`wait` で待つ。
-- `cli_prompt` と `github_only` を除き、このタブでの明確な返答は `answer <質問ID> --file <JSON>` に `text` と `quote`（本人の原文）を入れて記録する。先着の回答だけを採り、競合時はこのタブの本人の指示を優先する。中継は回答者・質問・対象を照合し、範囲外、曖昧、対象変更なら進めず聞き直す。
+- マージ確認以外は[場面の表](autonomy.md#自動での判断)に従い `ask <ID> --scene <キー> --file <質問>` で登録し、`question_id` を確認する。判断には背景・選択肢・推奨を書く。操作の頼みも同じコマンドで、本文の1行目は「作業: 〜してください」とする。操作承認は1件に絞り版や SHA まで指定する（`must_stop` は `--target` 必須）。`cli_prompt` は確認画面のある全端末について1台ごとに `--terminal <ref>` を付ける。期限があれば `--due <時差付きの ISO 8601 日時>` を付ける。質問と回答による状態変更はツールに任せ、[今の作業に応じた受付](manager.md#統括役からの依頼)で待つ。
+- `cli_prompt` と `github_only` を除き、このタブでの明確な返答は `answer <質問ID> --file <JSON>` に `text` と `quote`（本人の原文）を入れて記録する。この場合は記録と同時に受け取り済みになる。複数の返答がまとまっていても質問ごとに記録し、先着の回答を上書きしない。
+
+### 回答の受け取り
+
+以下も `mgr-hc directive` を付ける。`wait` や `--collect` が `answer` を返しただけでは受け取りにならない。中断後や `answers_waiting` が出たとき（引数なしの `mgr-hc` も含む）は `list` で質問 ID を依頼に対応付ける。
+
+1. `show <依頼ID>` の `verified: true` を確認し、回答者、入口（`answer.via`）、質問、対象、版を照合する。質問に `closed` があれば実行しない。`pr_notice: unverified_close` なら[保留中の回答](#質問の見直し)として通知を待つ。
+2. 該当タスクの `chat.md` に回答者、回答の原文、対象、次の扱い（実行待ち、再確認など）を残す。
+3. 未受領（`received_at: null` または旧記録で未配送）なら現在の manager が `receive <質問ID>` で受け取りを記録し、`received_at` と `received_by` を確認する。再実行しても受け取りは重複せず、依頼の状態は変わらない。
+
+受け取りと実行は分ける。範囲外、曖昧、対象変更なら進めず聞き直す。`list` で依頼に `carry_over: true` があれば、前任が対象付きの承認を受け取った後に manager の `update` が成功していない。別の質問の登録・回答・取り下げ・自動終了では実行待ちは終わらない。旧記録で `received_at` がなく `delivered: true` なら受け取り不明。どちらも履歴・タスク記録・実際の PR 等と照合し、未実行と確かめた操作だけを続ける。実行直前に再び `show` で質問に `closed` がないことを確かめ、マージ直前には PR の URL、head SHA、状態も照合する。
 
 ### 質問の見直し
 
 以下も `mgr-hc directive` を付ける。
 
-- 自分の依頼で未回答の質問が不要になったら `withdraw <質問ID> --reason <理由>` で取り下げる。依頼が `question` なら `accepted` に戻り、`pr` なら `pr` のまま。回答と取り下げは先に保存された方だけが有効。閉じた質問への回答は `closed` で拒否される。履歴を残し、閉じた理由を `chat.md` に記録する。
+- 自分の依頼で未回答の質問が不要になったら `withdraw <質問ID> --reason <理由>` で取り下げる。依頼が `pr` なら `pr` のまま。回答と取り下げが競合したら先に成立した方を確認する。閉じた質問への回答は `closed` で拒否される。履歴を残し、閉じた理由を `chat.md` に記録する。
+- 回答後も、実行前に前提が変わったら操作を止め、`withdraw <質問ID> --answered --reason <理由>` で原文を残して取り下げる。PR のマージ後も、依頼を `accepted` に戻した後の別の承認は取り下げられる。受け取り後に manager の `update` が成功した場合など、`transition` で拒否されたら履歴と実行結果を確認する。取り下げの理由と成否を `chat.md` に残し、成否によらず古い承認では実行しない。このタブの本人の指示が回答と食い違えば本人を優先し、実行前なら同様に取り下げ、まだ答えが要るなら[登録してから尋ねる](manager.md#登録してから尋ねる)。実行後なら結果と指示との違いを知らせる。
 - `pr`・`done`・`failed` への更新が `question_open` で拒否されたら、`questions` の各質問を確認する。まだ必要なら回答を待ち、不要なら `hint` に従って取り下げてから更新し直す。
-- `question_id` のある `recheck` は、通常の `wait` または `wait --collect` で受信してから `reasons` をすべて確認する。`--wake` だけでは未受信で、受信前の `keep` は `not_delivered` で拒否される。質問がまだ必要なら `keep <質問ID>`、不要なら `withdraw`。時間の経過や状態不明だけで閉じない。回答済み・終了済みの質問は通知が止まり、`keep` できない。
+- `recheck` の `reason: answer_held` は、PR の close の再照会に連続で失敗し、`question_id` の回答を保留中という知らせ。保留が続けば転生後の後継にも1回届く。`receive` が `answer_held` で拒否された場合も同様に扱う。`keep` は使わず、`answers_waiting` にあっても保留中は受け取りも実行もせず、受付を維持して下記の PR の通知を待つ。統括役から再開を促されたら、止まっている受付を[今の作業に応じて再開する](manager.md#統括役からの依頼)。
+- それ以外で `question_id` のある `recheck` は、`wait` または `wait --collect`（いずれも `--answers` を含む）で受信してから `reasons` をすべて確認する。`--wake` だけでは未受信で、受信前の `keep` は `not_delivered` で拒否される。質問がまだ必要なら `keep <質問ID>`、不要なら `withdraw`。時間の経過や状態不明だけで閉じない。回答済み・終了済みの質問は通知が止まり、`keep` できない。
   - 3つの理由は独立し、前の通知に未対応でも新しい理由を知らせる。受信までに重なった理由は1件の通知の `reasons` にまとめ、`reason` には `due`、`age`、`unknown` の順で最初に該当するものを返す。
   - `due` は同じ期限につき1回。別の理由で `keep` しても未通知の期限は残る。`age` は登録または直近の `keep` から24時間で1回。次の `keep` からまた24時間を数える。
   - `unknown` は判定不能が続く間に1回。未照会は復旧に数えない。`keep` の有無や時期にかかわらず、復旧を確認した後に再発すれば再び知らせる。
@@ -155,6 +181,6 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
   - 同じ端末で読み取りに2回続けて失敗すると `unknown` を知らせる。未照会は失敗回数に含めず、読み取り成功で回数をリセットする。初回の失敗でも画面終了の判定に使う同一状態の連続は途切れる。ref の不一致は初回から判定不能とする。
 - PR の照会でマージ・未マージの close・head SHA の変更が分かると、未回答のマージ確認は閉じる。PR の照会失敗は連続2回で `unknown` を知らせる。回答は初回の失敗から `pr_unknown` で拒否されるので、状態が確認できるまで進めない。
   - `pr`（`pr_state: merged` または `closed`）は[報告と終了](autonomy.md#報告と終了)に従う。別の質問を置く前に `update <ID> --state accepted --task <タスク名>` に戻す。
-  - 未マージの close を再照会で確認できない間は、その通知と同じ依頼の未配送の回答を保留する。close が確定した場合も再開した場合も、その通知が回答より先に届く。後から届く `answer` や `show <ID>` の質問に `pr_closed_at` があれば、未マージで閉じる前の回答として扱う。旧記録に close の事実だけが残り時刻が不明なら、`pr_closed_time_unknown: true` が同じ意味を持つ。
+  - 未マージの close を再照会で確認できない間は、その通知と同じ依頼の未受領の回答を保留する。close が確定した場合も再開した場合も、その通知が回答より先に届く。後から届く `answer` や `show <ID>` の質問に `pr_closed_at` があれば、未マージで閉じる前の回答として扱う。旧記録に close の事実だけが残り時刻が不明なら、`pr_closed_time_unknown: true` が同じ意味を持つ。
   - 未マージで閉じても依頼が `pr` の間は監視が続く。再び開くたびに `recheck`（`reason: reopened`、`question_id: null`）が1回届く。`keep` は使わず、`show <ID>` と GitHub を照合する。同じ SHA でも旧質問には答えず、旧承認も使わない。マージ確認が必要なら `accepted` に戻し、現 head の検査後に `pr` に登録し直す。
   - SHA が変わったら（`closed` の `reason: sha_changed` を含む）、旧承認は使わない。`accepted` に戻し、新しい SHA の検査後にその SHA で `pr` に更新して聞き直す。別の依頼が進行中で戻せなければ、それを終えてから `show <ID>` と実際の PR を照合して再開する。

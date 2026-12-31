@@ -3,5 +3,7 @@
   "report_hours": 24,
   "expire_minutes": 10,
   "unattended_minutes": 10,
+  "answer_wait_minutes": 5,
+  "unasked_minutes": 5,
   "pr_poll_minutes": 10
 }
