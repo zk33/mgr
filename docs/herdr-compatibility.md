@@ -72,11 +72,7 @@ Codex は、背景の待機コマンドが終わっても次のターンを始�
 
 ### 統括役の自動交代が依存する契約
 
-Claude Code の[統括役の交代](supervisor.md#統括役の交代)は、Claude Code が `statusLine` のコマンドに渡す値で会話の長さを測る。Claude Code 2.1.358、hc 0.1.23 で確認した。
-
-- 標準入力の JSON の `context_window.used_percentage` を使う。自動圧縮が始まる大きさに対する割合で、最初の応答の前は `null` になる。
-- `statusLine` のコマンドが環境変数 `HC_TERMINAL_ID` を読めることを前提に、統括役の端末の値だけを記録する。
-- どちらかが変わるかなくなると、長さが分からず、自動の交代はエラーを出さずに始まらなくなる。応答を1回終えた統括役のタブで `mgr-sup status` を実行し、`handoff.used_percent` が数値なら読めている。`null` なら読めていない。ユーザーが頼む交代には影響しない。
+[統括役の交代](supervisor.md#統括役の交代)は、Claude Code が `statusLine` のコマンドに渡す JSON の `context_window.used_percentage` と、環境変数 `HC_TERMINAL_ID` で会話の長さを測る（Claude Code 2.1.358、hc 0.1.23 で確認）。読めなくなると、自動の交代はエラーを出さずに始まらなくなる。統括役が1回応答した後、`mgr-sup status` の `handoff.used_percent` が数値なら読めている。
 
 ### 更新手順
 

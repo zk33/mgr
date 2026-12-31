@@ -12,7 +12,6 @@ import tempfile
 import time
 
 import mgr_hc as hc
-import mgr_inbox as cards
 import mgr_llm as llm
 import mgr_wake as wake
 from mgr_usage import context_percent
@@ -27,12 +26,12 @@ WAKE = ("統括役からの確認です。回答でも承認でもありませ�
         "作者の答えか操作を待っているなら mgr-hc directive ask で登録してください。それ以外は作業か受付を再開してください。")
 
 
-def live(reference, *, reused_is_absent=False):
+def live(reference, *, reused_is_absent=False, timeout=40):
     if not reference:
         return None
     require(hc.REF.fullmatch(reference), "identity")
     try:
-        t = hc.get(reference.split("@")[0])
+        t = hc.get(reference.split("@")[0], timeout=timeout)
     except hc.Failure as e:
         if e.data.get("cause") == "not_found":
             return None
@@ -187,7 +186,6 @@ def register(root, me, registry, *, accepting=False):
         registry.pop("handoff_attempt", None)
     refs = registry.get("refs", [])
     require(isinstance(refs, list) and all(hc.REF.fullmatch(r) for r in refs), "bad_record")
-    refs = refs.copy()
     for registered in (registry.get("ref"), ref):
         if registered and registered not in refs:
             require(hc.REF.fullmatch(registered), "bad_record")
@@ -198,6 +196,7 @@ def register(root, me, registry, *, accepting=False):
     if accepting:
         require(not expired(registry["handoff"]), "timeout")
         registry["handoff"]["state"] = "accepted"
+        registry.pop("handoff_attempt", None)
     registry.update(ref=ref, refs=refs)
     write(CURRENT, registry)
     try:
@@ -215,25 +214,26 @@ def launch(root, cli="claude"):
         if actual not in ("unknown", cli):
             result["hint"] = "統括役を替えるには今のタブを閉じてください"
         return result
-    return launch_tab(root, cli, supervisor_name())
+    return launch_tab(hc.Space(*hc.identity(root)), cli)
 
 
-def supervisor_name(*, successor=False):
+def launch_tab(space, cli, old=None):
+    name = "mgr-supervisor"
     names = {t.get("name") for t in hc.listing()}
-    if not successor and "mgr-supervisor" not in names:
-        return "mgr-supervisor"
-    generations = [int(m[1]) for name in names
-                   if (m := re.fullmatch(r"mgr-supervisor-g([0-9]+)", name or ""))]
-    return f"mgr-supervisor-g{max([1, *generations]) + 1}"
-
-
-def launch_tab(root, cli, name, place=None, prompt=""):
-    _, sid, _ = hc.identity(root)
-    result = hc.request("hc", "run", "--bg", "--no-parent", "--cwd", root, "--json",
-                        "--name", name, "--label", "herdr.space=" + (place or sid),
-                        "--label", "herdr.tab=" + sid + "." + name, "--",
-                        *llm.command("mgr-supervisor", cli, prompt=prompt))
-    return dict(result, cli=cli)
+    if old or name in names:
+        generations = [int(m[1]) for n in names if (m := re.fullmatch(r"mgr-supervisor-g([0-9]+)", n or ""))]
+        name += f"-g{max([1, *generations]) + 1}"
+    place = (old and old["labels"].get("herdr.space")) or space.sid
+    prompt = "mgr-supervisor 引き継いで開始" if old else "mgr-supervisor"
+    result = hc.request("hc", "run", "--bg", "--no-parent", "--cwd", space.root, "--json",
+                        "--name", name, "--label", "herdr.space=" + place,
+                        "--label", "herdr.tab=" + space.sid + "." + name, "--", *llm.command(prompt, cli))
+    if not old:
+        return dict(result, cli=cli)
+    require(hc.LOCAL_ADDRESS.fullmatch(result["address"]), "identity")
+    t = hc.get(result["address"])
+    require(t["name"] == name and hc.ref(t) != hc.ref(old), "identity")
+    return t
 
 
 def handoff_status():
@@ -243,31 +243,16 @@ def handoff_status():
     state = offer.get("state")
     used = context_percent(ref)
     due = None if used is None else used >= HANDOFF_PERCENT
-    if (ref and registry.get("handoff_attempt") == ref
-            or state in ("rejected", "cancelled") and offer["old_ref"] == ref):
+    if ref and registry.get("handoff_attempt") == ref:
         due = False
     return dict(due=due, used_percent=used, state=state, reason=offer.get("reason"))
 
 
-def tab_location(offer):
-    address = offer["successor_ref"].split("@")[0]
-    fallback = f"hc の端末 {address}"
-    try:
-        shown = hc.Space.shown(timeout=2)
-        if address in shown:
-            space, tab = shown[address]
-            if space.get("name") and tab.get("name"):
-                return cards.location(shown, address, fallback)
-        return fallback
-    except hc.ERRORS:
-        return fallback
-
-
-def name_tab(t, deadline):
-    end = min(deadline, time.monotonic() + hc.UI)
+def name_tab(space, t):
+    end = time.monotonic() + min(hc.UI, hc.remaining())
     try:
         while time.monotonic() < end:
-            pair = hc.Space.shown(timeout=max(.01, end - time.monotonic())).get(t["address"])
+            pair = space.shown(timeout=max(.01, end - time.monotonic())).get(t["address"])
             if pair:
                 tab = pair[1]
                 if tab["id"] == t["labels"]["herdr.tab"] and tab["name"] != t["name"]:
@@ -283,7 +268,7 @@ def handoff_result(registry, ref, *, failed=False):
     fields = ("state", "old_ref", "successor_ref", "successor_name", "reason", "at")
     result = {key: offer.get(key) for key in fields}
     result.update(you_are_supervisor=registry.get("ref") == ref,
-                  location=tab_location(offer) if offer else None)
+                  location="hc の端末 " + offer["successor_ref"].split("@")[0] if offer else None)
     if failed:
         raise hc.Failure("rejected", 1, cause=result["state"], **result)
     return result
@@ -296,67 +281,55 @@ def offer_handoff(root, path):
     require(body.strip())
     registry = registry_snapshot(locked=True)
     # A stopped launch can leave a live tab even before hc returns its address.
-    write(CURRENT, dict(registry, handoff_attempt=hc.ref(me)))
-    registry.pop("handoff_attempt", None)
-    name = supervisor_name(successor=True)
-    run = launch_tab(root, "claude", name, me["labels"].get("herdr.space"), "引き継いで開始")
-    require(hc.LOCAL_ADDRESS.fullmatch(run["address"]), "identity")
-    t = hc.get(run["address"])
-    require(t["name"] == name and hc.ref(t) != hc.ref(me), "identity")
+    registry["handoff_attempt"] = hc.ref(me)
+    write(CURRENT, registry)
+    space = hc.Space(*hc.identity(root))
+    t = launch_tab(space, "claude", me)
     offer = dict(state="offered", old_ref=hc.ref(me), successor_ref=hc.ref(t),
-                 successor_name=name, reason=None, at=stamp(), deadline=hc.DEADLINE)
+                 successor_name=t["name"], reason=None, at=stamp(), deadline=hc.DEADLINE)
     # Bind the body to this offer even if interrupted between the two replacements.
     write(HANDOFF, dict(at=offer["at"], body=body))
     write(CURRENT, dict(registry, handoff=offer))
-    return lambda: wait_handoff(offer, t)
+    return lambda: wait_handoff(offer, space, t)
 
 
-def wait_handoff(offer, t):
-    deadline = offer["deadline"]
-    name_tab(t, deadline)
-    blocked = since = None
-    reason = None
+def wait_handoff(offer, space, t):
+    name_tab(space, t)
+    blocked = since = reason = None
     while True:
         try:
             with state_lock():
                 registry = registry_snapshot(locked=True)
                 latest = registry.get("handoff") or {}
-                require(latest.get("successor_ref") == offer["successor_ref"], "changed")
-                if latest["state"] == "offered" and reason:
+                if latest == offer and reason:
                     latest.update(state="cancelled", reason=reason)
                     write(CURRENT, registry)
         except hc.Failure as exc:
             if exc.data["result"] != "timeout":
                 raise
-            # A busy lock cannot extend the offer. Its next holder persists expiry.
+            # The deadline also applies while another process holds the lock.
             registry = registry_snapshot()
             latest = registry.get("handoff") or {}
-            require(latest.get("successor_ref") == offer["successor_ref"], "changed")
+        require(latest.get("successor_ref") == offer["successor_ref"], "changed")
         if latest["state"] != "offered":
-            break
+            return handoff_result(registry, offer["old_ref"], failed=latest["state"] != "accepted")
         try:
-            successor = hc.get(t["address"], timeout=max(.01, min(3, deadline - time.monotonic())))
-            if hc.ref(successor) != offer["successor_ref"] or successor["state"] == "finished":
+            successor = live(offer["successor_ref"], reused_is_absent=True, timeout=3)
+            if not successor:
                 reason = "exited"
                 continue
             status = hc.status(successor)
-        except hc.ERRORS as exc:
-            if isinstance(exc, hc.Failure) and exc.data.get("cause") == "not_found":
-                reason = "exited"
-                continue
+        except hc.ERRORS:
             status = None
-        if status not in ("blocked", "error"):
-            blocked = None
-        elif status != blocked:
+        if status != blocked:
             blocked, since = status, time.monotonic()
-        elif time.monotonic() - since >= 5:
+        elif status in ("blocked", "error") and time.monotonic() - since >= 5:
             reason = status
             continue
-        time.sleep(max(0, min(.4, deadline - time.monotonic())))
-    return handoff_result(registry, offer["old_ref"], failed=latest["state"] != "accepted")
+        time.sleep(min(.4, hc.remaining()))
 
 
-def handoff(args, root):
+def handoff(args, root=None):
     action = args.action
     if action == "start":
         return offer_handoff(root, args.file)
@@ -459,8 +432,7 @@ def finished_reply(manager):
 class Unasked:
     """One observation clock shared by wait, watch and status under the state lock."""
 
-    def __init__(self, space, *, readonly=False):
-        self.readonly = readonly
+    def __init__(self, space):
         self.path = STATE / "unasked" / (space.sid + ".json")
         self.data = load(self.path, {})
         self.stage = 0
@@ -472,8 +444,7 @@ class Unasked:
         if any(key in self.data for key in fields):
             for key in fields:
                 self.data.pop(key, None)
-            if not self.readonly:
-                write(self.path, self.data)
+            write(self.path, self.data)
         self.stage = 0
 
     def observe(self, items, manager, members, excluded, minutes):
@@ -481,14 +452,12 @@ class Unasked:
         active = next((d for d in items if d["state"] in ("received", "accepted")), None)
         if not active or any(pending(d) for d in items if d["state"] in OPEN) or outstanding(items):
             if self.data:
-                if not self.readonly:
-                    self.path.unlink(missing_ok=True)
+                self.path.unlink(missing_ok=True)
                 self.data = {}
             return
         key = [active["id"], active["state"], len(active["questions"]), len(active["history"])]
         if self.data and self.data["key"] != key:
-            if not self.readonly:
-                self.path.unlink(missing_ok=True)
+            self.path.unlink(missing_ok=True)
             self.data = {}
         if not manager or members is None:
             self.interrupt(unknown=members is None)
@@ -513,8 +482,7 @@ class Unasked:
         elif not 0 <= age(self.data.get("last")) <= 90:
             self.data["since"] = now
         self.data.update(last=now, turn=manager.get("turn"))
-        if not self.readonly:
-            write(self.path, self.data)
+        write(self.path, self.data)
         elapsed = age(self.data["since"])
         self.stage = int(elapsed >= minutes * 60) + int(elapsed >= minutes * 120)
 

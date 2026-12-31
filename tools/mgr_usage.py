@@ -13,27 +13,16 @@ CLAUDE = STATE / "claude-usage.json"
 CONTEXT = STATE / "context.json"
 
 
-def record_context(data):
-    address = os.getenv("HC_TERMINAL_ID")
-    ref = load(STATE / "current.json", {}).get("ref")
-    if ref and address == ref.split("@")[0]:
-        used = (data.get("context_window") or {}).get("used_percentage")
-        write(CONTEXT, dict(ref=ref, at=stamp(), used_percentage=used))
-
-
 def context_percent(ref):
     try:
         sample = load(CONTEXT, {})
-        if not ref or not hc.REF.fullmatch(ref) or sample.get("ref") != ref:
-            return None
-        if datetime.fromisoformat(sample["at"]).timestamp() * 1000 < int(ref.split("@")[1]):
-            return None
-        used = sample.get("used_percentage")
-        if type(used) in (float, int) and 0 <= used < float("inf"):
-            return used
+        if ref and sample.get("ref") == ref:
+            used = sample.get("used_percentage")
+            at = datetime.fromisoformat(sample["at"]).timestamp() * 1000
+            if at >= int(ref.partition("@")[2]) and type(used) in (float, int) and 0 <= used < float("inf"):
+                return used
     except hc.ERRORS:
         pass
-    return None
 
 
 def windows(limits, observed):
@@ -90,7 +79,10 @@ if __name__ == "__main__":
     with hc.file_lock(STATE / "usage.lock"):
         write(CLAUDE, dict(limits=rates, observed=stamp()))
         try:
-            record_context(data)
+            ref = load(STATE / "current.json", {}).get("ref")
+            if ref and os.getenv("HC_TERMINAL_ID") == ref.split("@")[0]:
+                used = (data.get("context_window") or {}).get("used_percentage")
+                write(CONTEXT, dict(ref=ref, at=stamp(), used_percentage=used))
         except hc.ERRORS:
             pass
     print(" ".join(f"{w['minutes']}m {w['used_percent']}%" for w in windows(rates, stamp())["windows"]))
