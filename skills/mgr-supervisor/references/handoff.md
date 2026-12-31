@@ -23,30 +23,36 @@
 
 ### 旧の決着
 
-`handoff start` が中断したら次の操作の前に `handoff cancel` を実行する。`start`・`cancel` は終了コードが1でも `state` を読む。起動失敗（`name_taken` など hc の拒否理由が `cause` に出て申し出は作られない）、`changed`（待っていた申し出が別のものに替わった）、`not_owner`・`no_handoff` などで `state` がなければ `handoff status` で登録を確認する。別の申し出を取り消さない。`old_ref`・`successor_ref`・`at` で今回の申し出を特定し、以前の交代の結果を使わない。
+`handoff start` が中断したら次の操作の前に `handoff cancel` を実行する。`start`・`cancel` は終了コードが1でも `state` を読む。起動失敗や `changed`（待っていた申し出が別のものに替わった）、`not_owner`・`no_handoff` などで `state` がなければ `handoff status` で登録を確認する。`old_ref`・`successor_ref`・`at` で今回の申し出を特定し、以前の結果を使ったり別の申し出を取り消したりしない。
 
-- `accepted` なら直ちに[交代後の旧](#交代後の旧)へ。`cancel` が `cause: accepted` で拒否された場合も同じ。
-- `state: rejected` なら `reason` の不足を直して1回だけ申し出直す。`reason: bad_record` なら先に `handoff status` で自分が主のまま同じ申し出が拒否済みと確認し、本文を書き直す。再び拒否されたら理由を1行で知らせる。
-- `state: cancelled` なら `reason` を見る。`blocked`・`error`（確認画面・エラーが5秒以上）・`timeout`（540秒以内に受領なし）なら理由と後継のタブを1行で知らせる。`exited`（後継の終了）・`cancel`（取り消し）でも旧が続ける。
+今回の申し出が `accepted` なら直ちに[交代後の旧](#交代後の旧)へ。`cancel` が `cause: accepted` で拒否された場合も同じ。
 
-申し出が成立しなかった場合も含め、旧が続けるのは申し出中でなく `you_are_supervisor: true` と確認できたときだけ。`handoff status` が `not_supervisor` なら止まる。続ける場合は[進行](../SKILL.md#進行)の手順1から再開し、待機を張り直す。失敗後は上記の不足の修正を除き自動で繰り返さない。本人に改めて頼まれたら交代できる。
+旧が続けるのは申し出中でなく `you_are_supervisor: true` と確認できたときだけ。`handoff status` が `not_supervisor` なら止まる。続ける場合は[進行](../SKILL.md#進行)の手順1で記録と照合し、**申し出直す前、待機を張り直す前に、待っている間に届いた入力の未処理分を扱う**。`start` を中断した入力、終了後にまとめて届いた入力も含む。
+
+- 起動失敗（`name_taken`・`offline` など）や申し出の記録前の中断なら、理由と、後継のタブだけが残る場合があることを知らせる。閉じてよいと表示されたタブだけを案内する。
+- `state: rejected` なら `reason` の不足を直し、最新の内容で1回だけ申し出直す。`reason: bad_record` なら先に `handoff status` で自分が主のまま同じ申し出が拒否済みと確認し、本文を書き直す。再び拒否されたら理由を1行で知らせる。
+- `state: cancelled` なら `reason` を見る。`blocked`・`error`（確認画面・エラーが5秒以上）・`timeout`（`start` 開始から540秒以内に受領なし）なら理由と後継のタブを1行で知らせる。`exited`（後継の終了）・`cancel`（取り消し）でも旧が続ける。
+
+旧が続けるなら待機を張り直す。申し出の記録前の失敗や中断も含め、上記の不足の修正を除き自動で繰り返さない。本人に改めて頼まれたら交代できる。
 
 ### 交代後の旧
 
-`location` を場所、`successor_name` を名前に入れ、最後に次の1行だけを返して終える。
+`location` を場所、`successor_name` を名前に入れ、次の案内を最後の1行として返す。
 
 > 引き継ぎました。以後は<場所>の `<名前>` に話しかけてください。
 
-以後は入力があっても作業・記録・中継・`adopt` をせず、次の1行だけを返す。
+`start` 開始からこの案内までに届いた入力（中断のきっかけや終了後にまとめて届いた分を含む）は処理・記録・中継しない。該当する入力があれば、上の1行の末尾に「待っている間の入力は記録していません。新しいタブに同じ内容を書いてください。」を加える。
+
+案内後も作業・記録・中継・`adopt` をせず、入力には次の1行だけを返す。
 
 > このタブの統括役は交代済みで、今の入力は記録していません。<場所>の `<名前>` に同じ内容を書いてください。
 
 ## 後継
 
-受領・拒否を決めるまでは `handoff show`、`status`、`policy` だけを使う。旧が終了していても申し出は受け取れる。
+受領・拒否を決めるまでは `handoff show`、`status`、`policy` だけを使う。旧が終了していても期限内は受領できる。後継のタブで `handoff show`・`handoff accept`・`handoff reject` が `no_handoff`・`not_successor`・`cancelled`（期限切れを含む）で拒否されたら、作業せず、このタブは閉じてよいと伝えて止まる。
 
 1. `handoff show` の `state` が `offered` なら、`body` に4見出しがそろい、記載の ID・Q 番号が `status` にあり、未送信の依頼ごとに本文と達成条件があるか確かめる。不足なら `handoff reject --reason <不足点>` で本文を含めずに理由を伝えて止まる。`handoff show` が `bad_record` なら本文と申し出の対応を確認できないため受領せず、`handoff reject --reason bad_record` で拒否する。
-2. そろっていれば `handoff accept`。応答だけが失われたら同じ端末で `handoff accept` を再実行できる。`state: accepted` かつ `you_are_supervisor: true` を確認するまで作業しない。`handoff show`・`handoff accept`・`handoff reject` が `cause: cancelled` ならこのタブは閉じてよいと伝えて止まる。
+2. そろっていれば `handoff accept`。応答だけが失われたら同じ端末で `handoff accept` を再実行できる。`state: accepted` かつ `you_are_supervisor: true` を確認するまで作業しない。
 3. 最初に `successor_name` を名前に入れて「引き継ぎました(`<名前>`)。続きを進めます。」と1行で伝える。[進行](../SKILL.md#進行)の手順1から最新の記録を読み、未処理分だけを次のように続けて待機を張る。
 
 - 受領後、ほかの依頼や返答を処理する前に `inbox --json` の `decisions`・`actions` 全件をこのタブに1回示す。各件の Q 番号と題名、判断なら選択肢の記号と文言、旧形式なら本文をそのまま載せる。`number`・`rev` と示した内容を控え、再掲で通知や `escalate` を繰り返さない。以後、このタブで本人が答えたら[本人の返答を中継する](../SKILL.md#本人の返答を中継する)に従う。同じ版への明確な返答は聞き直さず1回だけ登録する。

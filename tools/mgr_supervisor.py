@@ -1099,8 +1099,11 @@ def watch_wait(args):
 def cli(argv, manager=False):
     os.umask(0o077)
     args = None
+    started = time.monotonic()
     try:
         args = arguments(argv, manager)
+        if args.op == "handoff" and args.action == "start":
+            hc.DEADLINE = started + hc.DECISION
         if manager:
             result = run_manager(args)
         elif args.wake:

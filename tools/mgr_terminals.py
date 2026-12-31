@@ -43,6 +43,20 @@ def live(reference, *, reused_is_absent=False):
     return t if t["state"] == "live" else None
 
 
+def expired(offer):
+    return offer.get("state") == "offered" and time.monotonic() >= offer.get("deadline", float("inf"))
+
+
+def registry_snapshot(*, locked=False):
+    registry = load(CURRENT, {})
+    offer = registry.get("handoff") or {}
+    if expired(offer):
+        offer.update(state="cancelled", reason="timeout")
+        if locked:
+            write(CURRENT, registry)
+    return registry
+
+
 def current():
     return load(CURRENT, {}).get("ref")
 
@@ -72,7 +86,7 @@ def caller():
 
 def authorize():
     t = caller()
-    registry = load(CURRENT, {})
+    registry = registry_snapshot()
     require(hc.ref(t) == registry.get("ref") and t["state"] == "live" and not t.get("parent")
             and (hc.MONITOR or hc.inside(t.get("pid"))) and not hc.at_shell(t)
             and (t.get("labels") or {}).get("mgr.kind") == "supervisor", "not_supervisor")
@@ -147,11 +161,11 @@ def configure_usage(root):
 
 def adopt(root):
     me = caller()
-    registry = load(CURRENT, {})
+    registry = registry_snapshot(locked=True)
     offer = registry.get("handoff") or {}
     if offer.get("state") == "offered":
         require(hc.ref(me) not in (offer["old_ref"], offer["successor_ref"]), "offered")
-        require(not any(live(offer[key], reused_is_absent=True)
+        require(not any((t := live(offer[key], reused_is_absent=True)) and not hc.at_shell(t)
                         for key in ("old_ref", "successor_ref")), "offered")
     return register(root, me, registry)
 
@@ -170,8 +184,10 @@ def register(root, me, registry, *, accepting=False):
     if not accepting and registry.get("ref") != ref:
         require(not supervisor(), "exists")
         registry.pop("handoff", None)
+        registry.pop("handoff_attempt", None)
     refs = registry.get("refs", [])
     require(isinstance(refs, list) and all(hc.REF.fullmatch(r) for r in refs), "bad_record")
+    refs = refs.copy()
     for registered in (registry.get("ref"), ref):
         if registered and registered not in refs:
             require(hc.REF.fullmatch(registered), "bad_record")
@@ -179,9 +195,10 @@ def register(root, me, registry, *, accepting=False):
     hc.hc("label", me["address"], "mgr.kind=supervisor")
     checked = caller()
     require(hc.ref(checked) == ref and checked["labels"].get("mgr.kind") == "supervisor", "identity")
-    registry.update(ref=ref, refs=refs)
     if accepting:
+        require(not expired(registry["handoff"]), "timeout")
         registry["handoff"]["state"] = "accepted"
+    registry.update(ref=ref, refs=refs)
     write(CURRENT, registry)
     try:
         usage_settings = configure_usage(root) if app == "claude" else "not_applicable"
@@ -198,7 +215,16 @@ def launch(root, cli="claude"):
         if actual not in ("unknown", cli):
             result["hint"] = "統括役を替えるには今のタブを閉じてください"
         return result
-    return launch_tab(root, cli, "mgr-supervisor")
+    return launch_tab(root, cli, supervisor_name())
+
+
+def supervisor_name(*, successor=False):
+    names = {t.get("name") for t in hc.listing()}
+    if not successor and "mgr-supervisor" not in names:
+        return "mgr-supervisor"
+    generations = [int(m[1]) for name in names
+                   if (m := re.fullmatch(r"mgr-supervisor-g([0-9]+)", name or ""))]
+    return f"mgr-supervisor-g{max([1, *generations]) + 1}"
 
 
 def launch_tab(root, cli, name, place=None, prompt=""):
@@ -211,13 +237,14 @@ def launch_tab(root, cli, name, place=None, prompt=""):
 
 
 def handoff_status():
-    registry = load(CURRENT, {})
+    registry = registry_snapshot()
     ref = registry.get("ref")
     offer = registry.get("handoff") or {}
     state = offer.get("state")
     used = context_percent(ref)
     due = None if used is None else used >= HANDOFF_PERCENT
-    if state in ("rejected", "cancelled") and offer["old_ref"] == ref:
+    if (ref and registry.get("handoff_attempt") == ref
+            or state in ("rejected", "cancelled") and offer["old_ref"] == ref):
         due = False
     return dict(due=due, used_percent=used, state=state, reason=offer.get("reason"))
 
@@ -246,7 +273,7 @@ def name_tab(t, deadline):
                 if tab["id"] == t["labels"]["herdr.tab"] and tab["name"] != t["name"]:
                     hc.app("tab.rename", id=tab["id"], name=t["name"])
                 return
-            time.sleep(.15)
+            time.sleep(min(.15, hc.remaining()))
     except hc.ERRORS:
         pass
 
@@ -267,16 +294,17 @@ def offer_handoff(root, path):
     require(wake.cli(me) == "claude", "unsupported_cli")
     body = path.read_text(encoding="utf-8")
     require(body.strip())
-    registry = load(CURRENT)
-    generations = [int(m[1]) for t in hc.listing()
-                   if (m := re.fullmatch(r"mgr-supervisor-g([0-9]+)", t.get("name") or ""))]
-    name = f"mgr-supervisor-g{max([1, *generations]) + 1}"
+    registry = registry_snapshot(locked=True)
+    # A stopped launch can leave a live tab even before hc returns its address.
+    write(CURRENT, dict(registry, handoff_attempt=hc.ref(me)))
+    registry.pop("handoff_attempt", None)
+    name = supervisor_name(successor=True)
     run = launch_tab(root, "claude", name, me["labels"].get("herdr.space"), "引き継いで開始")
     require(hc.LOCAL_ADDRESS.fullmatch(run["address"]), "identity")
     t = hc.get(run["address"])
     require(t["name"] == name and hc.ref(t) != hc.ref(me), "identity")
     offer = dict(state="offered", old_ref=hc.ref(me), successor_ref=hc.ref(t),
-                 successor_name=name, reason=None, at=stamp())
+                 successor_name=name, reason=None, at=stamp(), deadline=hc.DEADLINE)
     # Bind the body to this offer even if interrupted between the two replacements.
     write(HANDOFF, dict(at=offer["at"], body=body))
     write(CURRENT, dict(registry, handoff=offer))
@@ -284,20 +312,28 @@ def offer_handoff(root, path):
 
 
 def wait_handoff(offer, t):
-    deadline = time.monotonic() + hc.DECISION
+    deadline = offer["deadline"]
     name_tab(t, deadline)
     blocked = since = None
     reason = None
     while True:
-        with state_lock():
-            registry = load(CURRENT)
+        try:
+            with state_lock():
+                registry = registry_snapshot(locked=True)
+                latest = registry.get("handoff") or {}
+                require(latest.get("successor_ref") == offer["successor_ref"], "changed")
+                if latest["state"] == "offered" and reason:
+                    latest.update(state="cancelled", reason=reason)
+                    write(CURRENT, registry)
+        except hc.Failure as exc:
+            if exc.data["result"] != "timeout":
+                raise
+            # A busy lock cannot extend the offer. Its next holder persists expiry.
+            registry = registry_snapshot()
             latest = registry.get("handoff") or {}
             require(latest.get("successor_ref") == offer["successor_ref"], "changed")
-            if latest["state"] == "offered" and (reason or time.monotonic() >= deadline):
-                latest.update(state="cancelled", reason=reason or "timeout")
-                write(CURRENT, registry)
-            if latest["state"] != "offered":
-                break
+        if latest["state"] != "offered":
+            break
         try:
             successor = hc.get(t["address"], timeout=max(.01, min(3, deadline - time.monotonic())))
             if hc.ref(successor) != offer["successor_ref"] or successor["state"] == "finished":
@@ -326,7 +362,7 @@ def handoff(args, root):
         return offer_handoff(root, args.file)
     me = caller()
     ref = hc.ref(me)
-    registry = load(CURRENT, {})
+    registry = registry_snapshot(locked=True)
     offer = registry.get("handoff") or {}
     state = offer.get("state")
     if action != "accept" or state != "offered":
@@ -355,7 +391,13 @@ def handoff(args, root):
         write(CURRENT, registry)
     elif not accepted:
         require(registry["ref"] == offer["old_ref"], "bad_record")
-        register(root, me, registry, accepting=True)
+        hc.DEADLINE = offer.get("deadline", hc.DEADLINE)
+        try:
+            register(root, me, registry, accepting=True)
+        except hc.ERRORS:
+            if not expired(offer):
+                raise
+            return handoff_result(registry_snapshot(locked=True), ref, failed=True)
     return handoff_result(registry, ref)
 
 
