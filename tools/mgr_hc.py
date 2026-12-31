@@ -481,7 +481,8 @@ class Space:
                 save(self.path, dict(manager_ref=self.me, handoff=None))
         return 0, dict(name=me["name"], ref=self.me)
 
-    def shown(self, timeout=40):
+    @staticmethod
+    def shown(timeout=40):
         shown = {}
         for space in app_spaces(timeout):
             if space.get("machine"):

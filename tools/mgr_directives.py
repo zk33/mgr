@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 import mgr_hc as hc
+import mgr_inbox as cards
 from mgr_portfolio import MAIN, STATE, SCENES, FIXED, age, git, load, parse, require, revision, stamp, text, write
 
 FILES = STATE / "directives"
@@ -54,7 +55,9 @@ def fields(obj, names):
 
 def save(item):
     require(re.fullmatch(r"D-\d{8}-\d+", item["id"]))
-    write(FILES / (item["id"] + ".json"), item)
+    questions = [q if "kind" in q else {k: v for k, v in q.items() if k != "number"}
+                 for q in item["questions"]]
+    write(FILES / (item["id"] + ".json"), dict(item, questions=questions))
 
 
 def move(item, state):
@@ -76,28 +79,31 @@ def assign(project, body, condition, goal_hash, supervisor, manager):
     return item
 
 
-def ask(item, scene, body, target, policy, merge=False, github_only=False, terminals=None, due=None):
-    require(merge or scene != "merge_approval", "use_pr")
-    required = ("scene", "body", "target") if scene == "must_stop" or merge else ("scene", "body")
-    fields(dict(scene=scene, body=body, target=target), required)
+def ask(item, scene, card, policy, *, github_only=False, terminals=None):
+    merge = scene == "merge_approval"
     require(scene in SCENES | FIXED)
     require(item["state"] in ({"pr"} if merge else {"accepted", "question"}), "transition")
+    target = card.get("target")
+    for q in pending(item):
+        if (q["scene"], q.get("target"), q.get("title")) == (scene, target, card["title"]):
+            return registration(q)
+    number = cards.number_questions(records())
     qid = f'{item["id"]}-Q{len(item["questions"])+1}'
-    q = dict(id=qid, scene=scene, target=target, body=body, answer=None, at=stamp(), github_only=github_only,
+    q = dict(card, id=qid, number=number, rev=1, scene=scene, target=target,
+             answer=None, at=stamp(), github_only=github_only,
              answerer="supervisor" if scene in policy["supervisor_answers"] else "user")
     if terminals:
         q["terminals"] = terminals
-    if due is not None:
-        try:
-            require(datetime.fromisoformat(due).tzinfo is not None)
-        except ValueError:
-            require(False)
-        q["due"] = due
+    cards.event(q, "asked", "manager", "manager", scene, q["at"])
     item["questions"].append(q)
     if not merge and item["state"] == "accepted":
         move(item, "question")
     save(item)
-    return dict(question_id=qid, answerer=q["answerer"])
+    return registration(q)
+
+
+def registration(q):
+    return dict(question_id=q["id"], number=q["number"], rev=q["rev"], answerer=q["answerer"])
 
 
 def pending(item):
@@ -125,14 +131,42 @@ def awaiting_execution(item, q):
     return q["received_step"] >= item.get("last_update_step", 0)
 
 
+def approval(q):
+    choice = (q.get("answer") or {}).get("choice")
+    return (q.get("target") and q.get("kind") != "action" and choice != "other"
+            and (q["scene"] != "merge_approval" or choice in (None, "a")))
+
+
+def author_state(item, q):
+    """Non-pending author questions, with the end of their last waiting interval."""
+    answer = q.get("answer")
+    if q.get("answerer", "user") != "user" or (answer and answer.get("by") == "supervisor"):
+        return None, None
+    if q.get("closed"):
+        at = q["closed"] if isinstance(q["closed"], str) else item["history"][-1]["at"]
+        return ("closed" if q["closed_by"] == "system" else "withdrawn"), at
+    if not answer:
+        return None, None
+    if item["state"] in OPEN:
+        if waiting(q):
+            return "unreceived", None
+        if not q.get("received_at"):
+            return "unknown", None
+        if approval(q) and awaiting_execution(item, q):
+            return "execution", None
+    updated = next((e["at"] for e in q.get("events", []) if e["event"] == "updated"), None)
+    return "done", updated or q.get("received_at") or item["history"][-1]["at"]
+
+
 def carry_over(item, manager):
-    return any(q.get("target") and not q.get("closed") and q.get("received_at")
+    return any(approval(q) and not q.get("closed") and q.get("received_at")
                and q["received_by"] != manager and awaiting_execution(item, q)
                for q in item["questions"])
 
 
 def record_receipt(item, q, manager):
     q.update(delivered=True, received_at=stamp(), received_by=manager, received_step=len(item["history"]))
+    cards.event(q, "received", "manager", "manager", "receive", q["received_at"])
 
 
 def receive(item, q, manager):
@@ -147,7 +181,7 @@ def receive(item, q, manager):
 def question(items, key, *, answered=False):
     for item in items:
         for q in item["questions"]:
-            if q["id"] == key:
+            if key in (q["id"], q.get("number")):
                 require(not q.get("closed"), "closed")
                 if answered:
                     require(q["answer"], "unanswered")
@@ -159,6 +193,7 @@ def question(items, key, *, answered=False):
 
 def close(item, q, reason, by="system"):
     q.update(closed=stamp(), reason=reason, closed_by=by)
+    cards.event(q, "closed" if by == "system" else "withdrawn", by, by, reason, q["closed"])
     if item["state"] == "question" and not pending(item):
         move(item, "accepted")
 
@@ -175,6 +210,7 @@ def maintain(item, q, args):
     else:
         require(q.get("recheck"), "not_due")
         require(q["recheck"].get("delivered"), "not_delivered")
+        cards.event(q, "kept", "manager", "manager", q["recheck"]["reason"])
         q.pop("age_notified", None)
         q.setdefault("checks", []).append(dict(q.pop("recheck"), kept=stamp()))
     save(item)
@@ -186,10 +222,30 @@ def decision(data, project, by, pr=None):
 
 
 def answer(item, q, args, policy, manager=None):
-    require(not q.get("github_only"), "github_only")
     by = "user" if manager else args.by
-    require(q["scene"] != "cli_prompt", "local_only")
+    data = parse(args.file.read_text())
+    require(isinstance(data, dict))
+    structured = "kind" in q
+    skip = structured and by == "user" and data.get("choice") == "skip"
+    require(skip or not q.get("github_only"), "github_only")
+    require(skip or q["scene"] != "cli_prompt", "local_only")
     require(q["scene"] != "merge_approval" or item["state"] == "pr", "use_pr")
+    if by == "supervisor":
+        require(q["scene"] in SCENES and q["scene"] in policy["supervisor_answers"]
+                and not q.get("escalated") and not q.get("unattended"), "not_allowed")
+    required = ("why", "impact", "revert") if by == "supervisor" else ("quote",)
+    if structured:
+        missing = [key for key in ("choice", "rev") if key not in data] + missing_fields(data, required)
+        if missing:
+            raise hc.Failure("rejected", 1, cause="invalid", missing=missing)
+        values = cards.selection(q, data)
+        values.update(fields(data, required))
+        what = f'{q["title"]}: {values["choice"]} {values["label"]}'
+    else:
+        values = fields(data, ("text", *required))
+        what = values["text"]
+    if by == "user":
+        cards.match_quote(q, values["quote"], values.get("choice"))
     if item["state"] == "pr":
         status = args.pr_checks.get(pr_version(item))
         if not status:
@@ -198,16 +254,15 @@ def answer(item, q, args, policy, manager=None):
         if status != "open":
             observe_pr(item, status)
             require(False, "closed")
-    data = parse(args.file.read_text())
     if by == "supervisor":
-        require(q["scene"] in SCENES and q["scene"] in policy["supervisor_answers"]
-                and not q.get("escalated") and not q.get("unattended"), "not_allowed")
-        values = fields(data, ("text", "why", "impact", "revert"))
-        item["decisions"].append(decision(dict(values, what=values["text"]), item["project"], by))
+        item["decisions"].append(decision(dict(values, what=what), item["project"], by))
         values["quote"] = None
-    else:
-        values = fields(data, ("text", "quote"))
-    q["answer"] = dict(values, by=by, at=stamp(), direct=bool(manager), via="manager" if manager else "supervisor")
+    via = "manager" if manager else "supervisor"
+    q["answer"] = dict(values, by=by, at=stamp(), direct=bool(manager), via=via,
+                       number=q["number"], rev=q.get("rev", 1))
+    cards.event(q, "answered", by, via, values["text"], q["answer"]["at"])
+    if by == "user":
+        q["answerer"] = "user"
     q["received_at"] = None
     if item["state"] == "question" and not pending(item):
         move(item, "accepted")
@@ -217,10 +272,27 @@ def answer(item, q, args, policy, manager=None):
     return dict(id=item["id"], question_id=q["id"], answer=q["answer"])
 
 
+def merge_card(raw, target, github_only):
+    if not raw.lstrip().startswith(("{", "[")):
+        try:
+            raw = Path(raw).read_text()
+        except OSError:
+            raise hc.Failure("rejected", 1, cause="invalid", hint=cards.SHAPE)
+    return cards.validate(raw, "merge_approval", target=target, github_only=github_only)
+
+
 def update(item, args, policy):
     transitions = {"received": {"accepted", "declined"}, "accepted": {"done", "failed", "pr"},
                    "pr": {"done", "failed", "accepted"}}
     state = args.state
+    if state == item["state"] == "pr" and pending(item):
+        q = pending(item)[0]
+        if (q.get("kind") and args.pr == item["pr"] and text(args.card) and text(args.sha)
+                and re.fullmatch("[0-9a-fA-F]{7,64}", args.sha)
+                and revision(item["root"], args.sha) == item["sha"]):
+            card = merge_card(args.card, q["target"], q["github_only"])
+            if card["title"] == q["title"]:
+                return dict(item, **registration(q))
     if state in ("pr", "done", "failed") and pending(item):
         raise hc.Failure("rejected", 1, cause="question_open", questions=pending(item),
                          hint="mgr-hc directive withdraw <質問ID> --reason <理由>")
@@ -231,7 +303,7 @@ def update(item, args, policy):
             hint = ("回答は保留中です。受付を維持し、PR の再照会結果を待ってください。"
                     if held(item) else "mgr-hc directive receive <質問ID>")
             raise hc.Failure("rejected", 1, cause="answers_waiting", question_ids=ids, hint=hint)
-    required = {"accepted": ("task",), "declined": ("note",), "pr": ("pr", "sha", "decisions"),
+    required = {"accepted": ("task",), "declined": ("note",), "pr": ("pr", "sha", "decisions", "card"),
                 "done": ("note", "decisions"), "failed": ("note", "decisions")}[state]
     missing = missing_fields(vars(args), required)
     entries = []
@@ -261,6 +333,7 @@ def update(item, args, policy):
         require(sha and sha.startswith(args.sha.lower()), "missing_sha")
         changes = git(item["root"], "diff", "--no-renames", "--name-only", "-z", MAIN + "..." + sha, "--")
         github_only = "mgr_prompts/settings.yaml" in changes.split("\0")
+        card = merge_card(args.card, args.pr + " " + sha, github_only)
         item.update(pr=args.pr, sha=sha)
         item.pop("pr_state", None)
         item.pop("pr_notice", None)
@@ -269,12 +342,14 @@ def update(item, args, policy):
     for q in pending(item):
         close(item, q, "accepted", "manager")
     item["note"] = args.note
+    for q in item["questions"]:
+        if q.get("received_at") and approval(q) and not q.get("closed") and awaiting_execution(item, q):
+            cards.event(q, "updated", "manager", "manager", state)
     move(item, state)
     item["last_update_step"] = len(item["history"])
     if state == "pr":
-        target = item["pr"] + " " + item["sha"]
-        ask(item, "merge_approval", f"{target} をマージしますか？\n{args.note or ''}", target, policy, merge=True,
-            github_only=github_only)
+        result = ask(item, "merge_approval", card, policy, github_only=github_only)
+        return dict(item, **result)
     else:
         save(item)
     return item
@@ -331,9 +406,10 @@ def check_pr(item):
 
 def answer_checks(key, root=None):
     # Query outside the locks. The authoritative question is read again under lock.
+    legacy = load(cards.LEGACY, {})
     for item in records():
         if item["state"] == "pr" and (root is None or item["root"] == root):
-            if any(q["id"] == key and not q.get("github_only") for q in pending(item)):
+            if any(key in (q["id"], q.get("number", legacy.get(q["id"]))) for q in pending(item)):
                 return {pr_version(item): check_pr(item)}
     return {}
 
@@ -411,7 +487,8 @@ def observe_rechecks(q, unknown):
     new = set()
     checks = q.get("checks")
     since = checks[-1]["kept"] if checks else q["at"]
-    if q.get("due") and not q.get("due_notified") and age(q["due"]) >= 0:
+    due = cards.deadline(q)
+    if due and not q.get("due_notified") and age(due) >= 0:
         q["due_notified"] = stamp()
         new.add("due")
     if not q.get("age_notified") and age(since) >= 86400:
@@ -431,6 +508,7 @@ def observe_rechecks(q, unknown):
         if not current.get("delivered"):
             new.update(current.get("reasons", [current["reason"]]))
     reasons = [reason for reason in ("due", "age", "unknown") if reason in new]
+    cards.event(q, "recheck", "system", "system", ", ".join(reasons))
     q["recheck"] = dict(reason=reasons[0], reasons=reasons, at=stamp(), message="まだ必要か確認中")
 
 
@@ -486,12 +564,12 @@ def observe_questions(item, states, readings):
 
 
 class Inbox:
-    def __init__(self, portfolio):
+    def __init__(self, portfolio, *, readonly=False):
         self.portfolio = portfolio
         self.items = []
         self.goals = {}
         for d in records():
-            if d["state"] == "sent":
+            if not readonly and d["state"] == "sent":
                 if age(d["history"][-1]["at"]) >= portfolio.policy["expire_minutes"] * 60:
                     move(d, "expired")
                     save(d)
@@ -511,6 +589,7 @@ class Inbox:
                 q["answerer"] = "supervisor" if allowed and not (
                     q.get("escalated") or q.get("unattended")) else "user"
             self.items.append(d)
+        cards.number_questions(self.items)
 
     def goal(self, key):
         if key not in self.goals:
@@ -572,11 +651,14 @@ class Inbox:
                         event["pr_closed_at"] = q["pr_closed_at"]
                     elif q.get("pr_closed_time_unknown"):
                         event["pr_closed_time_unknown"] = True
+                    if q.get("number"):
+                        event["number"] = q["number"]
                     return dict(event, event="answer")
                 if (q in pending(item) and not q.get("unattended") and not q.get("escalated")
                         and (not available or age(q["at"]) >= self.portfolio.policy["unattended_minutes"] * 60)):
                     if consume:
                         q.update(unattended=stamp(), answerer="user")
+                        cards.event(q, "unattended", "system", "manager", "unattended", q["unattended"])
                         save(item)
                     return dict(event, event="unattended")
             if notice == "merged":

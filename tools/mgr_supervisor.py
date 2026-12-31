@@ -12,6 +12,7 @@ import mgr_hc as hc
 import mgr_llm as llm
 import mgr_wake as wakeup
 import mgr_directives as directives
+import mgr_inbox as cards
 import mgr_terminals as terminals
 from mgr_portfolio import (APPROVALS, CONFIG, DIRECTIVE_ID, MAIN, STATE, Portfolio, age, home_check,
                            init, link, load, parse, require, revision, stamp, state_lock, text, write)
@@ -50,9 +51,14 @@ def arguments(argv, manager):
         update = commands.add_parser("update")
         update.add_argument("id")
         update.add_argument("--state", required=True)
-        for name in ("task", "pr", "sha", "note", "decisions", "issue"):
+        for name in ("task", "pr", "sha", "note", "decisions", "issue", "card"):
             update.add_argument("--" + name)
     else:
+        inbox = commands.add_parser("inbox")
+        inbox.add_argument("number", nargs="?")
+        inbox.add_argument("--json", action="store_true")
+        inbox.add_argument("--all", action="store_true")
+        inbox.add_argument("--since")
         commands.add_parser("open").add_argument("--cli", choices=("claude", "codex"), default="claude")
         for name in ("adopt", "status", "policy", "pause", "resume"):
             commands.add_parser(name)
@@ -112,11 +118,11 @@ def find(items, key):
     require(False, "not_found")
 
 
-def task_counts(root):
+def task_counts(root, exclude=()):
     counts = {}
     try:
         for path in Path(root, "tasks").glob("TASK-*/status.txt"):
-            if not path.is_symlink() and not path.parent.is_symlink():
+            if path.parent.name not in exclude and not path.is_symlink() and not path.parent.is_symlink():
                 value = path.read_text().strip()
                 counts[value] = counts.get(value, 0) + 1
     except (OSError, UnicodeError):
@@ -124,7 +130,7 @@ def task_counts(root):
     return counts
 
 
-def observe_all(watch, *, waiter=None, collect=False):
+def observe_all(watch, *, waiter=None, collect=False, view=None):
     if watch:
         terminals.authorize()
     while True:
@@ -144,11 +150,22 @@ def observe_all(watch, *, waiter=None, collect=False):
                 samples[key] = space, marker, terminals.terminal_state(space)
             except hc.ERRORS:
                 pass
-        try:
-            count = len(hc.listing())
-        except hc.ERRORS:
-            count = None
-        rates = usage()
+        if view:
+            try:
+                tabs = hc.Space.shown(timeout=3)
+                shown = {hc.ref(t): tabs[t["address"]] for t in hc.listing() if t["address"] in tabs}
+            except hc.ERRORS:
+                shown = {}
+            try:
+                supervisor = terminals.supervisor()
+            except hc.ERRORS:
+                supervisor = None
+        else:
+            try:
+                count = len(hc.listing())
+            except hc.ERRORS:
+                count = None
+            rates = usage()
         empty_ref = None
         with state_lock():
             if before != (version(CONFIG), version(APPROVALS), version(terminals.CURRENT)):
@@ -158,6 +175,11 @@ def observe_all(watch, *, waiter=None, collect=False):
             if (portfolio.root and not portfolio.error and
                     revision(portfolio.root, MAIN) != portfolio.latest):
                 continue
+            if view:
+                if any(version(space.path) != marker for space, marker, _ in samples.values()):
+                    continue
+                inbox = directives.Inbox(portfolio, readonly=True)
+                return author_view(view, inbox, samples, shown, supervisor)
             inbox = directives.Inbox(portfolio)
             trackers = {}
             data = status(portfolio, inbox, samples, count, rates, trackers)
@@ -182,6 +204,69 @@ def observe_all(watch, *, waiter=None, collect=False):
         if empty_ref:
             wakeup.empty(empty_ref)
         return data
+
+
+def author_view(args, inbox, samples, shown, supervisor):
+    portfolio = inbox.portfolio
+    home = Path(portfolio.root or "").name
+    place = cards.location(shown, hc.ref(supervisor) if supervisor else None,
+                           f"「{home}」フォルダで開いたタブ")
+    projects, direct, unasked = [], [], []
+    for key, project in portfolio.projects.items():
+        root = project["root"]
+        items = inbox.for_root(root)
+        active = [d for d in items if d["state"] in directives.OPEN]
+        ref = None
+        stopped = False
+        try:
+            space, _, sample = samples[key]
+            manager, offered, members = sample
+            ref = hc.ref(manager) if manager else None
+            tracker = terminals.Unasked(space, readonly=True)
+            lease = load(terminals.receiver(space))
+            excluded = offered or (terminals.fresh(lease, ref) and lease.get("answers")
+                                   and terminals.waiter_alive(space, ref))
+            tracker.observe(active, manager, members, excluded, portfolio.policy["unasked_minutes"])
+            stopped = tracker.remote_due()
+        except hc.ERRORS:
+            pass
+        location = cards.location(shown, ref, key + " の manager のタブ")
+        projects.append(dict(id=key, manager=location, questions=[q for d in active for q in directives.pending(d)]))
+        counts = task_counts(root, {d.get("task") for d in items})
+        count = (counts or {}).get("ユーザ判断待ち", 0)
+        if count:
+            direct.append(dict(project=key, location=location, count=count))
+        if stopped:
+            unasked.append(location)
+    data = dict(version=1, decisions=[], actions=[], unfinished=[], recent=[], direct=direct, unasked=unasked)
+    now = time.time()
+    places = {p["id"]: p["manager"] for p in projects}
+    for entry in cards.waiting_user(projects, now):
+        q = entry["question"]
+        row = cards.describe(q, entry["project"], entry["manager"], place, "waiting", now, shown)
+        data[row["kind"] + "s"].append(row)
+    for item in inbox.items:
+        for q in item["questions"]:
+            state, ended = directives.author_state(item, q)
+            if not state:
+                continue
+            if ended and args.since is None and args.number is None and now - cards.epoch(ended) >= 86400:
+                continue
+            key = item["project"]
+            row = cards.describe(q, key, places.get(key, key + " の manager のタブ"), place, state, now)
+            row["ended"] = ended
+            data["recent" if ended else "unfinished"].append(row)
+    data["recent"].sort(key=lambda row: cards.epoch(row["ended"]), reverse=True)
+    data["unfinished"].sort(key=lambda row: cards.sort_key(row, now))
+    for key, _ in cards.SECTIONS:
+        if args.since is not None:
+            data[key] = [r for r in data[key] if cards.changed_since(r, args.since)]
+        if args.number:
+            for row in data[key]:
+                if args.number in (row["number"], row["id"]):
+                    return dict(version=data["version"], item=row) if args.json else cards.detail(row)
+    require(not args.number, "not_found")
+    return data if args.json else cards.listing(data, args.all)
 
 
 def answer_alerts(inbox, *, consume):
@@ -235,8 +320,7 @@ def status(portfolio, inbox, samples, count, rates, trackers):
                              questions=[q for d in items for q in directives.pending(d)]))
     report = directives.report(inbox.items, portfolio.policy["report_hours"])
     report.pop("decisions")
-    waiting = [dict(project=p["id"], manager=p["manager"], question=q)
-               for p in projects for q in p["questions"] if q["answerer"] == "user"]
+    waiting = cards.waiting_user(projects)
     try:
         launch = llm.manager(wakeup.cli(terminals.supervisor()))
     except hc.Failure as exc:
@@ -333,6 +417,11 @@ def changes(summary, *, consume=True):
 
 def command(args):
     op = args.op
+    if op == "inbox":
+        require(args.since is None or args.json)
+        if args.since is not None:
+            args.since = cards.epoch(args.since)
+        return observe_all(False, view=args)
     if op in ("status", "watch"):
         return observe_all(op == "watch", waiter=args.waiter, collect=args.collect)
     if op == "answer":
@@ -433,6 +522,7 @@ def locked_command(args):
         if op == "escalate":
             require(not q.get("escalated") and not q.get("unattended"), "already_notified")
             q.update(escalated=stamp(), answerer="user")
+            cards.event(q, "escalated", "supervisor", "supervisor", "escalate", q["escalated"])
             directives.save(item)
             acknowledge(item, q)
             return q
@@ -584,9 +674,11 @@ def manager_command(args, space, token, portfolio, observations):
         return dict(item, verified=terminals.verified(item["supervisor_ref"]))
     if args.op == "ask":
         policy = dict(portfolio.policy, supervisor_answers=[]) if key in portfolio.closing else portfolio.policy
-        require(bool(args.terminal) == (args.scene == "cli_prompt"))
-        refs = {ref: directives.snapshot(space.target(ref)) for ref in dict.fromkeys(args.terminal)}
-        return directives.ask(item, args.scene, args.file.read_text(), args.target, policy, terminals=refs, due=args.due)
+        require(args.scene != "merge_approval", "use_pr")
+        card = cards.validate(args.file.read_text(), args.scene, target=args.target,
+                              terminals=args.terminal, due=args.due)
+        refs = {ref: directives.snapshot(space.target(ref)) for ref in dict.fromkeys(card.get("terminals", []))}
+        return directives.ask(item, args.scene, card, policy, terminals=refs)
     if item["state"] == "pr" and args.state == "accepted":
         require(not any(d["state"] in directives.ACTIVE for d in items), "busy")
     if args.state == "pr" and text(args.pr):
@@ -986,7 +1078,10 @@ def cli(argv, manager=False):
                 time.sleep(20)
         if manager:
             hc.add_answers(result, getattr(args, "space", None))
-        print(json.dumps(result, ensure_ascii=False))
+        if args.op == "inbox" and not args.json:
+            print(result)
+        else:
+            print(json.dumps(result, ensure_ascii=False))
         return 0
     except hc.TerminalGone:
         print(json.dumps(dict(result="terminal_gone", cause="terminal_gone")))

@@ -241,7 +241,8 @@ def finished_reply(manager):
 class Unasked:
     """One observation clock shared by wait, watch and status under the state lock."""
 
-    def __init__(self, space):
+    def __init__(self, space, *, readonly=False):
+        self.readonly = readonly
         self.path = STATE / "unasked" / (space.sid + ".json")
         self.data = load(self.path, {})
         self.stage = 0
@@ -253,7 +254,8 @@ class Unasked:
         if any(key in self.data for key in fields):
             for key in fields:
                 self.data.pop(key, None)
-            write(self.path, self.data)
+            if not self.readonly:
+                write(self.path, self.data)
         self.stage = 0
 
     def observe(self, items, manager, members, excluded, minutes):
@@ -261,12 +263,14 @@ class Unasked:
         active = next((d for d in items if d["state"] in ("received", "accepted")), None)
         if not active or any(pending(d) for d in items if d["state"] in OPEN) or outstanding(items):
             if self.data:
-                self.path.unlink(missing_ok=True)
+                if not self.readonly:
+                    self.path.unlink(missing_ok=True)
                 self.data = {}
             return
         key = [active["id"], active["state"], len(active["questions"]), len(active["history"])]
         if self.data and self.data["key"] != key:
-            self.path.unlink(missing_ok=True)
+            if not self.readonly:
+                self.path.unlink(missing_ok=True)
             self.data = {}
         if not manager or members is None:
             self.interrupt(unknown=members is None)
@@ -291,7 +295,8 @@ class Unasked:
         elif not 0 <= age(self.data.get("last")) <= 90:
             self.data["since"] = now
         self.data.update(last=now, turn=manager.get("turn"))
-        write(self.path, self.data)
+        if not self.readonly:
+            write(self.path, self.data)
         elapsed = age(self.data["since"])
         self.stage = int(elapsed >= minutes * 60) + int(elapsed >= minutes * 120)
 
