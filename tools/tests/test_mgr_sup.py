@@ -612,6 +612,32 @@ class TestSupervisorHandoff(Sandbox):
         time.sleep(2)
         self.assertEqual(self.invoke("handoff", "accept", me=self.new, rc=1)["cause"], "cancelled")
 
+    def test_accept_saved_after_deadline(self):
+        self.setup_home()
+        proc = self.start_offer(timeout=3)
+        script = """
+import os, sys, time
+import mgr_supervisor as sup
+
+replace = os.replace
+def delayed(src, dst):
+    if dst == sup.terminals.CURRENT:
+        time.sleep(sup.hc.remaining() + .5)
+    replace(src, dst)
+
+os.replace = delayed
+sys.exit(sup.cli(["handoff", "accept"]))
+"""
+        accepted = subprocess.run([sys.executable, "-c", script], cwd=self.control, timeout=10,
+                                  env=dict(self.env, HC_TERMINAL_ID=self.new, PYTHONPATH=str(TOOLS)),
+                                  capture_output=True, text=True)
+        self.assertEqual(accepted.returncode, 0, (accepted.stdout, accepted.stderr))
+        self.assertTrue(json.loads(accepted.stdout)["you_are_supervisor"])
+        result = self.settled(proc, 0)
+        self.assertEqual(result["state"], "accepted")
+        self.assertFalse(result["you_are_supervisor"])
+        self.assertEqual(result["successor_ref"], read(self.registry)["ref"])
+
     def test_reopen(self):
         self.invoke("init", self.control)
         old = self.invoke("open")["address"]

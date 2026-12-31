@@ -307,8 +307,11 @@ def wait_handoff(offer, space, t):
         except hc.Failure as exc:
             if exc.data["result"] != "timeout":
                 raise
-            # The deadline also applies while another process holds the lock.
-            registry = registry_snapshot()
+            # An accept may still be replacing CURRENT. Allow five seconds to
+            # read its outcome under lock, without extending the offer itself.
+            hc.DEADLINE = offer["deadline"] + 5
+            with state_lock():
+                registry = registry_snapshot(locked=True)
             latest = registry.get("handoff") or {}
         require(latest.get("successor_ref") == offer["successor_ref"], "changed")
         if latest["state"] != "offered":
