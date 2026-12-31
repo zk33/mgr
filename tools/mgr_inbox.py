@@ -33,7 +33,7 @@ KANJI_NUMBER = r"[一二三四五六七八九十]+"
 MARK = r"(?:[0-9]+[a-z]?|[a-zぁ-んァ-ヶ一二三四五六七八九十])"
 BRACKETED = rf"[(\[{{【〔<〈《]\s*{MARK}\s*[)\]}}】〕>〉》]"
 PLAN_MARK = (
-    rf"(?:{BRACKETED}|(?:[0-9]+|[a-z])(?![a-z0-9ァ-ヶー])|[ァ-ヶ](?![ァ-ヶー])"
+    rf"(?:{BRACKETED}|(?:[0-9]+|[a-z])(?![a-z0-9])|[ァ-ヶ](?![ァ-ヶー])"
     rf"|{KANJI_NUMBER}(?=$|\W|[でをにはのがとも])|[あいうえお](?=$|\W|[でをにはの]))"
 )
 LABEL_PREFIX = re.compile(
@@ -439,9 +439,7 @@ def reply(q, supervisor, manager):
     if q["scene"] == "merge_approval" and not q["legacy"] and not q.get("github_only"):
         sha = q["target"].split()[-1][:7]
         suffix += (f"「{number} a」と答えると、AI がこの版（{sha}）をマージします。"
-                   "あなたの操作は要りません。内容が変わったら、改めて聞きます。"
-                   f"「{number} c」と答えると、AI がこの PR をマージせずに閉じます。"
-                   "ブランチは残すので、後で開き直せます。")
+                  "あなたの操作は要りません。内容が変わったら、改めて聞きます。")
     return (f"{guide}{where}に{choices}を書いて送ってください。"
             f"分からない点は「{number} ? 聞きたいこと」と書いてください。" + suffix)
 
@@ -507,10 +505,8 @@ def summary(row):
         return f'{row["urgency"]}　{row["title"]}{lapse}{check}　{duration(row["wait_seconds"])}'
     if state in ("withdrawn", "closed"):
         label = "取り下げ" if state == "withdrawn" else "自動終了"
-        if row.get("after_update"):
-            label = "後から取り消し"
         reason = row["reason"]
-        if state == "closed" or (reason == "accepted" and not row.get("answer")):
+        if state == "closed" or reason == "accepted":
             reason = END_REASONS.get(reason, "前提が変わったため")
         return f'{label}　{row["title"]}　{" ".join(reason.split())}'
     answer = row.get("answer") or {}

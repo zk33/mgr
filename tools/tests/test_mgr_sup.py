@@ -993,7 +993,8 @@ class TestCard(unittest.TestCase):
                    "A 短く|a短く|a-短く|a、短く|e. 短く|1. 短く|1.短く|１）短く|1a 短く|2a|1a短く|2a短く|Q8 短く|"
                    "b：短く|ア. 短く|一、短く|案1 短く|案A|A案で進める|第1案で進める|選択肢2|パターン1|プランA|"
                    "案一で進める|案一|選択肢あ|選択肢二 短く|プラン一|パターンいで進める|案ア|案(1) 短く|"
-                   "プラン（ａ）で進める|第一案で進める|ア案で進める|い案")
+                   "プラン（ａ）で進める|第一案で進める|ア案で進める|い案|"
+                   "案1スタート|案2バックアップ|案Aテスト|選択肢１ー短く|プランＢー長く")
         valid = ("3D表示にする|2.0系に上げる|3 日待つ|3日待つ|A4で印刷する|AI に任せる|B社に頼む|CI を待つ|"
                  "a11y を直す|1:1で比べる|10%だけ試す|API を変える|「A」列を消す|案内を出す|プラン変更を待つ|"
                  "a-z順に並べる|24時間待つ|1 短くする|アプリを直す|一部だけ直す|2段階で出す|案一覧を出す|"
@@ -1284,8 +1285,7 @@ class TestAuthorInbox(Sandbox):
             self.assertIn(expected, detail)
         self.assertNotIn(item["sha"], detail)
         self.assertIn("あなたの操作は要りません", detail)
-        self.assertIn(f'「{item["number"]} c」と答えると、AI がこの PR をマージせずに閉じます。'
-                      "ブランチは残すので、後で開き直せます。", detail)
+        self.assertTrue(row["reply"].endswith("内容が変わったら、改めて聞きます。"))
         put(self.home / "pr.json", dict(state="OPEN", headRefOid=item["sha"]))
         put(self.file, dict(choice="a", rev=1, quote=f'`{item["number"]} b`'))
         self.assertEqual(self.answer(item["number"], "user", rc=1)["cause"], "quote_mismatch")
@@ -2240,7 +2240,6 @@ class TestApprovalAndLifecycle(Sandbox):
         self.assertEqual(d["issue"], issue)
         q = d["questions"][0]
         self.assertTrue(q["github_only"])
-        self.assertNotIn("マージせずに閉じます", self.invoke("inbox", q["number"]))
         put(self.file, dict(choice="done", rev=1, quote="済んだ"))
         self.assertEqual(self.answer(q["id"], "user", rc=1)["cause"], "github_only")
         self.assertEqual(self.mgr("answer", q["id"], "--file", self.file, rc=1)["cause"], "github_only")
@@ -2802,47 +2801,31 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         put(self.record, dict(manager_ref="t3@3"))
         self.assertFalse(self.mgr("list", me="t3")["directives"][0]["carry_over"])
 
-    def test_withdraw_after_update(self):
+    def test_update_prevents_withdrawal(self):
         key = self.accepted()
         first = self.ask(key, "other")
         put(self.file, dict(choice="b", rev=1, quote=first["number"] + " b"))
         original = self.mgr("answer", first["number"], "--file", self.file)["answer"]
         pending = self.open_pr(key)
-        result = self.mgr("withdraw", first["number"], "--answered", "--reason", "方針を変更")
-        self.assertTrue(result["after_update"])
-        self.assertEqual(result["state"], "pr")
+        error = self.mgr("withdraw", first["number"], "--answered", "--reason", "方針を変更", rc=1)
+        self.assertEqual(error["cause"], "transition")
         row = self.invoke("inbox", "--json")["recent"][0]
-        self.assertEqual(row["state"], "withdrawn")
-        self.assertTrue(row["after_update"])
-        self.assertTrue(row["events"][-1]["after_update"])
+        self.assertEqual(row["state"], "done")
         self.assertEqual(row["answer"], original)
-        self.assertIn(f'後から取り消し　{row["title"]}　方針を変更', self.invoke("inbox"))
         pr = self.invoke("inbox", pending, "--json")["item"]
         put(self.file, dict(choice="c", rev=1, quote=pr["number"] + " c"))
         answer = self.answer(pending, "user")["answer"]
         self.assertEqual((answer["number"], answer["title"], answer["label"]),
                          (pr["number"], pr["title"], pr["options"][2]["label"]))
-        self.mgr("receive", pending)
-        self.mgr("update", key, "--state", "failed", "--decisions", "[]", "--note", "cancelled")
-        self.assertEqual(self.mgr("withdraw", pending, "--answered", "--reason", "late", rc=1)["cause"],
-                         "transition")
+        self.assertEqual(answer["choice"], "c")
+        self.assertEqual(self.mgr("show", key)["state"], "pr")
 
     def test_withdraw_after_merged_pr(self):
         key = self.accepted()
-        merged = self.open_pr(key)
-        put(self.file, dict(choice="a", rev=1, quote="yes"))
-        self.mgr("answer", merged, "--file", self.file)
+        self.open_pr(key)
         put(self.home / "pr.json", dict(state="MERGED"))
         self.assertEqual(self.collect()["pr_state"], "merged")
-        args = ("withdraw", merged, "--answered", "--reason", "late")
-        self.assertEqual(self.mgr(*args, rc=1)["cause"], "transition")
         self.mgr("update", key, "--state", "accepted", "--task", "other")
-        self.assertEqual(self.mgr(*args, rc=1)["cause"], "transition")
-        path = self.state / "directives" / (key + ".json")
-        legacy = read(path)
-        legacy.pop("last_merged_step")
-        put(path, legacy)
-        self.assertEqual(self.mgr(*args, rc=1)["cause"], "transition")
         for received in (False, True):
             qid = self.mgr("ask", key, "--scene", "must_stop", "--target", "change",
                            "--file", self.card)["question_id"]
@@ -2976,7 +2959,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertEqual(self.collect()["event"], "none")
         self.mgr("update", key, "--state", "accepted", "--task", "example")
         self.assertFalse(self.mgr("list")["directives"][0]["carry_over"])
-        self.assertTrue(self.mgr("withdraw", qid, "--answered", "--reason", "late")["after_update"])
+        self.assertEqual(self.mgr("withdraw", qid, "--answered", "--reason", "late", rc=1)["cause"], "transition")
 
     def test_direct_and_withdrawn(self):
         key = self.accepted()
