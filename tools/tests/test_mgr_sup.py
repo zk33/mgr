@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import fcntl
-from itertools import product
+from itertools import permutations, product
 import json
 import os
 from pathlib import Path
@@ -39,6 +39,7 @@ exec /usr/bin/git "$@"
 """
 GH = """#!/bin/sh
 test ! -f "$HOME/no-gh" || exit 1
+if test "$1" = pr && test -f "$HOME/pr.json"; then cat "$HOME/pr.json"; exit; fi
 if test "$1" = pr; then echo '{"state":"MERGED"}'; exit; fi
 test "$1" = repo && test "$2" = view && test "$3" = https://github.com/example/control || exit 1
 visibility=PRIVATE
@@ -943,6 +944,93 @@ class TestTerminals(Sandbox):
 
 
 class TestDirectives(Sandbox):
+    def register_pr(self, key):
+        return self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/1",
+                        "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
+
+    def test_withdraw(self):
+        key = self.accepted()
+        qid = self.ask(key)["question_id"]
+        for state in ("pr", "done", "failed"):
+            error = self.mgr("update", key, "--state", state, rc=1)
+            self.assertEqual(error["cause"], "question_open")
+            self.assertEqual(error["questions"][0]["id"], qid)
+            self.assertIn("withdraw", error["hint"])
+        self.mgr("withdraw", qid, "--reason", " ", rc=1)
+        self.assertEqual(self.mgr("withdraw", qid, "--reason", "resolved")["state"], "accepted")
+        put(self.file, dict(text="yes", quote="yes"))
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
+        pr = self.register_pr(key)
+        old, current = pr["questions"]
+        self.assertIsNone(old["answer"])
+        self.assertEqual(old["reason"], "resolved")
+        self.assertFalse(pr["decisions"])
+        self.assertEqual(self.mgr("update", key, "--state", "done", rc=1)["cause"], "question_open")
+        self.assertEqual(self.mgr("withdraw", current["id"], "--reason", "retry")["state"], "pr")
+
+    def test_withdraw_race(self):
+        key = self.accepted()
+        qid = self.ask(key)["question_id"]
+        put(self.file, dict(text="yes", quote="yes"))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(self.answer, qid, "user", rc=None)
+            b = pool.submit(self.mgr, "withdraw", qid, "--reason", "resolved", rc=None)
+            self.assertEqual(sorted([a.result()[0], b.result()[0]]), [0, 1])
+        q = self.mgr("show", key)["questions"][0]
+        self.assertNotEqual(bool(q["answer"]), bool(q.get("closed")))
+        self.assertEqual(bool(q["answer"]), a.result()[0] == 0)
+
+    def test_merge_requires_pr(self):
+        key = self.accepted()
+        url = "https://github.com/example/project/pull/1"
+        target = url + " " + self.git(self.root, "rev-parse", "HEAD")
+        for value in (url, target):
+            error = self.mgr("ask", key, "--scene", "merge_approval", "--target", value,
+                             "--file", self.file, rc=1)
+            self.assertEqual(error["cause"], "use_pr")
+        # Simulate a question recorded before PR registration was mandatory.
+        qid = self.ask(key)["question_id"]
+        path = self.state / "directives" / (key + ".json")
+        item = read(path)
+        item["questions"][0].update(scene="merge_approval", target=target)
+        put(path, item)
+        put(self.file, dict(text="yes", quote="yes"))
+        self.assertEqual(self.mgr("answer", qid, "--file", self.file, rc=1)["cause"], "use_pr")
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "use_pr")
+        self.assertIsNone(self.mgr("show", key)["questions"][0]["answer"])
+        self.mgr("withdraw", qid, "--reason", "replace")
+        self.assertTrue(self.register_pr(key)["questions"][0]["closed"])
+
+    def test_pr_changed_while_busy(self):
+        key = self.accepted()
+        pr = self.register_pr(key)
+        qid = pr["questions"][0]["id"]
+        self.ready()
+        other = self.assign()
+        self.guards.pop("t2").close()
+        self.lease.unlink()
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid="0"*40))
+        put(self.file, dict(text="yes", quote="yes"))
+        self.assertEqual(self.mgr("answer", qid, "--file", self.file, rc=1)["cause"], "closed")
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
+        self.assertEqual(self.receive()["reason"], "sha_changed")
+        self.assertEqual(self.mgr("update", key, "--state", "accepted", "--task", "example", rc=1)["cause"], "busy")
+        self.invoke("cancel", other["id"])
+        self.mgr("update", key, "--state", "accepted", "--task", "example")
+        self.assertNotEqual(self.register_pr(key)["questions"][-1]["id"], qid)
+
+    def test_pr_late_answer(self):
+        key = self.accepted()
+        qid = self.register_pr(key)["questions"][0]["id"]
+        put(self.file, dict(text="yes", quote="yes"))
+        put(self.home / "pr.json", dict(state="OPEN"))
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "pr_unknown")
+        (self.home / "pr.json").unlink()
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
+        self.assertEqual(self.receive()["pr_state"], "merged")
+        self.assertIsNone(self.mgr("show", key)["questions"][0]["answer"])
+
+
     def test_parallel(self):
         self.setup_home()
         other = self.repo("second")
@@ -1118,7 +1206,9 @@ class TestDirectives(Sandbox):
         self.assertIn(self.git(self.root, "rev-parse", "HEAD"), question["target"])
         self.assertFalse(question["github_only"])
         put(self.file, dict(text="merge", quote="yes"))
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
         self.answer(question["id"], "user")
+        (self.home / "pr.json").unlink()
         self.assertEqual(self.receive()["event"], "answer")
         self.assertEqual(self.receive()["pr_state"], "merged")
         path = self.state / "directives" / (key + ".json")
@@ -1740,7 +1830,12 @@ class TestApprovalAndLifecycle(Sandbox):
         self.invoke("cancel", key, "--quote", "stop", rc=1)
         self.root.rename(self.home / "removed")
         self.invoke("cancel", key, rc=1)
-        self.assertEqual(self.invoke("cancel", key, "--quote", "stop")["state"], "failed")
+        cancelled = self.invoke("cancel", key, "--quote", "stop")
+        self.assertEqual(cancelled["state"], "failed")
+        self.assertEqual([e["state"] for e in cancelled["history"][-2:]], ["question", "failed"])
+        q = cancelled["questions"][0]
+        self.assertEqual((q["closed_by"], q["reason"]), ("supervisor", "stop"))
+        self.assertIsNone(q["answer"])
 
     def test_summary_size_and_reopen(self):
         key = self.accepted()
@@ -2061,6 +2156,223 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertTrue(self.mgr("list")["directives"][0]["questions"][0]["delivered"])
         self.assertEqual(self.mgr("wait", "--collect")["event"], "none")
 
+    def prompt(self, key):
+        args = ["ask", key, "--scene", "cli_prompt", "--file", self.file]
+        self.mgr(*args, rc=1)
+        for address, status in (("t3", None), ("t4", dict(state="blocked"))):
+            labels = dict(self.term("t2")["labels"], **{"mgr.kind": "persona"})
+            self.plain(address, labels=labels, status=status, turn=0)
+            args.extend(["--terminal", terms.hc.ref(self.term(address))])
+        return self.mgr(*args)["question_id"]
+
+    def collect(self):
+        return self.mgr("wait", "--collect")
+
+    def test_prompt_then_merge(self):
+        key = self.accepted()
+        qid = self.prompt(key)
+        put(self.file, dict(text="yes", quote="yes"))
+        self.assertEqual(self.mgr("answer", qid, "--file", self.file, rc=1)["cause"], "local_only")
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "local_only")
+        self.edit("t3", turn=1)
+        self.assertEqual(self.collect()["event"], "none")
+        for state in ("idle", "working", "idle"):
+            self.edit("t4", status=dict(state=state))
+            self.assertEqual(self.collect()["event"], "none")
+            self.assertEqual(self.mgr("show", key)["state"], "question")
+        # The last empty collection starts a 60-second wake cooldown.
+        put(self.state / "wake" / (terms.hc.ref(self.term("t2")) + ".cooldown"), 0)
+        self.assertEqual(self.mgr("wait", "--wake")["event"], "closed")
+        self.assertEqual(self.collect()["question_id"], qid)
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
+        pr = self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/1",
+                      "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
+        self.assertIsNone(pr["questions"][0]["answer"])
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
+        fresh = pr["questions"][-1]["id"]
+        self.assertEqual(self.answer(fresh, "user")["answer"]["quote"], "yes")
+        self.assertEqual(self.collect()["event"], "answer")
+
+    def test_prompt_unknown(self):
+        key = self.accepted()
+        qid = self.prompt(key)
+        self.edit("t3", state="finished")
+        self.edit("t4", created_ms=999, turn=10)
+        event = self.collect()
+        self.assertEqual((event["event"], event["reason"]), ("recheck", "unknown"))
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertIn("recheck", self.project()["questions"][0])
+        self.mgr("keep", qid)
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertEqual(self.mgr("show", key)["state"], "question")
+
+    def test_prompt_removed(self):
+        key = self.accepted()
+        qid = self.prompt(key)
+        terms_left = self.world()["terms"]
+        del terms_left["t3"]
+        self.put(terms=terms_left, offline="t4")
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertEqual(self.collect()["reason"], "unknown")
+        del terms_left["t4"]
+        self.put(terms=terms_left, offline=None)
+        event = self.collect()
+        self.assertEqual((event["event"], event["question_id"]), ("closed", qid))
+        item = self.mgr("show", key)
+        self.assertEqual(item["state"], "accepted")
+        self.assertIsNone(item["questions"][0]["answer"])
+
+    def test_keep_after_recovery(self):
+        key = self.accepted()
+        qid = self.prompt(key)
+        self.put(offline="t4")
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertEqual(self.collect()["reason"], "unknown")
+        self.put(offline=None)
+        self.assertEqual(self.collect()["event"], "none")
+        self.mgr("keep", qid)
+        self.put(offline="t4")
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertEqual(self.collect()["reason"], "unknown")
+        self.assertEqual(self.collect()["event"], "none")
+
+    def test_prompt_recheck_reasons(self):
+        key = self.accepted()
+        qid = self.prompt(key)
+        path = self.state / "directives" / (key + ".json")
+        item = read(path)
+        item["questions"][0]["due"] = portfolio.stamp(time.time()-60)
+        put(path, item)
+        self.assertEqual(self.collect()["reason"], "due")
+        self.mgr("keep", qid)
+        original = self.term("t4")["created_ms"]
+        self.edit("t4", created_ms=999)
+        self.assertEqual(self.collect()["reason"], "unknown")
+        self.assertIn("recheck", self.project()["questions"][0])
+        self.mgr("keep", qid)
+        self.assertEqual(self.collect()["event"], "none")
+        self.edit("t4", created_ms=original)
+        self.assertEqual(self.collect()["event"], "none")
+        self.edit("t4", created_ms=999)
+        self.assertEqual(self.collect()["reason"], "unknown")
+        item = read(path)
+        item["questions"][0]["checks"][-1]["kept"] = portfolio.stamp(time.time()-86401)
+        item["questions"][0].pop("due")
+        put(path, item)
+        self.assertEqual(self.collect()["reason"], "age")
+        self.assertEqual(self.collect()["event"], "none")
+
+    def test_due_and_age(self):
+        key = self.accepted()
+        args = ["ask", key, "--scene", "spec_choice", "--file", self.file, "--due"]
+        self.mgr(*args, "invalid", rc=1)
+        qid = self.mgr(*args, portfolio.stamp(time.time()-60))["question_id"]
+        self.assertEqual(self.collect()["reason"], "due")
+        self.mgr("keep", qid)
+        self.assertEqual(self.collect()["event"], "none")
+        path = self.state / "directives" / (key + ".json")
+        item = read(path)
+        q = item["questions"][0]
+        q.pop("due")
+        q["checks"][-1]["kept"] = portfolio.stamp(time.time()-86401)
+        put(path, item)
+        self.assertEqual(self.collect()["reason"], "age")
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertIsNone(self.mgr("show", key)["questions"][0]["answer"])
+
+    def open_pr(self, key):
+        sha = self.git(self.root, "rev-parse", "HEAD")
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=sha))
+        pr = self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/1",
+                      "--sha", sha, "--decisions", "[]")
+        return pr["questions"][-1]["id"]
+
+    def test_reopened_before_answer(self):
+        key = self.accepted()
+        qid = self.open_pr(key)
+        put(self.file, dict(text="yes", quote="yes"))
+        self.answer(qid, "user")
+        put(self.home / "pr.json", dict(state="CLOSED"))
+        self.assertEqual(self.mgr("wait", "--wake")["pr_state"], "closed")
+        offline = self.home / "no-gh"
+        offline.touch()
+        self.assertEqual(self.collect()["event"], "none")
+        offline.unlink()
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=self.git(self.root, "rev-parse", "HEAD")))
+        event = self.collect()
+        self.assertEqual((event["event"], event["reason"], event["question_id"]),
+                         ("recheck", "reopened", None))
+        self.assertEqual(self.mgr("keep", qid, rc=1)["cause"], "answered")
+        reply = self.collect()
+        self.assertEqual(reply["event"], "answer")
+        q = self.mgr("show", key)["questions"][-1]
+        self.assertEqual(reply["pr_closed_at"], q["pr_closed_at"])
+        self.assertEqual(q["answer"]["quote"], "yes")
+        self.assertEqual(self.collect()["event"], "none")
+
+    def test_pr_reopened(self):
+        key = self.accepted()
+        qid = self.open_pr(key)
+        for head in (self.git(self.root, "rev-parse", "HEAD"), "0"*40):
+            put(self.home / "pr.json", dict(state="CLOSED"))
+            self.assertEqual(self.mgr("wait", "--wake")["pr_state"], "closed")
+            put(self.home / "pr.json", dict(state="OPEN", headRefOid=head))
+            event = self.collect()
+            self.assertEqual((event["event"], event["reason"], event["question_id"]),
+                             ("recheck", "reopened", None))
+            self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
+            self.assertIsNone(self.mgr("show", key).get("pr_state"))
+        put(self.home / "pr.json", dict(state="MERGED"))
+        self.assertEqual(self.collect()["pr_state"], "merged")
+        self.assertEqual(self.collect()["event"], "none")
+
+    def test_pr_close_revalidation(self):
+        key = self.accepted()
+        self.open_pr(key)
+        put(self.home / "pr.json", dict(state="CLOSED"))
+        self.assertEqual(self.mgr("wait", "--wake")["pr_state"], "closed")
+        offline = self.home / "no-gh"
+        offline.touch()
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertIsNone(self.mgr("show", key).get("pr_state"))
+        offline.unlink()
+        self.assertEqual(self.collect()["pr_state"], "closed")
+        self.assertEqual(self.collect()["event"], "none")
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=self.git(self.root, "rev-parse", "HEAD")))
+        self.assertEqual(self.collect()["reason"], "reopened")
+        self.assertEqual(self.collect()["event"], "none")
+        put(self.home / "pr.json", dict(state="MERGED"))
+        self.assertEqual(self.collect()["pr_state"], "merged")
+
+    def test_pr_replaced_before_collect(self):
+        key = self.accepted()
+        qid = self.open_pr(key)
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid="0"*40))
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
+        self.mgr("update", key, "--state", "accepted", "--task", "example")
+        fresh = self.open_pr(key)
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertEqual(self.project()["questions"][0]["id"], fresh)
+
+    def test_pr_unknown_and_due(self):
+        key = self.accepted()
+        self.open_pr(key)
+        offline = self.home / "no-gh"
+        offline.touch()
+        self.assertEqual(self.collect()["event"], "none")
+        offline.unlink()
+        self.assertEqual(self.collect()["event"], "none")
+        offline.touch()
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertEqual(self.collect()["reason"], "unknown")
+        path = self.state / "directives" / (key + ".json")
+        item = read(path)
+        item["questions"][0]["due"] = portfolio.stamp(time.time()-60)
+        put(path, item)
+        self.assertEqual(self.collect()["reason"], "due")
+        self.assertEqual(self.collect()["event"], "none")
+
     def test_pr_recheck(self):
         key = self.accepted()
         self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/1",
@@ -2069,7 +2381,9 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertFalse(self.mgr("show", key).get("pr_state"))
         (self.bin / "gh").write_text(GH.replace("MERGED", "CLOSED"))
         self.assertEqual(self.mgr("wait", "--collect")["pr_state"], "closed")
-        self.assertEqual(self.mgr("list")["directives"][0]["pr_state"], "closed")
+        item = self.mgr("list")["directives"][0]
+        self.assertEqual(item["pr_state"], "closed")
+        self.assertEqual(self.answer(item["questions"][0]["id"], "user", rc=1)["cause"], "closed")
         self.assertEqual(self.mgr("wait", "--collect")["event"], "none")
 
     def test_stop_and_reopen(self):
@@ -2223,6 +2537,197 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertFalse((self.state / "current.json").exists())
 
 
+class TestRecheckOrder(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.clock = stack.enter_context(patch.object(portfolio.time, "time"))
+        stack.enter_context(patch.object(sup.directives, "save"))
+        self.inbox = object.__new__(sup.directives.Inbox)
+        self.keep_args = SimpleNamespace(op="keep")
+
+    def start(self, due=None):
+        self.clock.return_value = 0
+        self.q = dict(id="question", at=portfolio.stamp(), scene="cli_prompt", answer=None,
+                      escalated=True, terminals={"ref": dict(turn=0, status="blocked")})
+        if due is not None:
+            self.q["due"] = portfolio.stamp(due)
+        self.item = dict(id="item", state="question", questions=[self.q], history=[])
+
+    def poll(self, unknown=False, consume=True):
+        readings = {}
+        if unknown is not None:
+            readings["question"] = {"ref": dict(identity_mismatch=True) if unknown else dict(status="blocked", turn=0)}
+        return self.inbox.poll([self.item], None, False, True, {}, consume=consume, readings=readings)
+
+    def keep(self):
+        sup.directives.maintain(self.item, self.q, self.keep_args)
+
+    def test_intermittent_terminal_reads(self):
+        self.start()
+        self.q["terminals"]["other"] = dict(turn=0, status="blocked")
+        live = dict(turn=0, status="blocked")
+
+        def read(first, other=live):
+            readings = {"question": {"ref": first, "other": other}}
+            return self.inbox.poll([self.item], None, False, True, {}, readings=readings)
+
+        for _ in range(3):
+            self.assertIsNone(read(None))
+            self.assertIsNone(read(live))
+        self.assertIsNone(read(None))
+        self.assertIsNone(read(live, None))
+        self.assertIsNone(self.poll(None))
+        self.assertEqual(read(live, None)["reason"], "unknown")
+        self.assertIsNone(read(live, None))
+        self.assertIsNone(read(live))
+        self.assertIsNone(read(live, None))
+        self.assertEqual(read(live, None)["reason"], "unknown")
+        self.assertIsNone(self.q["answer"])
+
+    def test_legacy_closed_answer(self):
+        for state, delivered in product(("open", "sha_changed"), (False, True)):
+            with self.subTest(state=state, delivered=delivered):
+                self.start()
+                self.item.update(state="pr", root="root", pr="url", sha="sha", pr_state="closed",
+                                 history=[dict(at=portfolio.stamp())])
+                self.q.update(scene="merge_approval", answer=dict(by="user", quote="yes"), delivered=delivered)
+                version = sup.directives.pr_version(self.item)
+                event = self.inbox.poll([self.item], None, False, True, {version: state})
+                self.assertEqual(event["reason"], "reopened")
+                self.assertNotIn("pr_state", self.item)
+                self.assertNotIn("pr_notice", self.item)
+                self.assertTrue(self.q["pr_closed_time_unknown"])
+                self.assertNotIn("pr_closed_at", self.q)
+                self.assertEqual(self.q["answer"]["quote"], "yes")
+                if not delivered:
+                    reply = self.inbox.poll([self.item], None, False, True, {version: state})
+                    self.assertEqual(reply["event"], "answer")
+                    self.assertTrue(reply["pr_closed_time_unknown"])
+                    self.assertNotIn("pr_closed_at", reply)
+                self.assertIsNone(self.poll())
+
+    def test_all_trigger_orders(self):
+        # Place the deadline before or after the age threshold, with a keep
+        # in either gap, both gaps, or neither. The outage lasts to the end.
+        for order in permutations(("unknown", "age", "due")):
+            for keeps in product((False, True), repeat=2):
+                with self.subTest(order=order, keeps=keeps):
+                    times = {}
+                    since = now = 0
+                    for reason, keep in zip(order, (*keeps, False)):
+                        now = since + 86400 if reason == "age" else now + 3600
+                        times[reason] = now
+                        if keep:
+                            since = now
+                    self.start(times["due"])
+                    for reason, keep in zip(order, (*keeps, False)):
+                        self.clock.return_value = times[reason]
+                        unknown = times[reason] >= times["unknown"]
+                        self.assertEqual(self.poll(unknown)["reasons"], [reason])
+                        self.assertIsNone(self.poll(unknown))
+                        if keep:
+                            self.keep()
+                    self.keep()
+                    self.assertIsNone(self.poll(True))
+                    self.clock.return_value += 86400
+                    self.assertEqual(self.poll(True)["reasons"], ["age"])
+                    self.assertIsNone(self.poll(True))
+
+    def test_recovery_order(self):
+        for sequence in ("keep-first", "recover-first", "no-keep"):
+            with self.subTest(sequence=sequence):
+                self.start()
+                self.assertEqual(self.poll(True)["reason"], "unknown")
+                if sequence == "keep-first":
+                    self.keep()
+                self.assertIsNone(self.poll(None))
+                self.assertIsNone(self.poll(True))
+                self.assertIsNone(self.poll(False))
+                if sequence == "recover-first":
+                    self.keep()
+                self.assertEqual(self.poll(True)["reason"], "unknown")
+                self.assertIsNone(self.poll(True))
+
+    def test_deadline_supersedes_age(self):
+        self.start(25 * 3600)
+        self.clock.return_value = 24 * 3600 + 1
+        self.assertEqual(self.poll()["reason"], "age")
+        self.clock.return_value = 25 * 3600 + 1
+        self.assertEqual(self.poll()["reason"], "due")
+        self.assertEqual(self.q["superseded"][0]["reason"], "age")
+        self.assertIsNone(self.poll())
+        self.keep()
+        self.assertIsNone(self.poll())
+
+    def test_deadline_between_collect_and_keep(self):
+        self.start(25 * 3600)
+        self.clock.return_value = 24 * 3600 + 1
+        self.assertEqual(self.poll()["reason"], "age")
+        self.clock.return_value = 25 * 3600 + 1
+        self.keep()
+        self.assertEqual(self.poll()["reason"], "due")
+        self.assertIsNone(self.poll())
+
+    def test_combined_and_deferred(self):
+        for wake in (False, True):
+            with self.subTest(wake=wake):
+                self.start(86400)
+                if wake:
+                    self.assertEqual(self.poll(True, consume=False)["reason"], "unknown")
+                self.clock.return_value = 86400
+                preview = self.poll(True, consume=False)
+                self.assertEqual(preview["reason"], "due")
+                self.assertEqual(preview["reasons"], ["due", "age", "unknown"])
+                with self.assertRaises(sup.hc.Failure) as error:
+                    self.keep()
+                self.assertEqual(error.exception.data["cause"], "not_delivered")
+                self.assertEqual(self.poll(True), preview)
+                self.keep()
+                self.assertIsNone(self.poll(True))
+
+    def test_end_before_collection(self):
+        self.start(0)
+        self.assertEqual(self.poll(consume=False)["reason"], "due")
+        result = self.inbox.poll([self.item], None, False, True, {},
+                                 readings={"question": {"ref": dict(finished=True)}})
+        self.assertEqual(result["event"], "closed")
+        self.assertIsNone(self.poll())
+        self.assertIsNone(self.q["answer"])
+
+    def test_pr_outage_recovery(self):
+        self.start()
+        self.item.update(state="pr", root="root", pr="url", sha="sha", history=[dict(at=portfolio.stamp())])
+        self.q.update(scene="merge_approval")
+        version = sup.directives.pr_version(self.item)
+
+        def poll(state):
+            return self.inbox.poll([self.item], None, False, True, {version: state})
+
+        self.assertIsNone(poll(None))
+        self.assertEqual(poll(None)["reason"], "unknown")
+        self.assertIsNone(self.poll(None))
+        self.assertIsNone(poll(None))
+        self.assertIsNone(poll("open"))
+        self.keep()
+        self.assertIsNone(poll(None))
+        self.assertEqual(poll(None)["reason"], "unknown")
+        self.assertEqual(poll("closed")["pr_state"], "closed")
+        self.assertEqual(poll("open")["reason"], "reopened")
+        self.assertIsNone(poll("open"))
+
+    def test_close_before_answer(self):
+        self.start()
+        self.item.update(state="pr", root="root", pr="url", sha="sha", history=[dict(at=portfolio.stamp())])
+        self.q.update(scene="merge_approval", answer=dict(by="user", quote="yes"))
+        version = sup.directives.pr_version(self.item)
+        result = self.inbox.poll([self.item], None, False, True, {version: "closed"})
+        self.assertEqual(result["pr_state"], "closed")
+        self.assertEqual(self.poll()["event"], "answer")
+        self.assertIsNone(self.poll())
+
+
 class TestWakeLogic(unittest.TestCase):
     def test_silent_changes(self):
         import tempfile
@@ -2344,6 +2849,8 @@ class TestCliCombinations(Sandbox):
 
                 self.assertEqual(receive()["event"], "directive")
                 self.mgr("update", key, "--state", "accepted", "--task", "example")
+                old = self.ask(key)["question_id"]
+                self.mgr("withdraw", old, "--reason", "resolved")
                 question = self.ask(key)["question_id"]
                 self.edit(supervisor, state="finished")
                 previous, supervisor = supervisor, f"t{i}"
@@ -2652,6 +3159,7 @@ class TestWaitGuard(unittest.TestCase):
             clock = stack.enter_context(patch.object(self.wake.time, "time"))
             space = SimpleNamespace(me="t1@1", sid="a", root="project", authorize=lambda: {})
             project = SimpleNamespace(projects={"a": {"root": space.root}}, policy={}, error=None)
+            stack.enter_context(patch.object(sup.directives, "save"))
             for state in ("merged", "closed"):
                 item = dict(id="item", root=space.root, project="a", state="pr",
                             sha="abc", pr="url", history=[dict(at="now")], questions=[])
@@ -2666,7 +3174,7 @@ class TestWaitGuard(unittest.TestCase):
                 for second in (100, 159, 160):
                     clock.return_value = second
                     checks = {sup.directives.pr_version(item): state} if second == 100 else {}
-                    result = sup.manager_command(args, space, "token", project, (True, False, checks))
+                    result = sup.manager_command(args, space, "token", project, (True, False, checks, {}))
                     if second < 160:
                         self.assertIsNone(result)
                 self.assertEqual(result["pr_state"], state)
