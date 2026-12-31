@@ -62,7 +62,8 @@ def arguments(argv, manager):
             handoff.add_parser(name)
         commands.add_parser("inbox").add_argument("number", nargs="?")
         commands.add_parser("open").add_argument("--cli", choices=("claude", "codex"), default="claude")
-        for name in ("adopt", "status", "policy", "pause", "resume"):
+        commands.add_parser("status").add_argument("--after-work", action="store_true")
+        for name in ("adopt", "policy", "pause", "resume"):
             commands.add_parser(name)
         commands.add_parser("init").add_argument("clone")
         register = commands.add_parser("link")
@@ -132,7 +133,7 @@ def task_counts(root):
     return counts
 
 
-def observe_all(watch, *, waiter=None, collect=False):
+def observe_all(watch, *, waiter=None, collect=False, after_work=False):
     if watch:
         terminals.authorize()
     while True:
@@ -168,7 +169,7 @@ def observe_all(watch, *, waiter=None, collect=False):
                 continue
             inbox = directives.Inbox(portfolio)
             trackers = {}
-            data = status(portfolio, inbox, samples, count, rates, trackers)
+            data = status(portfolio, inbox, samples, count, rates, trackers, after_work)
             if data is None:
                 continue
             if watch:
@@ -206,7 +207,7 @@ def answer_alerts(inbox, *, consume):
                 yield change
 
 
-def status(portfolio, inbox, samples, count, rates, trackers):
+def status(portfolio, inbox, samples, count, rates, trackers, after_work):
     projects = []
     for key, project in portfolio.projects.items():
         root = project["root"]
@@ -249,7 +250,8 @@ def status(portfolio, inbox, samples, count, rates, trackers):
         launch = llm.manager(wakeup.cli(terminals.supervisor()))
     except hc.Failure as exc:
         launch = exc.data
-    return dict(handoff=terminals.handoff_status(), manager_launch=launch, projects=projects, waiting_user=waiting,
+    handoff = terminals.handoff_status(portfolio.policy["handoff_minutes"] if after_work else None)
+    return dict(handoff=handoff, manager_launch=launch, projects=projects, waiting_user=waiting,
                 paused=PAUSE.exists(), policy_error=portfolio.error,
                 usage=rates, home=portfolio.home(), report=report, live_terminals=count,
                 finished=[directives.summary(d) for d in inbox.items
@@ -378,8 +380,10 @@ def command(args):
     if op == "inbox":
         with state_lock():
             return show_inbox(directives.Inbox(directives.include_closing(Portfolio())), args.number)
-    if op in ("status", "watch"):
-        return observe_all(op == "watch", waiter=args.waiter, collect=args.collect)
+    if op == "status":
+        return observe_all(False, after_work=args.after_work)
+    if op == "watch":
+        return observe_all(True, waiter=args.waiter, collect=args.collect)
     if op == "answer":
         terminals.authorize()
         args.pr_checks = directives.answer_checks(args.id)

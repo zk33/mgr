@@ -198,6 +198,10 @@ def register(root, me, registry, *, accepting=False):
         require(not expired(registry["handoff"]), "timeout")
         registry["handoff"]["state"] = "accepted"
         registry.pop("handoff_attempt", None)
+    if app != "claude":
+        registry.pop("registered_at", None)
+    elif registry.get("ref") != ref or not registry.get("registered_at"):
+        registry["registered_at"] = stamp()
     registry.update(ref=ref, refs=refs)
     write(CURRENT, registry)
     try:
@@ -237,7 +241,7 @@ def launch_tab(space, cli, old=None):
     return t
 
 
-def handoff_status():
+def handoff_status(minutes):
     registry = registry_snapshot()
     ref = registry.get("ref")
     offer = registry.get("handoff") or {}
@@ -246,6 +250,8 @@ def handoff_status():
     due = None if used is None else used >= HANDOFF_PERCENT
     if ref and registry.get("handoff_attempt") == ref:
         due = False
+    elif ref and minutes and registry.get("registered_at") and age(registry["registered_at"]) >= minutes * 60:
+        due = True
     return dict(due=due, used_percent=used, state=state, reason=offer.get("reason"))
 
 
