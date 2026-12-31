@@ -47,13 +47,23 @@ def fail(kind):
 def opt(flag):
     return args[args.index(flag)+1]
 
+def set_state(t, state):
+    status = None
+    if state:
+        status = {"state":state}
+        app = (t.get("status") or {}).get("app")
+        if app:
+            status["app"] = app
+    if status != t.get("status"):
+        t.update(status=status, status_ms=int(time.time()*1000))
+
 if tool == "codex" and args[:1] == ["queue"]:
     if w.get("queue_error"):
         fail("queue_failed")
     if not w.get("queue_stall"):
         target = terms[w.get("queue_target", os.environ["HC_TERMINAL_ID"])]
         target["turn"] += 1
-        target["status"] = {"app":"codex", "state":"working"}
+        set_state(target, "working")
     finish({})
 if tool == "mgr-notify":
     sys.exit()
@@ -84,7 +94,7 @@ if tool == "herdr-app":
         if "spaces" in w:
             finish({"spaces":w["spaces"]})
         if w.get("block_on_sync"):
-            terms[w["block_on_sync"]]["status"] = {"state":"blocked"}
+            set_state(terms[w["block_on_sync"]], "blocked")
         if w.get("drop_on_sync"):
             w["missing"] = w["drop_on_sync"]
         spaces = {}
@@ -151,9 +161,12 @@ if cmd == "run":
     a = w["addresses"].pop(0) if w.get("addresses") else "t"+str(w["counter"])
     labels = dict(args[i+1].split("=",1) for i,x in enumerate(args) if x=="--label")
     argv = args[args.index("--")+1:] if "--" in args else []
+    command = Path(argv[0]).name if argv else "claude"
+    app = "claude-code" if command == "claude" else command
     terms[a] = dict(address=a, created_ms=w["counter"], name=opt("--name"), labels=labels,
                     pid=int(os.environ["TEST_PID"]), parent=None, foreground=None, where=None,
-                    argv=argv, state=w.get("state","live"), turn=1, status=w.get("status",{"state":"idle","app":argv[0] if argv else "claude"}))
+                    argv=argv, state=w.get("state","live"), turn=1,
+                    status_ms=int(time.time()*1000), status=w.get("status",{"state":"idle","app":app}))
     finish({"address":a})
 a = args[1]
 if a not in terms or w.get("missing") == a:
@@ -167,7 +180,7 @@ if cmd == "label":
 if cmd == "get":
     if w.get("startup", {}).get(a):
         state = w["startup"][a].pop(0)
-        t["status"] = {"state":state} if state else None
+        set_state(t, state)
     if w.get("offline") == a:
         fail("offline")
     finish(t)
@@ -185,7 +198,8 @@ if cmd == "wait":
     if w.get("events"):
         event = w["events"].pop(0)
         if not w["events"]:
-            t.update(status={"state":"done"},turn=2)
+            set_state(t, "done")
+            t["turn"] = 2
         if event is None:
             finish(None)
         finish({"reason":event})
@@ -292,6 +306,8 @@ class Commands(unittest.TestCase):
 
     def edit(self, a="t2", **changes):
         terms = self.world()["terms"]
+        if "status" in changes and changes["status"] != terms[a].get("status"):
+            changes.setdefault("status_ms", int(time.time()*1000))
         terms[a].update(changes)
         self.put(terms=terms)
 
@@ -321,7 +337,8 @@ class Commands(unittest.TestCase):
         w = self.world()
         w["counter"] += 1
         term = dict(address=address, name=None, created_ms=w["counter"], state="live",
-                    turn=1, status={"state":"idle","app":"claude"}, pid=os.getpid(), parent=None,
+                    turn=1, status_ms=int(time.time()*1000), status={"state":"idle","app":"claude-code"},
+                    pid=os.getpid(), parent=None,
                     foreground={"pid":os.getpid()+1, "name":"codex"}, where="Work / Shell",
                     labels={"herdr.space":"work", "herdr.tab":"tab-"+address})
         w["terms"][address] = dict(term, **changes)

@@ -15,7 +15,9 @@ RECEIVERS = STATE / "receivers"
 
 def cli(t):
     app = ((t or {}).get("status") or {}).get("app")
-    return app if app in ("claude", "codex") else "unknown"
+    if app in ("claude-code", "claude"):
+        return "claude"
+    return "codex" if app == "codex" else "unknown"
 
 
 def thread(t):

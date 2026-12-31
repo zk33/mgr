@@ -593,6 +593,13 @@ class TestTerminals(Sandbox):
         self.assert_settings_failed()
         self.assertEqual(self.exclude.read_text().splitlines().count("/.claude/settings.local.json"), 1)
 
+    def test_claude_code_supervisor(self):
+        self.env["CODEX_THREAD_ID"] = "inherited"
+        self.invoke("init", self.control)
+        self.edit("t1", status=dict(app="claude-code", state="working"))
+        self.assertEqual(self.invoke("adopt")["usage_settings"], "ready")
+        self.assertEqual(self.invoke("open", "--cli", "codex")["cli"], "claude")
+
     def test_adopt(self):
         self.invoke("init", self.control)
         self.invoke("adopt", me="", rc=1)
@@ -638,7 +645,7 @@ class TestTerminals(Sandbox):
     def prepare_wake(self):
         self.boot()
         self.lease.unlink()
-        self.edit("t2", status={"state": "done", "app": "claude"})
+        self.edit("t2", status={"state": "done", "app": "claude-code"})
         self.project()
         put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time()-121)))
         return ("wake", "a", "--turn", "1")
@@ -763,13 +770,15 @@ class TestTerminals(Sandbox):
         self.assertEqual(self.project()["state"], "absent")
         me = self.invoke("start", "a")["ref"].split("@")[0]
         self.assertEqual(self.term(me)["argv"], ["claude", "/mgr"])
+        self.assertEqual(self.term(me)["status"]["app"], "claude-code")
         self.setup_manager(me)
         self.ready(me)
+        self.assertEqual(self.project()["cli"], "claude")
         self.assertEqual(self.project()["state"], "ready")
         self.invoke("wake", "a", "--turn", "1", rc=1)
         put(self.lease, dict(read(self.lease), at=portfolio.stamp(time.time()-91)))
         self.assertEqual(self.project()["state"], "busy")
-        self.edit(me, status={"state": "done", "app": "claude"})
+        self.edit(me, status={"state": "done", "app": "claude-code"})
         self.assertEqual(self.project()["state"], "busy")
         put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time()-121)))
         self.assertEqual(self.project()["state"], "lapsed")
@@ -815,7 +824,7 @@ class TestTerminals(Sandbox):
         q = self.ask(key)["question_id"]
         put(self.file, dict(CHOICE, text="yes"))
         self.answer(q)
-        self.edit("t2", status={"state": "done", "app": "claude"})
+        self.edit("t2", status={"state": "done", "app": "claude-code"})
         self.assertEqual(self.project()["state"], "in_progress")
         put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time()-121)))
         first = self.invoke("watch")
@@ -1854,7 +1863,7 @@ class TestCodex(Sandbox):
         self.assertFalse(self.invoke("watch", "--collect")["changes"])
         self.assertGreater(read(self.state / "wake/t1@1.cooldown"), time.time()+55)
         self.assertEqual(len(self.calls("codex", "queue")), 1)
-        self.edit("t1", status=dict(app="claude", state="done"))
+        self.edit("t1", status=dict(app="claude-code", state="done"))
         self.assertEqual(self.invoke("watch", "--wake", rc=1)["cause"], "not_codex")
         self.edit("t1", status=dict(app="codex", state="done"))
         del self.env["CODEX_THREAD_ID"]
@@ -1910,10 +1919,10 @@ class TestCodex(Sandbox):
         self.assertEqual(self.mgr("wait", "--collect")["event"], "none")
 
     def test_claude_sent(self):
-        self.edit("t2", status=dict(app="claude", state="done"))
+        self.edit("t2", status=dict(app="claude-code", state="done"))
         self.boot()
         self.assign()
-        self.edit("t2", status=dict(app="claude", state="done"))
+        self.edit("t2", status=dict(app="claude-code", state="done"))
         self.assertFalse(self.project()["wake_allowed"])
         self.guards.pop("t2").close()
         self.lease.unlink()
@@ -2317,7 +2326,7 @@ class TestCliCombinations(Sandbox):
         self.setup_manager()
         self.env["CODEX_THREAD_ID"] = "local-manager"
         supervisor = "t1"
-        for i, (app, manager) in enumerate(product(("claude", "codex"), repeat=2), 3):
+        for i, (app, manager) in enumerate(product(("claude-code", "codex"), repeat=2), 3):
             with self.subTest(supervisor=app, manager=manager):
                 self.edit(supervisor, status=dict(app=app, state="done"))
                 self.edit("t2", status=dict(app=manager, state="done"))
@@ -2338,7 +2347,7 @@ class TestCliCombinations(Sandbox):
                 question = self.ask(key)["question_id"]
                 self.edit(supervisor, state="finished")
                 previous, supervisor = supervisor, f"t{i}"
-                replacement = "claude" if app == "codex" else "codex"
+                replacement = "claude-code" if app == "codex" else "codex"
                 self.plain(supervisor, status=dict(state="idle", app=replacement))
                 self.invoke("adopt", me=supervisor)
                 self.assertEqual(self.invoke("status", me=supervisor)["projects"][0]["questions"][0]["id"],
@@ -2436,7 +2445,7 @@ class TestWaitGuard(unittest.TestCase):
             with self.assertRaises(terms.hc.Failure) as failure:
                 waiter.confirm()
             self.assertEqual(failure.exception.data["result"], "wake_failed")
-        self.get.return_value = dict(self.me, status=dict(state="done", app="claude"))
+        self.get.return_value = dict(self.me, status=dict(state="done", app="claude-code"))
         with self.assertRaises(terms.hc.TerminalGone):
             waiter.check()
         self.queue.assert_not_called()
@@ -2667,6 +2676,8 @@ class TestWaitGuard(unittest.TestCase):
     def test_busy_and_blocked_do_not_expire(self):
         for state in ("working", "blocked"):
             busy = dict(self.me, status=dict(state=state, app="codex"))
+            if state == "blocked":
+                busy["status"]["kind"] = "permission"
             self.get.return_value = busy
             waiter = self.wake.Wait()
             waiter.send("test")
