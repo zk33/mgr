@@ -100,7 +100,9 @@ def arguments(argv, manager):
         assign.add_argument("--condition", required=True)
         assign.add_argument("--file", type=Path, required=True)
         commands.add_parser("note").add_argument("--file", type=Path, required=True)
-        commands.add_parser("report").add_argument("--done", action="store_true")
+        report = commands.add_parser("report")
+        report.add_argument("--done", action="store_true")
+        report.add_argument("--local", action="store_true")
     answer = commands.add_parser("answer")
     answer.add_argument("id")
     answer.add_argument("--file", type=Path, required=True)
@@ -245,8 +247,10 @@ def status(portfolio, inbox, samples, count, rates, trackers, after_work):
                              answers_held=[q["id"] for q in directives.outstanding(filter(directives.held, items))],
                              directives=[directives.summary(d) for d in items],
                              questions=[q for d in items for q in directives.pending(d)]))
-    report = directives.report(inbox.items, portfolio.policy["report_hours"])
+    report = directives.report(inbox)
     report.pop("decisions")
+    local = directives.report(inbox, local=True)
+    report.update(local_pending=local["pending"], local_progress=len(local.get("progress", [])))
     waiting = [dict(project=p["id"], manager=p["manager"], question=q)
                for p in projects for q in p["questions"] if q["answerer"] == "user"]
     try:
@@ -308,6 +312,8 @@ def changes(summary, *, consume=True):
     current = {"": dict(home={k: v for k, v in summary["home"].items() if k != "fetched_at"},
                         report=summary["report"]["due"] and time.strftime("%Y-%m-%d"),
                         paused=summary["paused"])}
+    if summary["report"].get("local_pending") or summary["report"].get("local_progress"):
+        current[""]["local_report"] = time.strftime("%Y-%m-%d")
     for p in summary["projects"]:
         current[p["id"]] = dict(state=p["state"], goal=[p["goal"], p["goal_hash"], p["goal_error"]],
                                 wake_allowed=p["wake_allowed"], wake_failed=p["wake_failed"])
@@ -328,7 +334,7 @@ def changes(summary, *, consume=True):
                 continue
             if kind == "state" and new not in ("ready", "absent", "attention", "unknown", "lapsed"):
                 continue
-            if old != new and (kind not in ("report", "wake_allowed", "wake_failed") or new):
+            if old != new and (kind not in ("report", "local_report", "wake_allowed", "wake_failed") or new):
                 result.append({"project": key or None, "kind": kind, "from": old, "to": new})
     if not consume:
         # Advance silent transitions even while unrelated notifications are pending.
@@ -407,14 +413,14 @@ def command(args):
             if args.daily:
                 require(args.target is None and args.quote is None and not sys.stdin.isatty())
                 portfolio = Portfolio()
-                book = load(directives.DECISIONS, {})
-                require(book.get("shown_at") and not book.get("saved")
-                        and book.get("repo") == portfolio.config.get("repo"), "no_report")
+                repo = portfolio.config.get("repo")
+                book = load(directives.DECISIONS, {}).get(repo, {})
+                require(book.get("shown_at") and not book.get("saved"), "no_report")
                 url = portfolio.save_daily(sys.stdin.read(601))
                 with state_lock():
-                    book = load(directives.DECISIONS)
-                    book["saved"] = url
-                    write(directives.DECISIONS, book)
+                    books = load(directives.DECISIONS)
+                    books[repo]["saved"] = url
+                    write(directives.DECISIONS, books)
                 return dict(pushed=True, saved=url)
             result = Portfolio().save(args.target, args.quote, args.retry)
             with state_lock():
@@ -509,16 +515,10 @@ def locked_command(args):
         reply = directives.answer(item, q, args, portfolio.policy)
         acknowledge(item, q)
         return reply
-    if op in ("report", "note"):
-        hours = portfolio.policy["report_hours"]
-        if op == "note":
-            return directives.report(inbox.items, hours, note=parse(args.file.read_text()))
-        repo = portfolio.config.get("repo")
-        if args.done:
-            book = load(directives.DECISIONS, {})
-            require(repo and book.get("repo") == repo and book.get("saved"), "no_report")
-            return directives.report(inbox.items, hours, done=True)
-        return directives.show_report(inbox.items, hours, repo)
+    if op == "note":
+        return directives.report(inbox, note=parse(args.file.read_text()))
+    if op == "report":
+        return directives.report(inbox, show=not args.done, done=args.done, local=args.local)
     p = portfolio.project(args.id)
     space = hc.Space(*hc.identity(p["root"], require_git=True))
     items = inbox.for_root(space.root)
@@ -540,7 +540,7 @@ def locked_command(args):
         require(not PAUSE.exists(), "paused")
         item = directives.assign(dict(p, kind=args.kind), args.file.read_text(), args.condition,
                                  fingerprint,
-                                 terminals.current(), obs.reference)
+                                 terminals.current(), obs.reference, portfolio.config["repo"])
         acknowledge(item)
         return item
 

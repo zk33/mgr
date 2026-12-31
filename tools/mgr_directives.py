@@ -7,7 +7,7 @@ import re
 import unicodedata
 
 import mgr_hc as hc
-from mgr_portfolio import MAIN, STATE, SCENES, FIXED, age, git, load, parse, require, revision, stamp, text, write
+from mgr_portfolio import MAIN, STATE, SCENES, FIXED, age, digest, git, load, parse, require, revision, stamp, text, write
 
 FILES = STATE / "directives"
 ACTIVE = {"sent", "received", "accepted", "question"}
@@ -64,14 +64,14 @@ def move(item, state):
     item["state"] = state
 
 
-def assign(project, body, condition, goal_hash, supervisor, manager):
+def assign(project, body, condition, goal_hash, supervisor, manager, home_repo):
     fields(dict(body=body, condition=condition), ("body", "condition"))
     require(len(condition) <= 200 and condition.splitlines() == [condition])
     prefix = datetime.now().strftime("D-%Y%m%d-")
     number = max((int(f.stem[len(prefix):]) for f in FILES.glob(prefix + "*.json")), default=0) + 1
     item = dict(id=prefix + f"{number:03d}", project=project["id"], repo=project["repo"], root=project["root"],
                 condition=condition, goal_hash=goal_hash, kind=project["kind"], body=body,
-                supervisor_ref=supervisor, receiver_ref=manager, task=None, issue=None,
+                home_id=digest(home_repo), supervisor_ref=supervisor, receiver_ref=manager, task=None, issue=None,
                 pr=None, note=None, decisions=[], questions=[], history=[])
     move(item, "sent")
     save(item)
@@ -319,43 +319,50 @@ def update(item, args, inbox):
 NO_NOTE = object()
 
 
-def report(items, hours, done=False, note=NO_NOTE):
-    book = load(DECISIONS, dict(notes=[], reported=[], since=stamp()))
+def report(inbox, *, show=False, done=False, local=False, note=NO_NOTE):
+    repo = inbox.portfolio.config.get("repo")
+    hours = inbox.portfolio.policy["report_hours"]
+    if not repo:
+        require(not show and not done and note is NO_NOTE, "not_initialized")
+        return dict(decisions=[], pending=0, due=False)
+    # Unscoped legacy notes and directives stay local: their destination is unknown.
+    books = load(DECISIONS, {})
+    book = books if local else books.get(repo, dict(notes=[], reported=[], since=stamp()))
+    home_id = None if local else digest(repo)
+    since_key = "local_since" if local else "since"
+    items = [d for d in inbox.items if d.get("home_id") == home_id]
     if note is not NO_NOTE:
         values = fields(note, (*FIELDS, "project"))
         book["notes"].append(decision(values, values["project"], "supervisor"))
     rows = []
-    for key, entries, pr in [("note", book["notes"], None)] + [
+    for key, entries, pr in [("note", book.get("notes", []), None)] + [
             (d["id"], d["decisions"], d.get("pr")) for d in items]:
         for i, entry in enumerate(entries):
             uid = f"{key}/{i}"
-            if uid not in book["reported"]:
+            if uid not in book.get("reported", []):
                 rows.append(dict(entry, id=uid, pr=entry.get("pr") or pr))
     if done:
-        book.pop("saved", None)
-        book["reported"].extend(row["id"] for row in rows if row["id"] in book.get("shown", []))
-        book.update(since=book.pop("shown_at", None) or stamp(), shown=[])
+        require(book.get("shown_at") if local else book.pop("saved", None), "no_report")
+        shown = book.pop("shown", [])
+        book.setdefault("reported", []).extend(row["id"] for row in rows if row["id"] in shown)
+        book[since_key] = book.pop("shown_at")
         rows = [row for row in rows if row["id"] not in book["reported"]]
-    if done or note is not NO_NOTE or not DECISIONS.exists():
-        write(DECISIONS, book)
-    since = book["since"]
-    changed = any(d["history"][-1]["at"] > since for d in items)
-    return dict(decisions=rows, pending=len(rows), since=since,
-                due=bool((rows or changed) and age(since) >= hours * 3600))
-
-
-def show_report(items, hours, repo):
-    result = report(items, hours)
-    book = load(DECISIONS)
-    result["progress"] = [summary(d) for d in items if d["history"][-1]["at"] > result["since"]]
-    if book.get("repo") != repo:
-        book.pop("saved", None)
-        book["repo"] = repo
-    if book.get("saved"):
-        return dict(result, saved=book["saved"])
-    book["shown_at"] = stamp() if result["progress"] or result["decisions"] else None
-    book["shown"] = [d["id"] for d in result["decisions"]]
-    write(DECISIONS, book)
+    since = book.get(since_key) or book.get("since") or stamp()
+    changed = [d for d in items if d["history"][-1]["at"] > since
+               or (local and since_key not in book and d["state"] in OPEN)]
+    result = dict(decisions=rows, pending=len(rows), since=since,
+                  due=bool((rows or changed) and age(since) >= hours * 3600))
+    if show or local:
+        result["progress"] = [summary(d) for d in changed]
+    if show:
+        if not local and book.get("saved"):
+            return dict(result, saved=book["saved"])
+        book["shown_at"] = stamp() if changed or rows else None
+        book["shown"] = [d["id"] for d in rows]
+    if show or done or note is not NO_NOTE or (not local and repo not in books):
+        if not local:
+            books[repo] = book
+        write(DECISIONS, books)
     return result
 
 
