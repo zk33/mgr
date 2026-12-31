@@ -333,19 +333,24 @@ def report(items, hours, done=False, note=NO_NOTE):
                 rows.append(dict(entry, id=uid, pr=entry.get("pr") or pr))
     if done:
         book["reported"].extend(row["id"] for row in rows if row["id"] in book.get("shown", []))
-        book.update(since=stamp(), shown=[])
+        book.update(since=book.pop("shown_at", None) or stamp(), shown=[])
         rows = [row for row in rows if row["id"] not in book["reported"]]
     if done or note is not NO_NOTE or not DECISIONS.exists():
         write(DECISIONS, book)
-    return dict(decisions=rows, pending=len(rows), due=bool(rows and age(book["since"]) >= hours * 3600))
+    since = book["since"]
+    changed = any(d["history"][-1]["at"] > since for d in items)
+    return dict(decisions=rows, pending=len(rows), since=since,
+                due=bool((rows or changed) and age(since) >= hours * 3600))
 
 
 def show_report(items, hours):
-    summary = report(items, hours)
+    result = report(items, hours)
     book = load(DECISIONS)
-    book["shown"] = [d["id"] for d in summary["decisions"]]
+    result["progress"] = [summary(d) for d in items if d["history"][-1]["at"] > result["since"]]
+    book["shown_at"] = stamp() if result["progress"] or result["decisions"] else None
+    book["shown"] = [d["id"] for d in result["decisions"]]
     write(DECISIONS, book)
-    return summary
+    return result
 
 
 def pr_version(item):

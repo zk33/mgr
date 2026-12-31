@@ -140,10 +140,10 @@ class Sandbox(unittest.TestCase):
         self.policy = self.control / "policy.json"
         self.spec = dict(id="a", repo="example/project")
 
-    def invoke(self, *args, me="t1", rc=0, manager=False, cwd=None):
+    def invoke(self, *args, me="t1", rc=0, manager=False, cwd=None, stdin=None):
         argv = [TOOLS / "mgr-hc", "directive"] if manager else [TOOLS / "mgr-sup"]
         p = subprocess.run([*argv, *args], cwd=cwd or (self.root if manager else self.control),
-                           env=dict(self.env, HC_TERMINAL_ID=me), text=True, capture_output=True, timeout=30)
+                           env=dict(self.env, HC_TERMINAL_ID=me), input=stdin, text=True, capture_output=True, timeout=30)
         if rc is None:
             return p.returncode, json.loads(p.stdout)
         self.assertEqual(p.returncode, rc, (args, p.stdout, p.stderr))
@@ -429,6 +429,25 @@ class TestPortfolio(Sandbox):
         sha = self.commit(editor)
         self.git(self.control, "fetch", "origin")
         return sha
+
+    def test_daily_remote_change(self):
+        self.setup_home()
+        original = self.save()["approved"]
+        put(self.file, dict(CHOICE, project="a"))
+        self.invoke("note", "--file", self.file)
+        self.invoke("report")
+        folder = self.control / "reports"
+        folder.symlink_to(self.home)
+        self.invoke("save", "--daily", stdin="判断", rc=1)
+        folder.unlink()
+        (self.home / "public").touch()
+        self.assertEqual(self.invoke("save", "--daily", stdin="判断", rc=1)["cause"], "not_private")
+        (self.home / "public").unlink()
+        sha = self.advance_remote()
+        self.assertEqual(self.invoke("save", "--daily", stdin="判断", rc=1)["cause"], "behind")
+        self.assertEqual(self.git(self.control, "rev-parse", "HEAD"), original)
+        self.assertEqual(self.git(self.home / "remotes/control", "rev-parse", "main"), sha)
+        self.assertFalse(folder.exists())
 
     def test_align_and_save(self):
         self.setup_home()
@@ -1548,6 +1567,55 @@ test ! -f"""))
         before = path.stat().st_mtime_ns
         self.invoke("status")
         self.assertEqual(path.stat().st_mtime_ns, before)
+
+    def test_daily_report(self):
+        self.boot()
+        body = "# 日報\n確認中。次は結果を共有。\n"
+        self.assertFalse(self.invoke("report")["progress"])
+        self.assertEqual(self.invoke("save", "--daily", stdin=body, rc=1)["cause"], "no_report")
+        self.assign()
+        path = self.state / "decisions.json"
+        put(path, dict(read(path), since=portfolio.stamp(time.time() - 90000)))
+        report = self.invoke("report")
+        self.assertTrue(report["due"])
+        self.assertEqual(report["pending"], 0)
+        self.assertEqual(report["progress"][0]["state"], "sent")
+        head = self.git(self.control, "rev-parse", "HEAD")
+        self.goal.write_text("draft")
+        self.invoke("save", "--daily", stdin=body, rc=1)
+        self.git(self.control, "add", "goals/a.md")
+        self.goal.write_text(GOAL)
+        self.invoke("save", "--daily", stdin=body, rc=1)
+        self.assertEqual(self.git(self.control, "show", ":goals/a.md"), "draft")
+        self.git(self.control, "add", "goals/a.md")
+        result = self.invoke("save", "--daily", stdin=body)
+        name = result["path"]
+        self.assertEqual(name, time.strftime("reports/%Y-%m-%d.md"))
+        remote = self.home / "remotes/control"
+        self.assertEqual(self.git(remote, "diff", "--name-status", head, "main"), "A\t" + name)
+        self.assertEqual(self.git(remote, "show", "main:" + name), body.strip())
+        self.assertEqual((self.control / name).read_text(), body)
+        self.assertFalse(self.git(self.control, "status", "--porcelain"))
+        self.invoke("save", "--daily", stdin=body, rc=1)
+        self.invoke("report", "--done")
+        self.assertFalse(self.invoke("report")["progress"])
+
+    def test_daily_unpushed(self):
+        self.setup_home()
+        (self.home / "fail-push").touch()
+        head = self.save()["approved"]
+        put(self.file, dict(CHOICE, project="a"))
+        self.invoke("note", "--file", self.file)
+        self.invoke("report")
+        (self.home / "fail-push").unlink()
+        self.assertEqual(self.invoke("save", "--daily", stdin="判断", rc=1)["cause"], "behind")
+        self.assertEqual(self.git(self.control, "rev-parse", "HEAD"), head)
+        self.invoke("save", "--retry")
+        (self.home / "fail-push").touch()
+        self.assertFalse(self.invoke("save", "--daily", stdin="判断")["pushed"])
+        (self.home / "fail-push").unlink()
+        self.assertTrue(self.invoke("save", "--retry")["pushed"])
+        self.assertEqual(self.invoke("report")["pending"], 1)
 
     def test_policy_report(self):
         key = self.accepted()

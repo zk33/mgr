@@ -439,7 +439,11 @@ class Portfolio:
             if self.approved:
                 changed = git(self.root, "diff", "--name-only", "-z", "--no-renames",
                               self.approved, self.latest, "--")
-                require(all(allowed(n) for n in changed.split("\0") if n), "unexpected_file")
+                for name in filter(None, changed.split("\0")):
+                    if re.fullmatch(r"reports/[0-9]{4}-[0-9]{2}-[0-9]{2}\.md", name):
+                        blob(self.root, self.latest, name)  # Reject links even with explicit approval.
+                    else:
+                        require(allowed(name), "unexpected_file")
             projects = snapshot(self.config, self.latest)[0]
             self.align_main()
             return self.record(self.latest, args.quote, projects, False)
@@ -501,6 +505,47 @@ class Portfolio:
         tree, _ = self.candidate(head)
         snapshot(self.config, tree)
         return self.home_diff(tree)
+
+    def save_daily(self, body):
+        require(text(body) and len(body) <= 600 and "\0" not in body)
+        root = self.root
+        head, latest = self.save_base()
+        require(head == latest == self.approved, "behind")
+        name = datetime.now().date().isoformat() + ".md"
+        path = "reports/" + name
+        require(not git(root, "status", "--porcelain", "--untracked-files=all",
+                        "--ignore-submodules=none"), "local_changes")
+        require(not git(root, "ls-tree", head, "--", path), "already_exists")
+        directory = Path(root) / "reports"
+        require(not directory.is_symlink() and not git(root, "ls-files", "--stage", "--", path),
+                "unexpected_file")
+
+        # Build from the approved tree and literal input, independent of filters and the user's index.
+        with tempfile.TemporaryDirectory(dir=STATE) as folder:
+            source, index = Path(folder) / name, Path(folder) / "index"
+            source.write_text(body, encoding="utf-8")
+            oid = git(root, "hash-object", "-w", "--no-filters", str(source)).strip()
+            add = ("update-index", "--add", "--cacheinfo", "100644", oid, path)
+            git(root, "read-tree", head, index=index)
+            git(root, *add, index=index)
+            tree = git(root, "write-tree", index=index).strip()
+        require(git(root, "diff", "--name-status", "--no-renames", "-z", head, tree, "--")
+                == "A\0" + path + "\0", "unexpected_file")
+        directory.mkdir(exist_ok=True)
+        fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with open(name, "x", encoding="utf-8", opener=lambda n, flags: os.open(n, flags, 0o600, dir_fd=fd)) as f:
+                f.write(body)
+        finally:
+            os.close(fd)
+        commit = git(root, "commit-tree", tree, "-p", head, "-m", "Add " + path).strip()
+        git(root, "update-ref", "refs/heads/main", commit, head)
+        git(root, *add)
+        with state_lock():
+            self.approvals = load(APPROVALS)
+            require(self.config == load(CONFIG) and self.approvals["home"]["sha"] == head, "changed")
+            self.record(commit, None, self.projects, True)
+        return dict(self.publish(commit, latest), path=path)
 
     def save(self, target, quote, retry):
         if retry:

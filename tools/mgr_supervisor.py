@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import sys
 import time
 import uuid
 
@@ -74,7 +75,9 @@ def arguments(argv, manager):
         diff.add_argument("--draft", action="store_true")
         save = commands.add_parser("save")
         save.add_argument("target", nargs="?")
-        save.add_argument("--retry", action="store_true")
+        mode = save.add_mutually_exclusive_group()
+        mode.add_argument("--retry", action="store_true")
+        mode.add_argument("--daily", action="store_true")
         save.add_argument("--quote")
         commands.add_parser("seen").add_argument("ids", nargs="+")
         cancel = commands.add_parser("cancel")
@@ -400,6 +403,10 @@ def command(args):
             return Portfolio().draft()
         if op == "save":
             terminals.authorize()
+            if args.daily:
+                require(args.target is None and args.quote is None and not sys.stdin.isatty())
+                require(load(directives.DECISIONS, {}).get("shown_at"), "no_report")
+                return Portfolio().save_daily(sys.stdin.read(601))
             result = Portfolio().save(args.target, args.quote, args.retry)
             with state_lock():
                 directives.Inbox(Portfolio())
