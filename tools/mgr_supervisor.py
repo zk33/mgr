@@ -41,7 +41,7 @@ def arguments(argv, manager):
         ask.add_argument("--scene", required=True)
         ask.add_argument("--target")
         ask.add_argument("--terminal", action="append", default=[])
-        ask.add_argument("--due")
+        ask.add_argument("--due", nargs="?", const="")
         withdraw = commands.add_parser("withdraw")
         withdraw.add_argument("id")
         withdraw.add_argument("--answered", action="store_true")
@@ -153,13 +153,20 @@ def observe_all(watch, *, waiter=None, collect=False, view=None):
         if view:
             try:
                 tabs = hc.Space.shown(timeout=3)
-                shown = {hc.ref(t): tabs[t["address"]] for t in hc.listing() if t["address"] in tabs}
             except hc.ERRORS:
-                shown = {}
+                tabs = {}
             try:
                 supervisor = terminals.supervisor()
             except hc.ERRORS:
                 supervisor = None
+            # Only get responses have creation times. terminal_state already
+            # fetched the details of the manager and each member of its space.
+            details = [supervisor]
+            for _, _, sample in samples.values():
+                if sample:
+                    manager, _, members = sample
+                    details.extend([manager, *members])
+            shown = {hc.ref(t): tabs[t["address"]] for t in details if t and t["address"] in tabs}
         else:
             try:
                 count = len(hc.listing())
@@ -278,6 +285,8 @@ def answer_alerts(inbox, *, consume):
                     q["waiting_notified"] = stamp()
                     directives.save(item)
                 change = {"project": item["project"], "kind": "answer_waiting", "from": None, "to": q["id"]}
+                if q.get("number"):
+                    change["number"] = q["number"]
                 if directives.held(item):
                     change["held"] = True
                 yield change
@@ -314,8 +323,8 @@ def status(portfolio, inbox, samples, count, rates, trackers):
                              goal_fetched_at=fetch.get("at"), goal_error=fetch.get("error"),
                              closing=key in portfolio.closing,
                              unasked=trackers[key].summary() if key in trackers else None,
-                             answers_waiting=[q["id"] for q in directives.outstanding(items)],
-                             answers_held=[q["id"] for q in directives.outstanding(filter(directives.held, items))],
+                             answers_waiting=cards.answer_numbers(directives.outstanding(items)),
+                             answers_held=cards.answer_numbers(directives.outstanding(filter(directives.held, items))),
                              directives=[directives.summary(d) for d in items],
                              questions=[q for d in items for q in directives.pending(d)]))
     report = directives.report(inbox.items, portfolio.policy["report_hours"])
@@ -675,10 +684,16 @@ def manager_command(args, space, token, portfolio, observations):
     if args.op == "ask":
         policy = dict(portfolio.policy, supervisor_answers=[]) if key in portfolio.closing else portfolio.policy
         require(args.scene != "merge_approval", "use_pr")
-        card = cards.validate(args.file.read_text(), args.scene, target=args.target,
-                              terminals=args.terminal, due=args.due)
+        if args.due is not None:
+            raise hc.Failure("rejected", 1, cause="invalid", hint="--due は使えません。" + cards.DUE_HINT)
+        card = cards.validate(args.file.read_text(), args.scene, target=args.target, terminals=args.terminal)
         refs = {ref: directives.snapshot(space.target(ref)) for ref in dict.fromkeys(card.get("terminals", []))}
-        return directives.ask(item, args.scene, card, policy, terminals=refs)
+        readings = {}
+        if refs:
+            for q in directives.pending(item):
+                readings.update(observations.get(q["id"], {}))
+            readings.update(refs)
+        return directives.ask(item, args.scene, card, policy, terminals=refs, readings=readings)
     if item["state"] == "pr" and args.state == "accepted":
         require(not any(d["state"] in directives.ACTIVE for d in items), "busy")
     if args.state == "pr" and text(args.pr):
@@ -877,6 +892,20 @@ def receiver_wait(args, space, token, release):
                     return stopped()
 
 
+def prompt_reading(space, ref):
+    try:
+        t = terminals.live(ref)
+        if t is None:
+            return dict(finished=True)
+        if space.owns(t):
+            return directives.snapshot(t)
+        return dict(identity_mismatch=True)
+    except hc.Failure as exc:
+        return dict(identity_mismatch=True) if exc.data.get("cause") == "identity" else None
+    except hc.ERRORS:
+        return None
+
+
 def prompt_readings(space):
     readings = {}
     for item in directives.records():
@@ -889,18 +918,7 @@ def prompt_readings(space):
             for ref, start in q.get("terminals", {}).items():
                 if start.get("ended"):
                     continue
-                try:
-                    t = terminals.live(ref)
-                    if t is None:
-                        current[ref] = dict(finished=True)
-                    elif space.owns(t):
-                        current[ref] = directives.snapshot(t)
-                    else:
-                        current[ref] = dict(identity_mismatch=True)
-                except hc.Failure as exc:
-                    current[ref] = dict(identity_mismatch=True) if exc.data.get("cause") == "identity" else None
-                except hc.ERRORS:
-                    current[ref] = None
+                current[ref] = prompt_reading(space, ref)
     return readings
 
 
@@ -977,6 +995,10 @@ def manager_loop(args, space, token=None, release=None):
         try:
             portfolio, observations = (None, None) if args.op == "stop" else prepare_manager(
                 args.op, space, token, args.collect)
+            if args.op == "ask" and args.scene == "cli_prompt":
+                # Read previously registered prompts outside the locks. The new
+                # targets are checked again under lock before comparing turns.
+                observations = prompt_readings(space)
         except (hc.Failure, json.JSONDecodeError) as exc:
             changed = isinstance(exc, hc.Failure) and exc.data.get("cause") == "changed"
             if args.op == "wait" and (changed or before[0] != version(CONFIG)):

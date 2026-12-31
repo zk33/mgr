@@ -79,14 +79,55 @@ def assign(project, body, condition, goal_hash, supervisor, manager):
     return item
 
 
-def ask(item, scene, card, policy, *, github_only=False, terminals=None):
+CARD_FIELDS = ("title", "kind", "background", "case", "now", "options", "recommend", "option_note",
+               "steps", "effects", "done_when", "if_not_done", "if_ignored", "blocks", "blocked",
+               "due", "lapse", "related", "links")
+
+
+def existing(q, card):
+    changed = [key for key in CARD_FIELDS if q.get(key) != card.get(key)]
+    if changed:
+        hint = f'mgr-hc directive withdraw {q["number"]} --reason <理由> の後、'
+        if q["scene"] == "merge_approval":
+            hint += "accepted に戻してから update --state pr で登録し直してください。"
+        else:
+            hint += "ask で登録し直してください。"
+        raise hc.Failure("rejected", 1, cause="content_changed", number=q["number"], changed=changed, hint=hint)
+    return dict(registration(q), existing=True)
+
+
+def refresh_prompts(item, readings):
+    # Registration can use definitive observations only. Leave the two-poll
+    # status check and its candidate untouched for the regular waiter.
+    for q in pending(item):
+        if q["scene"] != "cli_prompt" or not q.get("terminals"):
+            continue
+        for ref, start in q["terminals"].items():
+            current = readings.get(ref) or {}
+            if current.get("finished") or current.get("turn", -1) > start["turn"]:
+                start["ended"] = True
+        if all(start.get("ended") for start in q["terminals"].values()):
+            close(item, q, "cli_prompt")
+            q["notify_closed"] = True
+            save(item)
+
+
+def ask(item, scene, card, policy, *, github_only=False, terminals=None, readings=None):
     merge = scene == "merge_approval"
     require(scene in SCENES | FIXED)
     require(item["state"] in ({"pr"} if merge else {"accepted", "question"}), "transition")
     target = card.get("target")
+    refs = set(terminals or ())
+    if refs:
+        refresh_prompts(item, readings or {})
     for q in pending(item):
-        if (q["scene"], q.get("target"), q.get("title")) == (scene, target, card["title"]):
-            return registration(q)
+        previous = set(q.get("terminals", ()))
+        if (q["scene"], q.get("target"), q.get("title"), previous) == (scene, target, card["title"], refs):
+            return existing(q, card)
+        if previous & refs:
+            raise hc.Failure("rejected", 1, cause="terminal_registered", number=q["number"],
+                             terminals=sorted(previous & refs),
+                             hint="重ならない端末だけを登録するか、古い件を取り下げてください。")
     number = cards.number_questions(records())
     qid = f'{item["id"]}-Q{len(item["questions"])+1}'
     q = dict(card, id=qid, number=number, rev=1, scene=scene, target=target,
@@ -291,14 +332,13 @@ def update(item, args, policy):
                 and re.fullmatch("[0-9a-fA-F]{7,64}", args.sha)
                 and revision(item["root"], args.sha) == item["sha"]):
             card = merge_card(args.card, q["target"], q["github_only"])
-            if card["title"] == q["title"]:
-                return dict(item, **registration(q))
+            return dict(item, **existing(q, card), hint="再登録のため --note、--decisions、--issue は保存していません。")
     if state in ("pr", "done", "failed") and pending(item):
         raise hc.Failure("rejected", 1, cause="question_open", questions=pending(item),
                          hint="mgr-hc directive withdraw <質問ID> --reason <理由>")
     require(state in transitions.get(item["state"], set()), "transition")
     if state in ("done", "failed") or (item["state"] == "pr" and state == "accepted"):
-        ids = [q["id"] for q in outstanding([item])]
+        ids = cards.answer_numbers(outstanding([item]))
         if ids:
             hint = ("回答は保留中です。受付を維持し、PR の再照会結果を待ってください。"
                     if held(item) else "mgr-hc directive receive <質問ID>")

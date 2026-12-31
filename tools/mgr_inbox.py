@@ -12,8 +12,8 @@ MERGE = [
     dict(label="直してほしい", when="変更の中身を見て、気になる点があるとき"),
     dict(label="取りやめる", when="この変更そのものが要らないとき"),
 ]
-INTERNAL = re.compile(r"(?:TASK-\d+|D-\d{8}-\d+|C-\d{3,})|(?<![a-fA-F0-9])[a-fA-F0-9]{40}(?![a-fA-F0-9])")
-EXEMPT = re.compile(r"`[^`\n]+`|https?://[^\s]+")
+INTERNAL = re.compile(r"(?<![A-Za-z0-9-])(?:TASK-\d+|D-\d{8}-\d+|C-\d{3,})|(?<![a-fA-F0-9])[a-fA-F0-9]{40}(?![a-fA-F0-9])")
+EXEMPT = re.compile(r"`[^`\n]+`|https?://[!-~]+")
 SHAPE = ("JSON object: kind, title, background, if_ignored, blocks, blocked (task/project); "
          "decision: case, now, options[{label,result,good,bad,when?}], recommend{choice,reason}; "
          "action: steps[], effects, done_when, if_not_done")
@@ -29,7 +29,30 @@ def epoch(value):
     require(False, "invalid_time")
 
 
-def validate(raw, scene, *, target=None, terminals=None, due=None, github_only=False):
+MARK = r"(?:[0-9]+[a-z]?|[a-zぁ-んァ-ヶ一二三四五六七八九十])"
+LABEL_PREFIX = re.compile(
+    rf"{MARK}(?:$|\s*[.:、,)](?![0-9]))"
+    rf"|[(\[{{【〔<〈《]\s*{MARK}\s*[)\]}}】〕>〉》]"
+    r"|[a-d](?:\s|\s*-(?![a-z0-9]))"
+    r"|(?![234]d)[0-9]+[a-d](?![a-z0-9])|q\s*[0-9]"
+    r"|(?:案|選択肢|パターン|プラン)\s*(?:[0-9]+|[a-z]|[ァ-ヶ])(?![a-z0-9ァ-ヶー])"
+    r"|(?:第?[0-9]+|[a-d])\s*案"
+)
+
+
+def numbered_label(label):
+    # NFKC loses the distinction between a circled number and an ordinary digit.
+    label = label.strip()
+    if unicodedata.category(label[0]) in ("No", "Nl") or re.match("[Ⓐ-ⓩ]", label):
+        return True
+    normalized = unicodedata.normalize("NFKC", label)
+    return LABEL_PREFIX.match(normalized.lower()) or re.match(r"[a-d][ぁ-ヿ㐀-鿿々]", normalized)
+
+
+DUE_HINT = "判断の期限は JSON の due に at（時差付き日時）か before（〜の前まで）と reason（理由、60字以内）を書いてください。"
+
+
+def validate(raw, scene, *, target=None, terminals=None, github_only=False):
     try:
         card = parse(raw)
         require(isinstance(card, dict))
@@ -100,26 +123,16 @@ def validate(raw, scene, *, target=None, terminals=None, due=None, github_only=F
             values = card[name]
             if not isinstance(values, list) or not values or not all(text(v) and pattern.fullmatch(v) for v in values):
                 errors.append(name + ": 形式が不正な配列")
-    if due is not None:
-        if "due" in card and card["due"] != due:
-            errors.append("due: 引数と不一致")
-        card["due"] = due
     if "due" in card:
         due = card["due"]
-        if text(due) and not action:
-            if due.endswith("の前まで"):
-                check(card, "due")
-            else:
-                try:
-                    epoch(due)
-                except hc.Failure:
-                    errors.append("due: 時差付き日時または〜の前まで")
-        elif action or not isinstance(due, dict) or set(due) not in ({"at", "reason"}, {"before", "reason"}):
-            errors.append("due: 判断のみ。at または before と reason が必要")
+        if action or not isinstance(due, dict) or set(due) not in ({"at", "reason"}, {"before", "reason"}):
+            errors.append("due: " + DUE_HINT)
         else:
-            check(due, "reason", prefix="due.")
+            check(due, "reason", 60, "due.")
             if "before" in due:
                 check(due, "before", prefix="due.")
+                if text(due["before"]) and not re.fullmatch(".+の前まで", due["before"]):
+                    errors.append("due.before: 〜の前まで の形が必要")
             else:
                 try:
                     epoch(due["at"])
@@ -169,10 +182,8 @@ def validate(raw, scene, *, target=None, terminals=None, due=None, github_only=F
                 option.update(MERGE[i])
             else:
                 check(option, "label", 40, prefix)
-                if text(option.get("label")):
-                    label = unicodedata.normalize("NFKC", option["label"]).strip().lower()
-                    if re.match(r"(?:q[0-9]+|[0-9]+[a-d]|[(][0-9a-d]+[)]|(?:[a-d]|[0-9]+)[.:、)\s])", label):
-                        errors.append(prefix + "label: 先頭に番号や記号は不要")
+                if text(option.get("label")) and numbered_label(option["label"]):
+                    errors.append(prefix + "label: 先頭に番号や記号は不要")
                 if "when" in option:
                     check(option, "when", 40, prefix)
             for name in ("result", "good", "bad"):
@@ -219,6 +230,22 @@ def number_questions(items):
     return f"Q{n+1}"
 
 
+def answer_numbers(questions, *, lookup=False):
+    # mgr-hc commands read raw records without the state lock. Never allocate
+    # numbers here, even if a legacy record has no mapping yet.
+    legacy = {}
+    if lookup and any("number" not in q for q in questions):
+        try:
+            legacy = load(LEGACY, {})
+        except hc.ERRORS:
+            pass
+    ids = []
+    for q in questions:
+        number = q.get("number") or (legacy.get(q["id"]) if isinstance(legacy, dict) else None)
+        ids.append(number if isinstance(number, str) and re.fullmatch(r"Q[1-9]\d*", number) else q["id"])
+    return ids
+
+
 def deadline(q):
     due = q.get("due")
     if isinstance(due, dict):
@@ -231,25 +258,62 @@ def event(q, kind, actor, via, reason, at=None):
     events.append(dict(seq=len(events)+1, at=at or stamp(), event=kind, actor=actor, via=via, reason=reason))
 
 
+CONNECTORS = r"[\W_はのでがを案番]*"
+CONNECTOR_RUN = re.compile(CONNECTORS)
+LETTER = r"[a-d](?![a-z0-9])"
+ACTION_WORD = re.compile(r"(?P<unfinished>未完了|まだ|ていない|でいない|てない|でない)"
+                         r"|(?P<done>済んだ|済みました|終わった|終わりました|完了)|(?P<skip>しない|やらない)")
+EXPLICIT = re.compile(r"(?<![a-z0-9])q\s*([0-9]+)")
+BARE = re.compile(r"(?<![a-z0-9.])([0-9]+)")
+JOIN = re.compile(r"[\W_とも]*")
+
+
+def quote_sections(q, normalized):
+    number = q["number"][1:]
+    refs = list(EXPLICIT.finditer(normalized))
+    if not refs and "kind" in q:
+        for match in BARE.finditer(normalized):
+            start = CONNECTOR_RUN.match(normalized, match.end()).end()
+            tail = normalized[start:start+2]
+            if (re.match(LETTER, tail) or (match[1] == number and re.match("[a-d]", tail))
+                    or (q["kind"] == "action" and ACTION_WORD.match(normalized, start))):
+                refs.append(match)
+    if not refs:
+        return [normalized], False, False
+    numbers = {m[1] for m in refs}
+    require(number in numbers, "quote_mismatch")
+    # Walk backwards so a list of numbers joined by punctuation can share one answer.
+    sections = []
+    end, following = len(normalized), None
+    for match in reversed(refs):
+        part = normalized[match.end():end]
+        if following is not None and "?" not in part and JOIN.fullmatch(part):
+            part = following
+        if match[1] == number:
+            sections.append(part)
+        end, following = match.start(), part
+    return sections, True, len(numbers) > 1
+
+
 def match_quote(q, quote, choice):
-    normalized = unicodedata.normalize("NFKC", quote).lower().strip()
-    refs = list(re.finditer(r"q([0-9]+)", normalized))
-    legacy = "kind" not in q
-    if not refs and not legacy:
-        refs = list(re.finditer(r"(?<![0-9])([0-9]+)(?=[a-d](?![a-z]))", normalized))
-    matches = [m for m in refs if m[1] == q["number"][1:]]
-    require(not refs or matches, "quote_mismatch")
-    if legacy:
+    normalized = EXEMPT.sub(" ", unicodedata.normalize("NFKC", quote).lower()).strip()
+    sections, numbered, multiple = quote_sections(q, normalized)
+    if "kind" not in q:
         return
-    if not refs and re.fullmatch("[a-d]", normalized):
-        require(choice == normalized, "quote_mismatch")
-    for match in matches:
-        tail = normalized[match.end():].lstrip(" \t\r\n:、,は")
-        require(not tail.startswith("?"), "not_an_answer")
-        if choice != "other" and re.match(r"[a-d](?![a-z])", tail):
-            require(tail[0] == choice, "quote_mismatch")
-        if choice in ("done", "skip"):
-            require(not tail.startswith("しない" if choice == "done" else "済んだ"), "quote_mismatch")
+    for part in sections:
+        question = (numbered and re.match(r"[\W_]*\?", part)) or re.match(CONNECTORS + r"[a-d]\s*\?", part)
+        require(not question, "not_an_answer")
+    if choice == "other":
+        return
+    for part in sections:
+        if q["kind"] == "decision":
+            require(not re.match(CONNECTORS + "[a-d][a-z0-9]", part), "quote_mismatch")
+            letters = set(re.findall(r"(?<![a-z0-9])" + LETTER, part))
+            require(letters == {choice} or (not multiple and not letters), "quote_mismatch")
+        else:
+            require(not re.match(CONNECTORS + LETTER, part), "quote_mismatch")
+            word = ACTION_WORD.search(part)
+            require(word.lastgroup == choice if word else not multiple, "quote_mismatch")
 
 
 def selection(q, data):
@@ -299,7 +363,8 @@ def priority(q, now):
         what = "この操作" if kind(q) == "action" else "答え"
         work = f"の次の作業が止まっています: {blocked}。" if blocked else "の作業1つが止まっています。"
         return 1, "AI の作業が停止中", f"{what}を待って、AI " + work
-    return 2, "待っている作業なし", "答えを待って止まっている AI の作業はありません。"
+    what = "この操作" if kind(q) == "action" else "答え"
+    return 2, "待っている作業なし", f"{what}を待って止まっている AI の作業はありません。"
 
 
 def sort_key(q, now):
@@ -357,9 +422,11 @@ def reply(q, supervisor, manager):
         if not choices:
             choices = f"「{number} 選んだ内容」"
     suffix = ""
+    if q["kind"] == "decision" and not q["legacy"]:
+        suffix = f"条件は続けて書けます。どの選択肢でもなければ、{number} に続けて言葉で書いてください。"
     if q["scene"] == "merge_approval" and not q["legacy"] and not q.get("github_only"):
         sha = q["target"].split()[-1][:7]
-        suffix = (f"「{number} a」と答えると、AI がこの版（{sha}）をマージします。"
+        suffix += (f"「{number} a」と答えると、AI がこの版（{sha}）をマージします。"
                   "あなたの操作は要りません。内容が変わったら、改めて聞きます。")
     return (f"{guide}{where}に{choices}を書いて送ってください。"
             f"分からない点は「{number} ? 聞きたいこと」と書いてください。" + suffix)
@@ -373,7 +440,8 @@ def describe(q, project, manager, supervisor, state, now, shown=None):
     if "terminals" in row:
         row["terminals"] = list(row["terminals"])
     if q["scene"] == "cli_prompt":
-        row["locations"] = [location(shown or {}, ref, "確認画面の出ている端末") for ref in row.get("terminals", [])]
+        row["locations"] = list(dict.fromkeys(location(shown or {}, ref, "確認画面の出ている端末")
+                                              for ref in row.get("terminals", [])))
     if q.get("options"):
         row["options"] = [dict(opt, choice=key) for key, opt in zip("abcd", q["options"])]
     if q["scene"] == "merge_approval" and q.get("target"):
@@ -404,6 +472,12 @@ SECTIONS = (("decisions", "判断"), ("actions", "作業"), ("unfinished", "答�
             ("recent", "最近済んだもの"))
 
 
+END_REASONS = {"sha_changed": "PR の内容が変わったため", "merged": "PR がマージされたため",
+               "closed": "PR が閉じられたため", "cli_prompt": "確認画面が終わったため",
+               "accepted": "マージの確認をやめ、作業に戻ったため"}
+CHOICES = {"done": "済んだ", "skip": "しない", "other": "選択肢以外の返答"}
+
+
 def summary(row):
     state = row["state"]
     if state == "waiting":
@@ -412,9 +486,13 @@ def summary(row):
         return f'{row["urgency"]}　{row["title"]}{lapse}{check}　{duration(row["wait_seconds"])}'
     if state in ("withdrawn", "closed"):
         label = "取り下げ" if state == "withdrawn" else "自動終了"
-        return f'{label}　{row["title"]}　{" ".join(row["reason"].split())}'
+        reason = row["reason"]
+        if state == "closed" or reason == "accepted":
+            reason = END_REASONS.get(reason, "前提が変わったため")
+        return f'{label}　{row["title"]}　{" ".join(reason.split())}'
     answer = row.get("answer") or {}
-    prefix = (answer.get("choice") or "") + "　"
+    choice = answer.get("choice", "")
+    prefix = CHOICES.get(choice, choice) + "　"
     if state == "unreceived":
         return prefix + "担当がまだ受け取っていません（" + duration(row["answer_seconds"]) + "）"
     if state == "unknown":

@@ -978,7 +978,7 @@ class TestCard(unittest.TestCase):
             self.assertIn("label", self.errors(dict(CARD, options=[dict(OPTION, label=label), CARD["options"][1]])))
         self.assertIn("blocked", self.errors(dict(CARD, blocks="none")))
         self.assertIn("lapse", self.errors(dict(CARD, lapse=dict(on="2030-01-01", what="終了"))))
-        self.assertIn("due", self.errors(ACTION, due=portfolio.stamp()))
+        self.assertIn("due", self.errors(dict(ACTION, due=portfolio.stamp())))
         self.assertIn("lapse.on", self.errors(dict(ACTION, lapse=dict(on="2030-02-30", what="終了"))))
         self.assertIn("1200", self.errors(dict(ACTION, steps=["あ"*200]*8)))
         self.assertIn("900", self.errors(dict(CARD, case="あ"*150, now="い"*120, background="う"*250,
@@ -987,6 +987,99 @@ class TestCard(unittest.TestCase):
         steps = ["`" + "x"*198 + "`"]*8
         cards.validate(json.dumps(dict(ACTION, steps=steps, effects="あ"*200)), "other")
         self.assertIn("steps.0", self.errors(dict(ACTION, steps=["あ"*201])))
+
+    def test_label_prefixes(self):
+        invalid = ("①短くする|⑴短くする|ⓐ短くする|Ⅰ短く|【a】短くする|[a] 短く|(1)短く|（ａ）短く|a|1|ア|a. 短く|"
+                   "A 短く|a短く|a-短く|a、短く|e. 短く|1. 短く|1.短く|１）短く|1a 短く|2a|1a短く|2a短く|Q8 短く|"
+                   "b：短く|ア. 短く|一、短く|案1 短く|案A|A案で進める|第1案で進める|選択肢2|パターン1|プランA")
+        valid = ("3D表示にする|2.0系に上げる|3 日待つ|3日待つ|A4で印刷する|AI に任せる|B社に頼む|CI を待つ|"
+                 "a11y を直す|1:1で比べる|10%だけ試す|API を変える|「A」列を消す|案内を出す|プラン変更を待つ|"
+                 "a-z順に並べる|24時間待つ|1 短くする|アプリを直す|一部だけ直す|2段階で出す")
+        for label in invalid.split("|"):
+            with self.subTest(label=label):
+                card = dict(CARD, background="", options=[dict(OPTION, label=label), CARD["options"][1]])
+                errors = self.errors(card)
+                self.assertIn("label", errors)
+                self.assertIn("background", errors)
+        for label in valid.split("|"):
+            with self.subTest(label=label):
+                card = dict(CARD, background="ABC-1234 HTTPC-500", options=[dict(OPTION, label=label), CARD["options"][1]])
+                cards.validate(json.dumps(card), "other")
+
+    def test_due_and_length(self):
+        for due in (portfolio.stamp(), "公開の前まで", dict(before="公開の前まで"), dict(at=portfolio.stamp()),
+                    dict(at=portfolio.stamp(), reason="x"*61)):
+            self.assertIn("reason", self.errors(dict(CARD, due=due)))
+        for due in (dict(at=portfolio.stamp(), reason="確認"), dict(before="公開の前まで", reason="確認")):
+            card = cards.validate(json.dumps(dict(CARD, due=due)), "other")
+            q = dict(card, scene="other", at=portfolio.stamp(), answer=None, number="Q1")
+            row = cards.describe(q, "a", "担当", "窓口", "waiting", time.time())
+            self.assertIn("（確認）", row["deadline"])
+            self.assertIn("どの選択肢でもなければ、Q1", row["reply"])
+        steps = ["https://example.com/" + "あ"*160]*8
+        self.assertIn("1200", self.errors(dict(ACTION, steps=steps)))
+        self.assertIn("この操作", cards.priority(dict(ACTION, blocks="none"), time.time())[2])
+
+    def test_answer_number_fallback(self):
+        waiting = [dict(id="old"), dict(id="new", number="Q5")]
+        with patch.object(cards, "load", return_value={"old": "Q3"}):
+            self.assertEqual(cards.answer_numbers(waiting, lookup=True), ["Q3", "Q5"])
+        with patch.object(cards, "load", side_effect=OSError):
+            self.assertEqual(cards.answer_numbers(waiting, lookup=True), ["old", "Q5"])
+
+    def test_display_names(self):
+        for reason, message in cards.END_REASONS.items():
+            row = dict(state="closed", reason=reason, title="確認")
+            self.assertIn(message, cards.summary(row))
+        for choice, message in cards.CHOICES.items():
+            self.assertIn(message, cards.summary(dict(state="done", answer=dict(choice=choice), title="確認")))
+        self.assertIn("前提が変わったため", cards.summary(dict(state="closed", reason="unknown", title="確認")))
+        self.assertIn("理由", cards.summary(dict(state="withdrawn", reason="理由", title="確認")))
+
+    def test_answer_sections(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        cases = [
+            ("a", None, "Q8 a|Ｑ８　Ａ|Q 8 a|Q8a|8a|8 a|Q8 の a|Q8「a」|Q8 aで|Q8 a CI が通ったら|"
+             "Q8 a、PR の題名は直して|Q8 a Q7 b|Q7 は b、Q8 は a|Q8 と Q7 は a|Q7、Q8 a|Q8 マージして|"
+             "それでいい|a|a でお願い|v2 で a|Q8 a https://example.com/b|Q8 a `Q7 b`"),
+            ("a", "quote_mismatch", "Q8 b|Q8b|Q8 の b|Q8のb|Q8. b|Q8。b|Q8=b|Q8-b|Q8→b|Q8(b)|Q8「b」|"
+             "Q8でb|Q8 案b|Q8、やっぱりb|8 b|8b|8のb|b|b で|Q8 bCIを直してほしい|Q8 build が落ちる|"
+             "Q8 CIが通ったらマージして|Q8 a じゃなくて b|Q8 a。b は遅れるので|Q7 a|2a|2 a|1. a 2. b|"
+             "Q8 じゃなくて Q7 a|Q8 はマージして、Q7 は b"),
+            ("a", "not_an_answer", "Q8 ? 本番は|Q8？|Q8、? 理由|Q8 a？"),
+            ("b", None, "Q8 b CIを直してほしい|Q8 b、2か所直して|Q8 は b"),
+            ("b", "quote_mismatch", "Q8 bCIを直してほしい|Q8 b2か所直して"),
+            ("other", None, "Q8 来週まで待って|Q8 a と b の両方|Q7 は b、Q8 は任せる"),
+            ("other", "quote_mismatch", "Q7 任せる"),
+            ("done", None, "Q9 済んだ|Q9「済んだ」|Q9 終わりました|9 済んだ|済んだ|Q9 済んだ。鍵は保存していない|"
+             "Q8 a、Q9 済んだ|Q9 OK"),
+            ("done", "quote_mismatch", "Q9 しない|Q9「しない」|Q9 はしない|Q9、やっぱりしない|Q9 まだ済んだとは言えない|"
+             "Q9 終わっていない|Q9 未完了|Q9 a|6 済んだ|Q8 済んだ|Q9 と言ったけど Q8 a"),
+            ("done", "not_an_answer", "Q9 ? タブがない"),
+            ("skip", None, "Q9 しない|Q9 はしない|Q9、やらない|しない|Q8 a、Q7 は b、Q9 はしない"),
+            ("skip", "quote_mismatch", "Q9 済んだ|Q9 完了|Q9 まだやっていない"),
+        ]
+        for choice, cause, quotes in cases:
+            for quote, manager in product(quotes.split("|"), (None, "manager")):
+                with self.subTest(choice=choice, quote=quote, manager=manager), patch.object(sup.directives, "save") as save:
+                    action = choice in ("done", "skip")
+                    q = dict(ACTION if action else CARD, number="Q9" if action else "Q8", rev=1,
+                             scene="other", id="question", answer=None)
+                    item = dict(id="item", questions=[q], state="question", history=[])
+                    args = SimpleNamespace(by="user", file=Mock())
+                    args.file.read_text.return_value = json.dumps(dict(quote=quote, rev=1, choice=choice, text="回答"))
+                    if cause:
+                        before = json.dumps(item)
+                        with self.assertRaises(terms.hc.Failure) as failure:
+                            sup.directives.answer(item, q, args, {}, manager)
+                        self.assertEqual(failure.exception.data["cause"], cause)
+                        self.assertEqual(json.dumps(item), before)
+                        save.assert_not_called()
+                    else:
+                        result = sup.directives.answer(item, q, args, {}, manager)
+                        self.assertEqual(result["answer"]["quote"], quote)
+                        save.assert_called_once_with(item)
 
     def test_quotes(self):
         q = dict(CARD, number="Q8", rev=1)
@@ -1044,7 +1137,12 @@ class TestAuthorInbox(Sandbox):
     def test_numbered_answers(self):
         key = self.accepted()
         first = self.ask(key, "other")
-        self.assertEqual(first, self.ask(key, "other"))
+        self.assertEqual(dict(first, existing=True), self.ask(key, "other"))
+        put(self.card, dict(CARD, options=CARD["options"][::-1], background="別の説明"))
+        error = self.ask(key, "other", rc=1)
+        self.assertEqual((error["cause"], error["number"]), ("content_changed", first["number"]))
+        self.assertEqual(error["changed"], ["background", "options"])
+        self.assertIn("withdraw", error["hint"])
         self.assertEqual(self.invoke("inbox", first["question_id"], "--json")["item"]["number"], first["number"])
         put(self.file, dict(rev=1, quote="ok"))
         self.assertIn("choice", self.answer(first["number"], "user", rc=1)["missing"])
@@ -1097,13 +1195,15 @@ class TestAuthorInbox(Sandbox):
         d = read(path)
         q = d["questions"][0]
         d["questions"][0] = dict(id=q["id"], scene=q["scene"], answer=None, answerer="user",
-                                 body="old question", at=q["at"], escalated=q["escalated"])
+                                 body="old question", at=q["at"], due=q["at"], escalated=q["escalated"])
         put(path, d)
         before = path.read_bytes()
         self.edit("t1", state="finished")
         result = self.invoke("inbox", "--json", me="")
         old = result["decisions"][0]["number"]
         self.assertNotEqual(old, result["actions"][0]["number"])
+        self.assertEqual(result["decisions"][0]["deadline"], cards.date_text(q["at"]))
+        self.assertNotIn("どの選択肢", result["decisions"][0]["reply"])
         self.assertIn("旧形式", self.invoke("inbox", old, me=""))
         self.assertIn("old question", self.invoke("inbox", old, me=""))
         self.assertEqual(path.read_bytes(), before)
@@ -1149,7 +1249,17 @@ class TestAuthorInbox(Sandbox):
                         "--sha", self.git(self.root, "rev-parse", "HEAD"))
         repeat = self.mgr("update", key, "--state", "pr", "--card", self.card, "--decisions", "[]",
                           "--pr", item["pr"], "--sha", item["sha"])
+        self.assertTrue(repeat.pop("existing"))
+        self.assertIn("--note", repeat.pop("hint"))
         self.assertEqual(item, repeat)
+        for field in ("title", "background"):
+            put(self.card, dict(raw, **{field: "差し替えますか"}))
+            error = self.mgr("update", key, "--state", "pr", "--card", self.card, "--decisions", "[]",
+                             "--pr", item["pr"], "--sha", item["sha"], rc=1)
+            self.assertEqual((error["cause"], error["number"], error["changed"]),
+                             ("content_changed", item["number"], [field]))
+            self.assertIn("accepted", error["hint"])
+        self.assertEqual(self.mgr("show", key)["questions"], item["questions"])
         row = self.invoke("inbox", item["number"], "--json")["item"]
         self.assertEqual(row["options"][0]["label"], "この版を取り入れる（マージする）")
         detail = self.invoke("inbox", item["number"])
@@ -1157,6 +1267,7 @@ class TestAuthorInbox(Sandbox):
             self.assertIn(expected, detail)
         self.assertNotIn(item["sha"], detail)
         self.assertIn("あなたの操作は要りません", detail)
+        self.assertIn("条件は続けて書けます。どの選択肢でもなければ、", detail)
         self.assertIn(CARD["blocked"], detail)
         put(self.home / "pr.json", dict(state="OPEN", headRefOid=item["sha"]))
         put(self.file, dict(choice="a", rev=1, quote=item["number"] + " a"))
@@ -2402,6 +2513,57 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
     def collect(self):
         return self.mgr("wait", "--collect")
 
+    def test_prompt_registration(self):
+        key = self.accepted()
+        labels = dict(self.term("t2")["labels"], **{"mgr.kind": "persona"})
+        for a in ("t3", "t4", "t5"):
+            self.plain(a, labels=labels, status=dict(state="blocked"), turn=0)
+
+        def register(*addresses, rc=0, **fields):
+            put(self.action, dict(ACTION, terminals=[terms.hc.ref(self.term(a)) for a in addresses], **fields))
+            return self.mgr("ask", key, "--scene", "cli_prompt", "--file", self.action, rc=rc)
+
+        first = register("t3")
+        second = register("t4", "t5")
+        self.assertNotEqual(first["number"], second["number"])
+        before = self.mgr("show", key)
+        self.assertEqual(register("t5", "t4"), dict(second, existing=True))
+        error = register("t3", rc=1, effects="設定を保存")
+        self.assertEqual((error["cause"], error["changed"]), ("content_changed", ["effects"]))
+        for error in (register("t5", rc=1), register("t4", "t5", rc=1, title="設定を確認してください")):
+            self.assertEqual((error["cause"], error["number"]), ("terminal_registered", second["number"]))
+            self.assertIn(terms.hc.ref(self.term("t5")), error["terminals"])
+        self.assertEqual(self.mgr("show", key), before)
+        self.edit("t3", turn=1)
+        self.edit("t4", state="finished")
+        self.edit("t5", turn=1)
+        replacement = register("t3")
+        self.assertNotIn(replacement["number"], [first["number"], second["number"]])
+        rows = self.mgr("show", key)["questions"]
+        self.assertEqual([q.get("reason") for q in rows], ["cli_prompt", "cli_prompt", None])
+        self.assertEqual(self.collect()["question_id"], first["question_id"])
+
+    def test_live_tab_lookup(self):
+        key = self.accepted()
+        self.prompt(key)
+        number = self.project()["questions"][0]["number"]
+        # ls reports addresses but no creation times. Only get identifies an incarnation.
+        fake = self.bin / "hc"
+        fake.write_text(fake.read_text().replace('row = {k:t[k] for k in ("address","state","name","turn")}',
+                        'row = {k:t.get(k) for k in ("address","agent","cwd","state","status","turn","where")}'))
+        tabs = [dict(name="tab-" + a, terminals=[dict(terminal=a)]) for a in ("t1", "t2", "t3", "t4")]
+        self.put(app=True, spaces=[dict(name="group", tabs=tabs)])
+        detail = self.invoke("inbox", number, me="")
+        for tab in tabs:
+            self.assertIn(f'Herdr のタブのまとまり「group」にある「{tab["name"]}」のタブ', detail)
+        self.edit("t3", created_ms=300)
+        self.edit("t4", created_ms=400)
+        detail = self.invoke("inbox", number, me="")
+        self.assertNotIn("tab-t3", detail)
+        self.assertNotIn("tab-t4", detail)
+        self.assertIn("tab-t2", detail)
+        self.assertEqual(detail.count("確認画面の出ている端末"), 1)
+
     def test_prompt_skip(self):
         key = self.accepted()
         self.prompt(key)
@@ -2511,9 +2673,13 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
 
     def test_due_and_age(self):
         key = self.accepted()
-        args = ["ask", key, "--scene", "spec_choice", "--file", self.card, "--due"]
-        self.mgr(*args, "invalid", rc=1)
-        qid = self.mgr(*args, portfolio.stamp(time.time()-60))["number"]
+        args = ["ask", key, "--scene", "other", "--file", self.card]
+        at = portfolio.stamp(time.time()-60)
+        self.assertIn("reason", self.mgr(*args, "--due", at, rc=1)["hint"])
+        self.assertFalse(self.mgr("show", key)["questions"])
+        put(self.card, dict(CARD, due=dict(at=at, reason="確認日")))
+        qid = self.mgr(*args)["number"]
+        self.assertIn("（確認日）", self.invoke("inbox", qid))
         self.assertEqual(self.collect()["reason"], "due")
         self.mgr("keep", qid)
         self.assertEqual(self.collect()["event"], "none")
@@ -2565,13 +2731,13 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         put(self.home / "pr.json", dict(state="CLOSED"))
         self.assertEqual(self.collect()["pr_state"], "closed")
         startup = fixtures.Commands.invoke(self, me="t2", exe=TOOLS / "mgr-hc")
-        self.assertEqual(startup["answers_waiting"], [qid])
+        self.assertEqual(startup["answers_waiting"], ["Q1"])
         for state in ("done", "failed", "accepted"):
             error = self.mgr("update", key, "--state", state, "--task", "other", "--note", "result",
                              "--decisions", "[]", rc=1)
             self.assertEqual(error["cause"], "answers_waiting")
-            self.assertEqual(error["question_ids"], [qid])
-            self.assertEqual(self.mgr("list")["answers_waiting"], [qid])
+            self.assertEqual(error["question_ids"], ["Q1"])
+            self.assertEqual(self.mgr("list")["answers_waiting"], ["Q1"])
         self.mgr("receive", qid)
         self.mgr("update", key, "--state", "accepted", "--task", "other")
         self.plain("t3", labels=self.term("t2")["labels"])
@@ -2701,12 +2867,12 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertEqual(self.mgr("receive", qid, rc=1)["cause"], "unanswered")
         put(self.file, dict(choice="a", rev=1, text="yes", quote="yes"))
         self.assertEqual(self.answer(qid, "user")["answer"]["via"], "supervisor")
-        self.assertEqual(self.collect()["answers_waiting"], [qid])
+        self.assertEqual(self.collect()["answers_waiting"], ["Q1"])
         self.assertEqual(self.collect()["event"], "none")
         self.plain("t3", labels=self.term("t2")["labels"])
         put(self.record, dict(manager_ref="t3@3"))
         self.assertEqual(self.mgr("receive", qid, rc=1)["result"], "not_manager")
-        self.assertEqual(self.mgr("list", me="t3")["answers_waiting"], [qid])
+        self.assertEqual(self.mgr("list", me="t3")["answers_waiting"], ["Q1"])
         self.assertEqual(self.mgr("wait", "--collect", me="t3")["event"], "answer")
         receipt = self.mgr("receive", qid, me="t3")
         self.assertEqual(receipt["received_by"], "t3@3")
@@ -2781,7 +2947,8 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         put(path, item)
         for option, count in (("--wake", 1), ("--collect", 1), ("--collect", 0)):
             changes = self.invoke("watch", option)["changes"]
-            self.assertEqual([c["to"] for c in changes if c["kind"] == "answer_waiting"], [qid]*count)
+            self.assertEqual([(c["to"], c["number"]) for c in changes if c["kind"] == "answer_waiting"],
+                             [(qid, "Q1")]*count)
         self.assertEqual(self.mgr("receive", qid, me="t3")["received_by"], "t3@3")
         self.assertEqual(self.mgr("show", other, me="t3")["state"], "accepted")
 
@@ -2819,7 +2986,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertNotIn("original", str(messages))
         def screen():
             return fixtures.Commands.invoke(self, "read", "t3@3", raw=True, me="t2")
-        self.assertEqual(json.loads(screen().splitlines()[-1]), dict(answers_waiting=[qid]))
+        self.assertEqual(json.loads(screen().splitlines()[-1]), dict(answers_waiting=["Q1"]))
         self.mgr("receive", qid)
         original = screen()
         (self.state / "directives" / "broken.json").write_text("{")
@@ -2851,8 +3018,8 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         for option, count in (("--wake", 1), ("--collect", 1), ("--collect", 0)):
             data = self.invoke("watch", option)
             project = data["projects"][0]
-            self.assertEqual(project["answers_waiting"], [qid])
-            self.assertEqual(project["answers_held"], [qid])
+            self.assertEqual(project["answers_waiting"], ["Q1"])
+            self.assertEqual(project["answers_held"], ["Q1"])
             self.assertTrue(project["wake_allowed"])
             alerts = [c for c in data["changes"] if c["kind"] == "answer_waiting"]
             self.assertEqual([(c["to"], c["held"]) for c in alerts], [(qid, True)] * count)
