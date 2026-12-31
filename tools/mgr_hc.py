@@ -481,8 +481,7 @@ class Space:
                 save(self.path, dict(manager_ref=self.me, handoff=None))
         return 0, dict(name=me["name"], ref=self.me)
 
-    @staticmethod
-    def shown(timeout=40):
+    def shown(self, timeout=40):
         shown = {}
         for space in app_spaces(timeout):
             if space.get("machine"):
@@ -995,10 +994,9 @@ def add_answers(output, space):
         import mgr_directives as directives
         space.authorize()
         items = (d for d in directives.records() if d["root"] == space.root)
-        waiting = directives.outstanding(items)
-        if not all(re.fullmatch(r"D-\d{8}-\d+-Q\d+", q["id"]) for q in waiting):
+        ids = [q["id"] for q in directives.outstanding(items)]
+        if not all(re.fullmatch(r"D-\d{8}-\d+-Q\d+", key) for key in ids):
             return
-        ids = directives.cards.answer_numbers(waiting, lookup=True)
     except (ImportError, RecursionError, *ERRORS):
         return
     if ids:
