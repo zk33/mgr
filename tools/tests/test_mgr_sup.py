@@ -536,6 +536,65 @@ class TestSupervisorHandoff(Sandbox):
         self.assertEqual(result["state"], read(self.registry)["handoff"]["state"])
         return result
 
+    def test_close(self):
+        self.setup_home()
+        self.put(screen=SCREEN.format("").replace("body", "❯ previous"))
+        proc = self.start_offer()
+        self.invoke("handoff", "accept", me=self.new)
+        message = self.settled(proc, 0)["message"]
+        self.assertEqual(message, f"引き継ぎました。以後はhc の端末 {self.new}の mgr-supervisor-g2 に話しかけてください。")
+        registry = self.registry.read_bytes()
+        successor = self.term(self.new)
+        self.edit("t1", turn=2)
+        history = "❯ previous\n  Ran 2 shell commands\n"
+        screen = SCREEN.format("").replace("body", history + "⏺ " + message.replace("以後", "\n  以後") + "\n✻ 1s")
+        self.put(screen=screen, frame=paint(screen).replace("3;3H", "7;3H"))
+        self.assertEqual(self.invoke("handoff", "close", me=self.new)["result"], "closed")
+        self.assertEqual(self.invoke("handoff", "close", me=self.new)["result"], "gone")
+        self.assertNotIn("t1", self.world()["terms"])
+        self.assertEqual(self.term(self.new), successor)
+        self.assertEqual(self.registry.read_bytes(), registry)
+        self.assertEqual(len(self.calls("hc", "kill")), 1)
+
+    def test_keep_old(self):
+        self.setup_home()
+        self.put(screen=SCREEN.format("").replace("body", "❯ previous"))
+        proc = self.start_offer()
+        self.invoke("handoff", "accept", me=self.new)
+        message = self.settled(proc, 0)["message"]
+        registry = read(self.registry)
+        old = self.term("t1")
+        script = ("import sys, mgr_supervisor as s; s.terminals.CLOSE_WAIT = 2; "
+                  "sys.exit(s.cli(['handoff', 'close']))")
+        for case in ("offered", "rejected", "cancelled", "other", "draft", "unknown", "turn",
+                     "message", "prefix", "paragraph", "sent", "blocked", "shell", "identity"):
+            with self.subTest(case=case):
+                offer = registry["handoff"].copy()
+                if case in ("offered", "rejected", "cancelled"):
+                    offer["state"] = case
+                put(self.registry, dict(registry, handoff=offer))
+                t = dict(old, turn=3 if case == "turn" else 2)
+                if case == "blocked":
+                    t["status"] = dict(state="blocked", app="claude-code")
+                if case == "shell":
+                    t["foreground"] = dict(pid=t["pid"], name="sh")
+                if case == "identity":
+                    t["created_ms"] += 1
+                self.edit("t1", **t)
+                prefix = {"prefix": "⏺ extra\n  ", "paragraph": "⏺ extra\n\n  ",
+                          "sent": "❯ previous\n  Ran 2 shell commands\n❯ new\n⏺ "}.get(case, "⏺ ")
+                output = prefix + message + (" extra" if case == "message" else "")
+                screen = SCREEN.format("draft" if case == "draft" else "").replace("body", output)
+                row = 3 + output.count("\n")
+                frame = paint(screen).replace("3;3H", f"{row};3H")
+                self.put(screen=screen, frame="" if case == "unknown" else frame)
+                env = dict(self.env, HC_TERMINAL_ID="t1" if case == "other" else self.new, PYTHONPATH=str(TOOLS))
+                result = subprocess.run([sys.executable, "-c", script], cwd=self.control, env=env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(json.loads(result.stdout)["location"], "hc の端末 t1")
+                self.assertFalse(self.calls("hc", "kill"))
+
     def test_transfer(self):
         key = self.accepted()
         question = self.mgr("ask", key, "--scene", "other", "--title", "確認", "--file", self.file,

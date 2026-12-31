@@ -58,7 +58,7 @@ def arguments(argv, manager):
         handoff = commands.add_parser("handoff").add_subparsers(dest="action", required=True)
         handoff.add_parser("start").add_argument("--file", type=Path, required=True)
         handoff.add_parser("reject").add_argument("--reason", required=True)
-        for name in ("show", "accept", "cancel", "status"):
+        for name in ("show", "accept", "cancel", "status", "close"):
             handoff.add_parser(name)
         commands.add_parser("inbox").add_argument("number", nargs="?")
         commands.add_parser("open").add_argument("--cli", choices=("claude", "codex"), default="claude")
@@ -373,6 +373,8 @@ def show_inbox(inbox, number):
 
 def command(args):
     op = args.op
+    if op == "handoff" and args.action == "close":
+        return terminals.close_handoff()
     if op == "inbox":
         with state_lock():
             return show_inbox(directives.Inbox(directives.include_closing(Portfolio())), args.number)

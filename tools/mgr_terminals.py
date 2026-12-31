@@ -21,6 +21,7 @@ from mgr_directives import ACTIVE, OPEN, held, outstanding, pending
 CURRENT = STATE / "current.json"
 HANDOFF = STATE / "handoff.json"
 HANDOFF_PERCENT = 70
+CLOSE_WAIT = 60
 PAUSE = STATE / "paused"
 WAKE = ("統括役からの確認です。回答でも承認でもありません。mgr-hc directive list で依頼を確認し、"
         "作者の答えか操作を待っているなら mgr-hc directive ask で登録してください。それ以外は作業か受付を再開してください。")
@@ -269,6 +270,8 @@ def handoff_result(registry, ref, *, failed=False):
     result = {key: offer.get(key) for key in fields}
     result.update(you_are_supervisor=registry.get("ref") == ref,
                   location="hc の端末 " + offer["successor_ref"].split("@")[0] if offer else None)
+    if result["state"] == "accepted":
+        result["message"] = f"引き継ぎました。以後は{result['location']}の {result['successor_name']} に話しかけてください。"
     if failed:
         raise hc.Failure("rejected", 1, cause=result["state"], **result)
     return result
@@ -284,9 +287,16 @@ def offer_handoff(root, path):
     registry["handoff_attempt"] = hc.ref(me)
     write(CURRENT, registry)
     space = hc.Space(*hc.identity(root))
+    prompts = []
+    try:
+        result = hc.execute("hc", "read", me["address"], timeout=3)
+        if not result.returncode:
+            prompts = prompt_hashes(history_lines(result.stdout.decode()))
+    except hc.ERRORS:
+        pass
     t = launch_tab(space, "claude", me)
-    offer = dict(state="offered", old_ref=hc.ref(me), successor_ref=hc.ref(t),
-                 successor_name=t["name"], reason=None, at=stamp(), deadline=hc.DEADLINE)
+    offer = dict(state="offered", old_prompts=prompts, old_ref=hc.ref(me), old_turn=me.get("turn"),
+                 successor_ref=hc.ref(t), successor_name=t["name"], reason=None, at=stamp(), deadline=hc.DEADLINE)
     # Bind the body to this offer even if interrupted between the two replacements.
     write(HANDOFF, dict(at=offer["at"], body=body))
     write(CURRENT, dict(registry, handoff=offer))
@@ -330,6 +340,102 @@ def wait_handoff(offer, space, t):
             reason = status
             continue
         time.sleep(min(.4, hc.remaining()))
+
+
+def close_handoff():
+    location = None
+    try:
+        with state_lock():
+            registry = load(CURRENT, {})
+            offer = registry.get("handoff") or {}
+            old = offer.get("old_ref")
+            require(old and hc.REF.fullmatch(old), "no_handoff")
+            location = "hc の端末 " + old.split("@")[0]
+            require(offer.get("state") == "accepted", "not_accepted")
+            ref = hc.ref(authorize())
+            require(ref == offer["successor_ref"] and old != ref, "not_successor")
+            turn = offer.get("old_turn")
+            require(type(turn) is int and turn >= 0, "old_turn")
+            message = handoff_result(registry, ref)["message"]
+        return OldSupervisor(ref, old, turn + 1).wait_close(message, offer.get("old_prompts", []))
+    except hc.ERRORS as e:
+        failure = e if isinstance(e, hc.Failure) else hc.Failure(cause=type(e).__name__)
+        failure.data["location"] = location
+        raise failure
+
+
+def history_lines(screen):
+    # During start the input field itself may not be recognizable yet.
+    lines = screen.replace("\r\n", "\n").split("\n")
+    rules = [i for i, line in enumerate(lines) if RULE.fullmatch(line.rstrip(" \xa0"))]
+    return lines[:rules[-2]] if len(rules) >= 2 else []
+
+
+def prompt_hashes(lines):
+    return [digest(line.strip()) for line in lines if line.lstrip().startswith("❯")]
+
+
+def last_message(screen, message, old_prompts):
+    lines = history_lines(screen)
+    prompts = prompt_hashes(lines)
+    # Scrolling may hide earlier prompts, but should never add a new one.
+    if prompts and prompts != old_prompts[-len(prompts):]:
+        return False
+    while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("✻")):
+        lines.pop()
+    expected = "".join(message.split())
+    output = ""
+    while lines:
+        line = lines.pop()
+        output = "".join(line.split()) + output
+        if line.lstrip().startswith(("⏺", "●")):
+            return output[1:] == expected
+    return False
+
+
+class OldSupervisor(hc.Space):
+    def __init__(self, me, old, turn):
+        self.me, self.old, self.turn = me, old, turn
+        self.stable = None
+
+    def owns(self, t):
+        if hc.ref(t) != self.old or t["labels"].get("mgr.kind") != "supervisor":
+            return False
+        return t["state"] == "finished" or (
+            wake.cli(t) == "claude" and not hc.at_shell(t) and t["turn"] == self.turn
+            and t["status_ms"] == self.stable)
+
+    def wait_close(self, message, old_prompts):
+        hc.DEADLINE = time.monotonic() + CLOSE_WAIT
+        while hc.remaining():
+            try:
+                t = live(self.old)
+                if not t:
+                    return dict(result="gone")
+                status = hc.status(t)
+                require(status not in ("blocked", "error"), status)
+                require(type(t["turn"]) is int, "read_failed")
+                require(t["turn"] <= self.turn, "turn")
+                previous = self.stable
+                self.stable = t.get("status_ms")
+                ready = status in ("idle", "done") and type(self.stable) is int and self.owns(t)
+                if ready:
+                    result = hc.execute("hc", "read", t["address"])
+                    screen = result.stdout.decode()
+                    ready = (not result.returncode and last_message(screen, message, old_prompts)
+                             and input_state(screen, t["address"]) in ("empty", "suggestion"))
+            except hc.Failure as e:
+                if e.data.get("cause") in ("blocked", "error", "turn", "identity"):
+                    raise
+                ready = False
+            except hc.ERRORS:
+                ready = False
+            if not ready:
+                self.stable = None
+            elif self.stable == previous and hc.remaining():
+                return self.close(t)
+            time.sleep(min(1, hc.remaining()))
+        raise hc.Failure("timeout")
 
 
 def handoff(args, root=None):
