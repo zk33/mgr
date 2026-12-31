@@ -228,8 +228,9 @@ def update(item, args, policy):
     if state in ("done", "failed") or (item["state"] == "pr" and state == "accepted"):
         ids = [q["id"] for q in outstanding([item])]
         if ids:
-            raise hc.Failure("rejected", 1, cause="answers_waiting", question_ids=ids,
-                             hint="mgr-hc directive receive <質問ID>")
+            hint = ("回答は保留中です。受付を維持し、PR の再照会結果を待ってください。"
+                    if held(item) else "mgr-hc directive receive <質問ID>")
+            raise hc.Failure("rejected", 1, cause="answers_waiting", question_ids=ids, hint=hint)
     required = {"accepted": ("task",), "declined": ("note",), "pr": ("pr", "sha", "decisions"),
                 "done": ("note", "decisions"), "failed": ("note", "decisions")}[state]
     missing = missing_fields(vars(args), required)

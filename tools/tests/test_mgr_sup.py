@@ -3067,6 +3067,25 @@ class TestRecheckOrder(unittest.TestCase):
         self.assertEqual(read(live, None)["reason"], "unknown")
         self.assertIsNone(self.q["answer"])
 
+    def test_update_hint_for_held_answer(self):
+        from types import SimpleNamespace
+        self.start()
+        self.item.update(state="pr")
+        self.q.update(answer=dict(at=portfolio.stamp()), received_at=None)
+        for notice in ("unverified_close", "closed"):
+            self.item["pr_notice"] = notice
+            for state in ("done", "failed", "accepted"):
+                with self.subTest(notice=notice, state=state), self.assertRaises(terms.hc.Failure) as error:
+                    sup.directives.update(self.item, SimpleNamespace(state=state), {})
+                data = error.exception.data
+                self.assertEqual(data["cause"], "answers_waiting")
+                self.assertEqual(data["question_ids"], [self.q["id"]])
+                if notice == "unverified_close":
+                    self.assertIn("保留中", data["hint"])
+                    self.assertNotIn("receive", data["hint"])
+                else:
+                    self.assertEqual(data["hint"], "mgr-hc directive receive <質問ID>")
+
     def test_held_alert_threshold(self):
         from types import SimpleNamespace
         self.start()
