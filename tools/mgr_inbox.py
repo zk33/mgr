@@ -29,14 +29,19 @@ def epoch(value):
     require(False, "invalid_time")
 
 
+KANJI_NUMBER = r"[一二三四五六七八九十]+"
 MARK = r"(?:[0-9]+[a-z]?|[a-zぁ-んァ-ヶ一二三四五六七八九十])"
+BRACKETED = rf"[(\[{{【〔<〈《]\s*{MARK}\s*[)\]}}】〕>〉》]"
+PLAN_MARK = (
+    rf"(?:{BRACKETED}|(?:[0-9]+|[a-z])(?![a-z0-9ァ-ヶー])|[ァ-ヶ](?![ァ-ヶー])"
+    rf"|{KANJI_NUMBER}(?=$|\W|[でをにはのがとも])|[あいうえお](?=$|\W|[でをにはの]))"
+)
 LABEL_PREFIX = re.compile(
-    rf"{MARK}(?:$|\s*[.:、,)](?![0-9]))"
-    rf"|[(\[{{【〔<〈《]\s*{MARK}\s*[)\]}}】〕>〉》]"
+    rf"{MARK}(?:$|\s*[.:、,)](?![0-9]))|{BRACKETED}"
     r"|[a-d](?:\s|\s*-(?![a-z0-9]))"
     r"|(?![234]d)[0-9]+[a-d](?![a-z0-9])|q\s*[0-9]"
-    r"|(?:案|選択肢|パターン|プラン)\s*(?:[0-9]+|[a-z]|[ァ-ヶ])(?![a-z0-9ァ-ヶー])"
-    r"|(?:第?[0-9]+|[a-d])\s*案"
+    rf"|(?:案|選択肢|パターン|プラン)\s*{PLAN_MARK}"
+    rf"|(?:第?[0-9]+|第{KANJI_NUMBER}|[a-dァ-ヶあいうえお])\s*案(?!内)"
 )
 
 
@@ -261,8 +266,15 @@ def event(q, kind, actor, via, reason, at=None):
 CONNECTORS = r"[\W_はのでがを案番]*"
 CONNECTOR_RUN = re.compile(CONNECTORS)
 LETTER = r"[a-d](?![a-z0-9])"
-ACTION_WORD = re.compile(r"(?P<unfinished>未完了|まだ|ていない|でいない|てない|でない)"
-                         r"|(?P<done>済んだ|済みました|終わった|終わりました|完了)|(?P<skip>しない|やらない)")
+# A quoted answer still counts. Only the URL itself is ignored.
+QUOTE_URL = re.compile(r"https?://[a-z0-9._~:/?#@!$&*+%=-]+")
+DONE_WORD = r"(?:済んだ|済みました|終わった|終わりました|完了)"
+NEGATION = r"し(?:てい?)?(?:な|ませ)|でき(?:な|ませ)|とは|わけ(?:では|じゃ)|か(?!ら)|前"
+ACTION_WORD = re.compile(
+    rf"(?P<unfinished>未完了|まだ|[てで]い?(?:ない|なかった|ません)|終わ(?:らな|りませ)|でき(?:な|ませ)"
+    rf"|{DONE_WORD}(?={NEGATION}))"
+    rf"|(?P<done>{DONE_WORD})|(?P<skip>しない|しません|やらない|やりません)"
+)
 EXPLICIT = re.compile(r"(?<![a-z0-9])q\s*([0-9]+)")
 BARE = re.compile(r"(?<![a-z0-9.])([0-9]+)")
 JOIN = re.compile(r"[\W_とも]*")
@@ -296,7 +308,7 @@ def quote_sections(q, normalized):
 
 
 def match_quote(q, quote, choice):
-    normalized = EXEMPT.sub(" ", unicodedata.normalize("NFKC", quote).lower()).strip()
+    normalized = QUOTE_URL.sub(" ", unicodedata.normalize("NFKC", quote).lower()).strip()
     sections, numbered, multiple = quote_sections(q, normalized)
     if "kind" not in q:
         return
@@ -427,9 +439,18 @@ def reply(q, supervisor, manager):
     if q["scene"] == "merge_approval" and not q["legacy"] and not q.get("github_only"):
         sha = q["target"].split()[-1][:7]
         suffix += (f"「{number} a」と答えると、AI がこの版（{sha}）をマージします。"
-                  "あなたの操作は要りません。内容が変わったら、改めて聞きます。")
+                   "あなたの操作は要りません。内容が変わったら、改めて聞きます。"
+                   f"「{number} c」と答えると、AI がこの PR をマージせずに閉じます。"
+                   "ブランチは残すので、後で開き直せます。")
     return (f"{guide}{where}に{choices}を書いて送ってください。"
             f"分からない点は「{number} ? 聞きたいこと」と書いてください。" + suffix)
+
+
+def active_terminals(q):
+    refs = q.get("terminals", {})
+    if isinstance(refs, dict):
+        return [ref for ref, start in refs.items() if not start.get("ended")]
+    return list(refs)
 
 
 def describe(q, project, manager, supervisor, state, now, shown=None):
@@ -441,7 +462,7 @@ def describe(q, project, manager, supervisor, state, now, shown=None):
         row["terminals"] = list(row["terminals"])
     if q["scene"] == "cli_prompt":
         row["locations"] = list(dict.fromkeys(location(shown or {}, ref, "確認画面の出ている端末")
-                                              for ref in row.get("terminals", [])))
+                                              for ref in active_terminals(q)))
     if q.get("options"):
         row["options"] = [dict(opt, choice=key) for key, opt in zip("abcd", q["options"])]
     if q["scene"] == "merge_approval" and q.get("target"):
@@ -486,8 +507,10 @@ def summary(row):
         return f'{row["urgency"]}　{row["title"]}{lapse}{check}　{duration(row["wait_seconds"])}'
     if state in ("withdrawn", "closed"):
         label = "取り下げ" if state == "withdrawn" else "自動終了"
+        if row.get("after_update"):
+            label = "後から取り消し"
         reason = row["reason"]
-        if state == "closed" or reason == "accepted":
+        if state == "closed" or (reason == "accepted" and not row.get("answer")):
             reason = END_REASONS.get(reason, "前提が変わったため")
         return f'{label}　{row["title"]}　{" ".join(reason.split())}'
     answer = row.get("answer") or {}

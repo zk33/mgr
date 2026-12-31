@@ -25,6 +25,9 @@ def records():
     for path in sorted(FILES.glob("*.json")):
         item = load(path)
         require(path.stem == item["id"])
+        # Older records retain the merged outcome after returning to accepted.
+        if item["state"] in ("accepted", "question") and item.get("pr_state") == "merged":
+            item.setdefault("last_merged_step", item.get("last_update_step", 0) - 1)
         yield item
 
 
@@ -99,17 +102,22 @@ def existing(q, card):
 def refresh_prompts(item, readings):
     # Registration can use definitive observations only. Leave the two-poll
     # status check and its candidate untouched for the regular waiter.
+    changed = False
     for q in pending(item):
         if q["scene"] != "cli_prompt" or not q.get("terminals"):
             continue
-        for ref, start in q["terminals"].items():
+        for ref in cards.active_terminals(q):
             current = readings.get(ref) or {}
+            start = q["terminals"][ref]
             if current.get("finished") or current.get("turn", -1) > start["turn"]:
                 start["ended"] = True
-        if all(start.get("ended") for start in q["terminals"].values()):
+                changed = True
+        if not cards.active_terminals(q):
             close(item, q, "cli_prompt")
             q["notify_closed"] = True
-            save(item)
+            changed = True
+    if changed:
+        save(item)
 
 
 def ask(item, scene, card, policy, *, github_only=False, terminals=None, readings=None):
@@ -121,7 +129,7 @@ def ask(item, scene, card, policy, *, github_only=False, terminals=None, reading
     if refs:
         refresh_prompts(item, readings or {})
     for q in pending(item):
-        previous = set(q.get("terminals", ()))
+        previous = set(cards.active_terminals(q))
         if (q["scene"], q.get("target"), q.get("title"), previous) == (scene, target, card["title"], refs):
             return existing(q, card)
         if previous & refs:
@@ -239,15 +247,22 @@ def close(item, q, reason, by="system"):
         move(item, "accepted")
 
 
+def merged_pr(item):
+    return "merged" in (item.get("pr_state"), item.get("pr_notice"))
+
+
 def maintain(item, q, args):
+    result = dict(id=item["id"], question_id=q["id"])
     if args.op == "withdraw":
         require(text(args.reason))
         if q["answer"]:
-            merged = item["state"] == "pr" and "merged" in (item.get("pr_state"), item.get("pr_notice"))
-            require(item["state"] in OPEN and not merged, "transition")
-            if q.get("received_at"):
-                require(awaiting_execution(item, q), "transition")
+            require(item["state"] in OPEN and not (item["state"] == "pr" and merged_pr(item)), "transition")
+            if q.get("received_at") and not awaiting_execution(item, q):
+                require(q["received_step"] > item.get("last_merged_step", -1), "transition")
+                result["after_update"] = q["after_update"] = True
         close(item, q, args.reason, "manager")
+        if q.get("after_update"):
+            q["events"][-1]["after_update"] = True
     else:
         require(q.get("recheck"), "not_due")
         require(q["recheck"].get("delivered"), "not_delivered")
@@ -255,7 +270,7 @@ def maintain(item, q, args):
         q.pop("age_notified", None)
         q.setdefault("checks", []).append(dict(q.pop("recheck"), kept=stamp()))
     save(item)
-    return dict(id=item["id"], question_id=q["id"], state=item["state"])
+    return dict(result, state=item["state"])
 
 
 def decision(data, project, by, pr=None):
@@ -362,6 +377,9 @@ def update(item, args, policy):
     if state == "accepted":
         item["task"] = args.task
         if item["state"] == "pr":
+            if merged_pr(item):
+                # Subsequent work may open another PR and clear pr_state.
+                item["last_merged_step"] = len(item["history"])
             item.pop("pr_notice", None)
             item.pop("answer_held", None)
             for q in item["questions"]:

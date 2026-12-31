@@ -991,10 +991,15 @@ class TestCard(unittest.TestCase):
     def test_label_prefixes(self):
         invalid = ("①短くする|⑴短くする|ⓐ短くする|Ⅰ短く|【a】短くする|[a] 短く|(1)短く|（ａ）短く|a|1|ア|a. 短く|"
                    "A 短く|a短く|a-短く|a、短く|e. 短く|1. 短く|1.短く|１）短く|1a 短く|2a|1a短く|2a短く|Q8 短く|"
-                   "b：短く|ア. 短く|一、短く|案1 短く|案A|A案で進める|第1案で進める|選択肢2|パターン1|プランA")
+                   "b：短く|ア. 短く|一、短く|案1 短く|案A|A案で進める|第1案で進める|選択肢2|パターン1|プランA|"
+                   "案一で進める|案一|選択肢あ|選択肢二 短く|プラン一|パターンいで進める|案ア|案(1) 短く|"
+                   "プラン（ａ）で進める|第一案で進める|ア案で進める|い案")
         valid = ("3D表示にする|2.0系に上げる|3 日待つ|3日待つ|A4で印刷する|AI に任せる|B社に頼む|CI を待つ|"
                  "a11y を直す|1:1で比べる|10%だけ試す|API を変える|「A」列を消す|案内を出す|プラン変更を待つ|"
-                 "a-z順に並べる|24時間待つ|1 短くする|アプリを直す|一部だけ直す|2段階で出す")
+                 "a-z順に並べる|24時間待つ|1 短くする|アプリを直す|一部だけ直す|2段階で出す|案一覧を出す|"
+                 "プラン一式を渡す|案一つに絞る|選択肢を増やす|案を出す|案の見直しをする|案ありで進める|"
+                 "プランに従う|プランニングを省く|パターンマッチで探す|お案内を送る|アイデア案を集める|"
+                 "プラン（3日）を使う|一案として残す")
         for label in invalid.split("|"):
             with self.subTest(label=label):
                 card = dict(CARD, background="", options=[dict(OPTION, label=label), CARD["options"][1]])
@@ -1031,6 +1036,7 @@ class TestCard(unittest.TestCase):
         for reason, message in cards.END_REASONS.items():
             row = dict(state="closed", reason=reason, title="確認")
             self.assertIn(message, cards.summary(row))
+        self.assertIn("しない", cards.summary(dict(state="done", answer=dict(choice="skip"), title="確認")))
         for choice, message in cards.CHOICES.items():
             self.assertIn(message, cards.summary(dict(state="done", answer=dict(choice=choice), title="確認")))
         self.assertIn("前提が変わったため", cards.summary(dict(state="closed", reason="unknown", title="確認")))
@@ -1052,13 +1058,22 @@ class TestCard(unittest.TestCase):
             ("b", "quote_mismatch", "Q8 bCIを直してほしい|Q8 b2か所直して"),
             ("other", None, "Q8 来週まで待って|Q8 a と b の両方|Q7 は b、Q8 は任せる"),
             ("other", "quote_mismatch", "Q7 任せる"),
+            ("a", None, "`Q8 a`|Q8 `a`|`Q8` a|Q8 a `make test` が通ったら|Q8 a（https://example.com/b）"),
+            ("a", "quote_mismatch", "`Q8 b`|Q8 `b`|`Q8` b|`b`|`Q7 a`|`8 b`|Q8 a `Q8 b`|Q8 a、`b` の文言も使って|"
+             "Q8（https://example.com/120）b|Q8 https://example.com/120,b"),
+            ("a", "not_an_answer", "`Q8 ? 何`|Q8 `? 何`"),
             ("done", None, "Q9 済んだ|Q9「済んだ」|Q9 終わりました|9 済んだ|済んだ|Q9 済んだ。鍵は保存していない|"
-             "Q8 a、Q9 済んだ|Q9 OK"),
+             "Q8 a、Q9 済んだ|Q9 OK|Q9 完了しました|Q9 済んだから次へ進んで|Q9 済んだ。コピーはできなかった|"
+             "`Q9 済んだ`|Q9 `済んだ`"),
             ("done", "quote_mismatch", "Q9 しない|Q9「しない」|Q9 はしない|Q9、やっぱりしない|Q9 まだ済んだとは言えない|"
-             "Q9 終わっていない|Q9 未完了|Q9 a|6 済んだ|Q8 済んだ|Q9 と言ったけど Q8 a"),
+             "Q9 終わっていない|Q9 未完了|Q9 a|6 済んだ|Q8 済んだ|Q9 と言ったけど Q8 a|"
+             "Q9 しません|Q9 やりません|Q9 完了していない|Q9 完了していません|Q9 完了しない|Q9 完了できません|"
+             "Q9 終わったとは言えない|Q9 終わったわけではない|Q9 終わりません|Q9 終わらなかった|"
+             "Q9 済んだか分からない|Q9 済んでいません|Q9 できなかった|`Q9 しない`|Q9 `しない`"),
             ("done", "not_an_answer", "Q9 ? タブがない"),
-            ("skip", None, "Q9 しない|Q9 はしない|Q9、やらない|しない|Q8 a、Q7 は b、Q9 はしない"),
-            ("skip", "quote_mismatch", "Q9 済んだ|Q9 完了|Q9 まだやっていない"),
+            ("skip", None, "Q9 しない|Q9 はしない|Q9、やらない|しない|Q8 a、Q7 は b、Q9 はしない|"
+             "Q9 しません|Q9 やりません|`Q9 しない`"),
+            ("skip", "quote_mismatch", "Q9 済んだ|Q9 完了|Q9 まだやっていない|Q9 完了していない|Q9 できなかった|`Q9 済んだ`"),
         ]
         for choice, cause, quotes in cases:
             for quote, manager in product(quotes.split("|"), (None, "manager")):
@@ -1178,6 +1193,8 @@ class TestAuthorInbox(Sandbox):
         self.mgr("update", key, "--state", "done", "--decisions", "[]", "--note", "done")
         result = self.invoke("inbox", "--json")
         self.assertFalse(result["unfinished"])
+        self.assertEqual(self.mgr("withdraw", numbers[0], "--answered", "--reason", "late", rc=1)["cause"],
+                         "transition")
         self.assertEqual(len(result["recent"]), 2)
         events = result["recent"][0]["events"]
         self.assertEqual([e["event"] for e in events], ["asked", "answered", "received", "updated"])
@@ -1267,9 +1284,15 @@ class TestAuthorInbox(Sandbox):
             self.assertIn(expected, detail)
         self.assertNotIn(item["sha"], detail)
         self.assertIn("あなたの操作は要りません", detail)
+        self.assertIn(f'「{item["number"]} c」と答えると、AI がこの PR をマージせずに閉じます。'
+                      "ブランチは残すので、後で開き直せます。", detail)
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=item["sha"]))
+        put(self.file, dict(choice="a", rev=1, quote=f'`{item["number"]} b`'))
+        self.assertEqual(self.answer(item["number"], "user", rc=1)["cause"], "quote_mismatch")
+        error = self.mgr("answer", item["number"], "--file", self.file, rc=1)
+        self.assertEqual(error["cause"], "quote_mismatch")
         self.assertIn("条件は続けて書けます。どの選択肢でもなければ、", detail)
         self.assertIn(CARD["blocked"], detail)
-        put(self.home / "pr.json", dict(state="OPEN", headRefOid=item["sha"]))
         put(self.file, dict(choice="a", rev=1, quote=item["number"] + " a"))
         self.answer(item["number"], "user")
 
@@ -2217,6 +2240,7 @@ class TestApprovalAndLifecycle(Sandbox):
         self.assertEqual(d["issue"], issue)
         q = d["questions"][0]
         self.assertTrue(q["github_only"])
+        self.assertNotIn("マージせずに閉じます", self.invoke("inbox", q["number"]))
         put(self.file, dict(choice="done", rev=1, quote="済んだ"))
         self.assertEqual(self.answer(q["id"], "user", rc=1)["cause"], "github_only")
         self.assertEqual(self.mgr("answer", q["id"], "--file", self.file, rc=1)["cause"], "github_only")
@@ -2543,6 +2567,39 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertEqual([q.get("reason") for q in rows], ["cli_prompt", "cli_prompt", None])
         self.assertEqual(self.collect()["question_id"], first["question_id"])
 
+    def test_partial_prompt_registration(self):
+        key = self.accepted()
+        first = self.prompt(key)
+        tabs = [dict(name="tab-" + a, terminals=[dict(terminal=a)]) for a in ("t3", "t4")]
+        self.put(app=True, spaces=[dict(name="group", tabs=tabs)])
+        refs = [terms.hc.ref(self.term(a)) for a in ("t3", "t4")]
+
+        def register(*addresses, rc=0):
+            put(self.action, dict(ACTION, terminals=list(addresses)))
+            return self.mgr("ask", key, "--scene", "cli_prompt", "--file", self.action, rc=rc)
+
+        self.edit("t3", turn=1, status=dict(state="blocked"))
+        new = register(refs[0])
+        error = register(*refs, rc=1)
+        self.assertEqual((error["cause"], error["terminals"]), ("terminal_registered", refs[1:]))
+        remaining = register(refs[1])
+        self.assertTrue(remaining["existing"])
+        self.assertEqual(remaining["question_id"], first)
+        self.assertNotEqual(new["number"], remaining["number"])
+        old = self.invoke("inbox", first, "--json")["item"]
+        self.assertCountEqual(old["terminals"], refs)
+        self.assertIn("tab-t4", old["reply"])
+        self.assertNotIn("tab-t3", old["reply"])
+        self.edit("t4", turn=1)
+        self.assertEqual(self.collect()["question_id"], first)
+        old, current = self.mgr("show", key)["questions"]
+        self.assertEqual(old["reason"], "cli_prompt")
+        self.assertEqual(current["number"], new["number"])
+        self.assertFalse(current.get("closed"))
+        actions = self.invoke("inbox", "--json")["actions"]
+        self.assertEqual([row["number"] for row in actions], [new["number"]])
+        self.assertIn("tab-t3", actions[0]["reply"])
+
     def test_live_tab_lookup(self):
         key = self.accepted()
         self.prompt(key)
@@ -2573,6 +2630,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         put(self.file, dict(choice="skip", rev=1, quote=number + " しない"))
         result = self.mgr("answer", number, "--file", self.file)
         self.assertEqual(result["answer"]["label"], "しない")
+        self.assertIn("しない　済み", self.invoke("inbox"))
         self.assertFalse(self.invoke("inbox", "--json")["unfinished"])
 
     def test_prompt_then_merge(self):
@@ -2744,12 +2802,47 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         put(self.record, dict(manager_ref="t3@3"))
         self.assertFalse(self.mgr("list", me="t3")["directives"][0]["carry_over"])
 
+    def test_withdraw_after_update(self):
+        key = self.accepted()
+        first = self.ask(key, "other")
+        put(self.file, dict(choice="b", rev=1, quote=first["number"] + " b"))
+        original = self.mgr("answer", first["number"], "--file", self.file)["answer"]
+        pending = self.open_pr(key)
+        result = self.mgr("withdraw", first["number"], "--answered", "--reason", "方針を変更")
+        self.assertTrue(result["after_update"])
+        self.assertEqual(result["state"], "pr")
+        row = self.invoke("inbox", "--json")["recent"][0]
+        self.assertEqual(row["state"], "withdrawn")
+        self.assertTrue(row["after_update"])
+        self.assertTrue(row["events"][-1]["after_update"])
+        self.assertEqual(row["answer"], original)
+        self.assertIn(f'後から取り消し　{row["title"]}　方針を変更', self.invoke("inbox"))
+        pr = self.invoke("inbox", pending, "--json")["item"]
+        put(self.file, dict(choice="c", rev=1, quote=pr["number"] + " c"))
+        answer = self.answer(pending, "user")["answer"]
+        self.assertEqual((answer["number"], answer["title"], answer["label"]),
+                         (pr["number"], pr["title"], pr["options"][2]["label"]))
+        self.mgr("receive", pending)
+        self.mgr("update", key, "--state", "failed", "--decisions", "[]", "--note", "cancelled")
+        self.assertEqual(self.mgr("withdraw", pending, "--answered", "--reason", "late", rc=1)["cause"],
+                         "transition")
+
     def test_withdraw_after_merged_pr(self):
         key = self.accepted()
-        self.open_pr(key)
+        merged = self.open_pr(key)
+        put(self.file, dict(choice="a", rev=1, quote="yes"))
+        self.mgr("answer", merged, "--file", self.file)
         put(self.home / "pr.json", dict(state="MERGED"))
         self.assertEqual(self.collect()["pr_state"], "merged")
+        args = ("withdraw", merged, "--answered", "--reason", "late")
+        self.assertEqual(self.mgr(*args, rc=1)["cause"], "transition")
         self.mgr("update", key, "--state", "accepted", "--task", "other")
+        self.assertEqual(self.mgr(*args, rc=1)["cause"], "transition")
+        path = self.state / "directives" / (key + ".json")
+        legacy = read(path)
+        legacy.pop("last_merged_step")
+        put(path, legacy)
+        self.assertEqual(self.mgr(*args, rc=1)["cause"], "transition")
         for received in (False, True):
             qid = self.mgr("ask", key, "--scene", "must_stop", "--target", "change",
                            "--file", self.card)["question_id"]
@@ -2883,7 +2976,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertEqual(self.collect()["event"], "none")
         self.mgr("update", key, "--state", "accepted", "--task", "example")
         self.assertFalse(self.mgr("list")["directives"][0]["carry_over"])
-        self.assertEqual(self.mgr("withdraw", qid, "--answered", "--reason", "late", rc=1)["cause"], "transition")
+        self.assertTrue(self.mgr("withdraw", qid, "--answered", "--reason", "late")["after_update"])
 
     def test_direct_and_withdrawn(self):
         key = self.accepted()
