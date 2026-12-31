@@ -7,7 +7,8 @@ import re
 import unicodedata
 
 import mgr_hc as hc
-from mgr_portfolio import MAIN, STATE, SCENES, FIXED, age, digest, git, load, parse, require, revision, stamp, text, write
+from mgr_portfolio import (DIRECTIVE_ID, MAIN, STATE, SCENES, FIXED, age, digest, git, load, parse,
+                           require, revision, stamp, text, write)
 
 FILES = STATE / "directives"
 ACTIVE = {"sent", "received", "accepted", "question"}
@@ -325,15 +326,27 @@ def report(inbox, *, show=False, done=False, local=False, note=NO_NOTE):
     if not repo:
         require(not show and not done and note is NO_NOTE, "not_initialized")
         return dict(decisions=[], pending=0, due=False)
-    # Unscoped legacy notes and directives stay local: their destination is unknown.
+    if note is not NO_NOTE:
+        values = fields(note, (*FIELDS, "project"))
+        # A note can refer to an assignment or an already answered question.
+        body = unicodedata.normalize("NFKC", "\n".join(values.values())).upper()
+        refs = set(re.findall(DIRECTIVE_ID.pattern + r"(?:-Q\d+)?", body))
+        if refs:
+            home = digest(repo)
+            for item in inbox.items:
+                if item.get("home_id") == home and item["project"] == values["project"]:
+                    refs.discard(item["id"])
+                    refs.difference_update(q["id"] for q in item["questions"])
+            local = bool(refs)
+        elif "判断軸" in values["why"]:
+            local = True
     books = load(DECISIONS, {})
     book = books if local else books.get(repo, dict(notes=[], reported=[], since=stamp()))
     home_id = None if local else digest(repo)
     since_key = "local_since" if local else "since"
     items = [d for d in inbox.items if d.get("home_id") == home_id]
     if note is not NO_NOTE:
-        values = fields(note, (*FIELDS, "project"))
-        book["notes"].append(decision(values, values["project"], "supervisor"))
+        book.setdefault("notes", []).append(decision(values, values["project"], "supervisor"))
     rows = []
     for key, entries, pr in [("note", book.get("notes", []), None)] + [
             (d["id"], d["decisions"], d.get("pr")) for d in items]:
