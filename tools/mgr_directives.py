@@ -126,8 +126,8 @@ def maintain(item, q, args):
         close(item, q, args.reason, "manager")
     else:
         require(q.get("recheck"), "not_due")
-        if q["recheck"]["reason"] == "unknown":
-            q["unknown_kept"] = True
+        require(q["recheck"].get("delivered"), "not_delivered")
+        q.pop("age_notified", None)
         q.setdefault("checks", []).append(dict(q.pop("recheck"), kept=stamp()))
     save(item)
     return dict(id=item["id"], question_id=q["id"], state=item["state"])
@@ -285,6 +285,10 @@ def observe_pr(item, state):
     if state in ("merged", "closed"):
         item.pop("pr_state", None)
         item["pr_notice"] = state
+    if state == "closed" and item["questions"]:
+        latest = item["questions"][-1]
+        if latest["answer"] and latest["scene"] == "merge_approval":
+            latest.setdefault("pr_closed_at", stamp())
     for q in pending(item):
         close(item, q, state)
         if state == "sha_changed":
@@ -325,16 +329,33 @@ def prompt_state(q, readings):
     return complete, unknown
 
 
-def recheck_reason(q, unknown):
+def observe_rechecks(q, unknown):
+    # Each trigger has its own lifetime: one deadline, one interval between
+    # keeps, or one uninterrupted outage. None means no observation this poll.
+    new = set()
     checks = q.get("checks")
     since = checks[-1]["kept"] if checks else q["at"]
-    if q.get("due") and age(q["due"]) >= 0:
-        if not checks or datetime.fromisoformat(q["due"]) > datetime.fromisoformat(since):
-            return "due"
-    if age(since) >= 86400:
-        return "age"
-    if unknown and not q.get("unknown_kept"):
-        return "unknown"
+    if q.get("due") and not q.get("due_notified") and age(q["due"]) >= 0:
+        q["due_notified"] = stamp()
+        new.add("due")
+    if not q.get("age_notified") and age(since) >= 86400:
+        q["age_notified"] = stamp()
+        new.add("age")
+    if unknown is False:
+        q.pop("unknown_since", None)
+    elif unknown and not q.get("unknown_since"):
+        q["unknown_since"] = stamp()
+        new.add("unknown")
+
+    if not new:
+        return
+    current = q.get("recheck")
+    if current:
+        q.setdefault("superseded", []).append(current)
+        if not current.get("delivered"):
+            new.update(current.get("reasons", [current["reason"]]))
+    reasons = [reason for reason in ("due", "age", "unknown") if reason in new]
+    q["recheck"] = dict(reason=reasons[0], reasons=reasons, at=stamp(), message="まだ必要か確認中")
 
 
 def observe_questions(item, states, readings):
@@ -357,28 +378,22 @@ def observe_questions(item, states, readings):
         return
     for q in pending(item):
         before = deepcopy(q)
-        unknown = False
+        unknown = None
         if version in states:
             if state is None:
-                unknown = q.get("pr_failed", False)
+                if q.get("pr_failed"):
+                    unknown = True
                 q["pr_failed"] = True
             else:
+                unknown = False
                 q.pop("pr_failed", None)
-                q.pop("unknown_kept", None)
         if q["scene"] == "cli_prompt" and q["id"] in readings:
             complete, unknown = prompt_state(q, readings[q["id"]])
-            if not unknown:
-                q.pop("unknown_kept", None)
             if complete:
                 close(item, q, "cli_prompt")
                 q["notify_closed"] = True
         if not q.get("closed"):
-            reason = recheck_reason(q, unknown)
-            current = q.get("recheck")
-            if current and current["reason"] == "unknown" and reason in ("due", "age"):
-                q.setdefault("superseded", []).append(q.pop("recheck"))
-            if reason and not q.get("recheck"):
-                q["recheck"] = dict(reason=reason, at=stamp(), message="まだ必要か確認中")
+            observe_rechecks(q, unknown)
         if q != before:
             save(item)
 
@@ -425,6 +440,21 @@ class Inbox:
         for item in items:
             if item["state"] not in OPEN:
                 continue
+            # A close or reopening changes how the manager must interpret an
+            # earlier answer, even when the head is identical.
+            notice = item.get("pr_notice") if item["state"] == "pr" else None
+            if notice == "unverified_close":
+                continue
+            if notice == "reopened":
+                if consume:
+                    item.pop("pr_notice")
+                    save(item)
+                return dict(event="recheck", id=item["id"], question_id=None, reason=notice)
+            if notice == "closed":
+                if consume:
+                    item["pr_state"] = item.pop("pr_notice")
+                    save(item)
+                return dict(event="pr", id=item["id"], question_id=None, pr_state=notice)
             for q in item["questions"]:
                 event = dict(id=item["id"], question_id=q["id"])
                 if q.get("notify_closed"):
@@ -436,11 +466,15 @@ class Inbox:
                     if consume:
                         q["recheck"]["delivered"] = stamp()
                         save(item)
-                    return dict(event, event="recheck", reason=q["recheck"]["reason"])
+                    check = q["recheck"]
+                    return dict(event, event="recheck", reason=check["reason"],
+                                reasons=check.get("reasons", [check["reason"]]))
                 if q["answer"] and not q.get("delivered"):
                     if consume:
                         q["delivered"] = True
                         save(item)
+                    if q.get("pr_closed_at"):
+                        event["pr_closed_at"] = q["pr_closed_at"]
                     return dict(event, event="answer")
                 if (q in pending(item) and not q.get("unattended") and not q.get("escalated")
                         and (not available or age(q["at"]) >= self.portfolio.policy["unattended_minutes"] * 60)):
@@ -448,18 +482,11 @@ class Inbox:
                         q.update(unattended=stamp(), answerer="user")
                         save(item)
                     return dict(event, event="unattended")
-            if item["state"] == "pr":
-                state = item.get("pr_notice")
-                if state == "reopened":
-                    if consume:
-                        item.pop("pr_notice")
-                        save(item)
-                    return dict(event="recheck", id=item["id"], question_id=None, reason=state)
-                if state in ("merged", "closed") and not item.get("pr_state"):
-                    if consume:
-                        item["pr_state"] = item.pop("pr_notice")
-                        save(item)
-                    return dict(event="pr", id=item["id"], question_id=None, pr_state=state)
+            if notice == "merged":
+                if consume:
+                    item["pr_state"] = item.pop("pr_notice")
+                    save(item)
+                return dict(event="pr", id=item["id"], question_id=None, pr_state="merged")
         active = [d for d in items if d["state"] in ACTIVE]
         if ready and available and not self.portfolio.error and len(active) == 1:
             for item in items:
