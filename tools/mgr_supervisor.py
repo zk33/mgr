@@ -24,7 +24,7 @@ WATCH = STATE / "watch.json"
 def arguments(argv, manager):
     sub = hc.Parser()
     commands = sub.add_subparsers(dest="op", required=True)
-    sub.set_defaults(wake=False, collect=False, waiter=None, pending_pr={})
+    sub.set_defaults(wake=False, collect=False, waiter=None)
     wait = commands.add_parser("wait" if manager else "watch")
     mode = wait.add_mutually_exclusive_group()
     mode.add_argument("--wake", action="store_true")
@@ -37,6 +37,12 @@ def arguments(argv, manager):
         ask.add_argument("id")
         ask.add_argument("--scene", required=True)
         ask.add_argument("--target")
+        ask.add_argument("--terminal", action="append", default=[])
+        ask.add_argument("--due")
+        withdraw = commands.add_parser("withdraw")
+        withdraw.add_argument("id")
+        withdraw.add_argument("--reason", required=True)
+        commands.add_parser("keep").add_argument("id")
         ask.add_argument("--file", type=Path, required=True)
         update = commands.add_parser("update")
         update.add_argument("id")
@@ -299,6 +305,9 @@ def command(args):
     op = args.op
     if op in ("status", "watch"):
         return observe_all(op == "watch", waiter=args.waiter, collect=args.collect)
+    if op == "answer":
+        terminals.authorize()
+        args.pr_checks = directives.answer_checks(args.id)
     if op == "pause":
         write(PAUSE, True)
         return dict(paused=True)
@@ -496,18 +505,13 @@ def manager_command(args, space, token, portfolio, observations):
                     directives=[dict(directives.summary(d), pr_state=d.get("pr_state"), questions=d["questions"])
                                 for d in items if d["state"] in directives.OPEN])
     if args.op == "wait":
-        available, busy, pr_states = observations
+        available, busy, pr_states, readings = observations
         offered = (data.get("handoff") or {}).get("state") == "offered"
         if pr_states and not args.collect:
             lease["polled"] = stamp()
             write(path, lease)
-        if args.wake:
-            # Keep the exact PR incarnation until delivery. Collection queries it anew.
-            args.pending_pr.update((key, value) for key, value in pr_states.items()
-                                   if value in ("merged", "closed"))
-            pr_states = args.pending_pr
         result = inbox.poll(items, space, not offered and not busy,
-                            available and not PAUSE.exists(), pr_states, consume=not args.wake)
+                            available and not PAUSE.exists(), pr_states, consume=not args.wake, readings=readings)
         if args.collect and not result:
             return dict(event="none")
         if args.waiter and result:
@@ -516,15 +520,19 @@ def manager_command(args, space, token, portfolio, observations):
             args.waiter.notify = True if result["event"] == "unattended" else unattended
             args.waiter.send("mgr-hc directive wait --collect を実行してください。")
         return result
-    if args.op == "answer":
+    if args.op in ("answer", "withdraw", "keep"):
         item, q = directives.question(items, args.id)
+        if args.op != "answer":
+            return directives.maintain(item, q, args)
         return directives.answer(item, q, args, portfolio.policy, True)
     item = find(items, args.id)
     if args.op == "show":
         return dict(item, verified=terminals.verified(item["supervisor_ref"]))
     if args.op == "ask":
         policy = dict(portfolio.policy, supervisor_answers=[]) if key in portfolio.closing else portfolio.policy
-        return directives.ask(item, args.scene, args.file.read_text(), args.target, policy)
+        require(bool(args.terminal) == (args.scene == "cli_prompt"))
+        refs = {ref: directives.snapshot(space.target(ref)) for ref in dict.fromkeys(args.terminal)}
+        return directives.ask(item, args.scene, args.file.read_text(), args.target, policy, terminals=refs, due=args.due)
     if item["state"] == "pr" and args.state == "accepted":
         require(not any(d["state"] in directives.ACTIVE for d in items), "busy")
     if args.state == "pr" and text(args.pr):
@@ -616,6 +624,8 @@ def manager_session(args, pending):
         return dict(enrolled=False, closing=False, directives=[])
     if args.op != "wait":
         require(hc.identity(space.root)[1] == space.sid, "identity")
+        if args.op == "answer":
+            args.pr_checks = directives.answer_checks(args.id, space.root)
         return manager_loop(args, space)
     guard = terminals.guard_path(space, space.me)
     guard.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
@@ -715,6 +725,26 @@ def receiver_wait(args, space, token, release):
                     return stopped()
 
 
+def prompt_readings(space):
+    readings = {}
+    for item in directives.records():
+        if item["root"] != space.root or item["state"] != "question":
+            continue
+        for q in directives.pending(item):
+            if q["scene"] != "cli_prompt":
+                continue
+            current = readings[q["id"]] = {}
+            for ref, start in q.get("terminals", {}).items():
+                if start.get("ended"):
+                    continue
+                try:
+                    t = space.target(ref, finished=True)
+                    current[ref] = dict(finished=True) if t["state"] == "finished" else directives.snapshot(t)
+                except hc.ERRORS:
+                    current[ref] = None
+    return readings
+
+
 def prepare_manager(op, space, token, collect=False):
     portfolio = directives.include_closing(Portfolio())
     key = next((k for k, p in portfolio.projects.items() if p["root"] == space.root), None)
@@ -745,10 +775,16 @@ def prepare_manager(op, space, token, collect=False):
         available = bool(terminals.supervisor())
     except hc.ERRORS:
         available = False
-    busy = any(hc.status(t) in ("blocked", "error") or
-               (t["labels"]["mgr.kind"] == "persona" and hc.status(t) == "working")
-               for t in space.members())
-    return portfolio, (available, busy, states)
+    readings = prompt_readings(space)
+    try:
+        busy = any(hc.status(t) in ("blocked", "error") or
+                   (t["labels"]["mgr.kind"] == "persona" and hc.status(t) == "working")
+                   for t in space.members())
+    except hc.ERRORS:
+        if not readings:
+            raise
+        busy = True
+    return portfolio, (available, busy, states, readings)
 
 
 def confirm_stop(space, lease, pids):

@@ -132,11 +132,23 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 [対象の manager](manager.md#統括役からの依頼) 本人だけが自分の root で使う。以下のコマンドには `mgr-hc directive` を付ける。`list` の `directives` と `show <ID>` で状態を復元する。本人確認が取れなければ進めない。
 
-- `wait` は [背景の待機](#背景の待機) に従い1つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`pr`（merged / closed）は `show <ID>` で照合して処理する。PR 報告・完了確認を含め、manager が通知するのは `unattended` のときだけ。未回答・未通知を確認して直接知らせる。通知は重複させない。`stop` による `stopped` では受領処理をしない。
+- `wait` は [背景の待機](#背景の待機) に従い1つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`pr`、`closed`、`recheck` は `show <ID>` で照合して処理する。PR 報告・完了確認を含め、manager が通知するのは `unattended` のときだけ。質問が開いていて未回答・未通知と確認して直接知らせる。通知は重複させない。`stop` による `stopped` では受領処理をしない。
 - `stop` が `stop_timeout`（終了コード3）なら受付は未停止として扱い、直接の作業も転生も始めない。通信中の `wait` は通信後に抜ける。バックグラウンドの `wait` の終了を確かめてから `stop` を再実行し、`stopped` を確認する。
 - `update <ID> --state accepted --task <タスク名>` か、受領を断るなら `declined --note <理由>`。以後は失敗時に `failed --note <理由> --decisions <JSON>`、完了時に `done --note <結果1行と証拠の場所> --decisions <JSON>`。対応する issue があれば accepted・pr・done・failed の更新に `--issue <URL>` を付ける。
 - ユーザーのマージ待ちは `update <ID> --state pr --pr <URL> --sha <head SHA> --decisions <JSON>` でマージ確認も置く。本番 deploy が伴えば明記する。`github_only: true` なら「マージして」と言われても回答登録やマージをせず、ユーザーに GitHub でのマージを案内する。manager が合格後そのままマージする場合は pr にしない。
 - pr・done・failed は `--decisions` 必須。B の判断を JSON 配列（各件に `what`、`why`、`impact`、`revert`）かそのファイルのパスで渡す。判断がなければ `--decisions '[]'` を明示する。`cause: invalid` で `missing` があれば、列挙された不足項目をすべて補って再実行する。
-- pr から別の質問（未マージでの close 後の方針、完了確認など）をするときや head SHA が変わったときは、先に `update <ID> --state accepted --task <タスク名>` に戻す。SHA 変更時は旧承認を使わず、新しい SHA の検査後にその SHA で pr に戻す。別の依頼が進行中で戻せなければ、それを終えてから `list` の `pr_state` を確認して再開する。
-- [場面の表](autonomy.md#自動での判断)に従い `ask <ID> --scene <キー> --file <質問>` に背景・選択肢・推奨を書く。操作承認は1件に絞り版や SHA まで指定する（`must_stop` は `--target` 必須）。質問と回答による状態変更はツールに任せ、`wait` で待つ。
-- このタブでの明確な返答は `answer <質問ID> --file <JSON>` に `text` と `quote`（本人の原文）を入れて記録する。先着の回答だけを採り、競合時はこのタブの本人の指示を優先する。中継は回答者・質問・対象を照合し、範囲外、曖昧、対象変更なら進めず聞き直す。
+- [場面の表](autonomy.md#自動での判断)に従い `ask <ID> --scene <キー> --file <質問>` に背景・選択肢・推奨を書く。操作承認は1件に絞り版や SHA まで指定する（`must_stop` は `--target` 必須）。`cli_prompt` は確認画面のある全端末について1台ごとに `--terminal <ref>` を付ける。期限があれば `--due <時差付きの ISO 8601 日時>` を付ける。質問と回答による状態変更はツールに任せ、`wait` で待つ。
+- `cli_prompt` と `github_only` を除き、このタブでの明確な返答は `answer <質問ID> --file <JSON>` に `text` と `quote`（本人の原文）を入れて記録する。先着の回答だけを採り、競合時はこのタブの本人の指示を優先する。中継は回答者・質問・対象を照合し、範囲外、曖昧、対象変更なら進めず聞き直す。
+
+### 質問の見直し
+
+以下も `mgr-hc directive` を付ける。
+
+- 自分の依頼で未回答の質問が不要になったら `withdraw <質問ID> --reason <理由>` で取り下げる。依頼が `question` なら `accepted` に戻り、`pr` なら `pr` のまま。回答と取り下げは先に保存された方だけが有効。閉じた質問への回答は `closed` で拒否される。履歴を残し、閉じた理由を `chat.md` に記録する。
+- `pr`・`done`・`failed` への更新が `question_open` で拒否されたら、`questions` の各質問を確認する。まだ必要なら回答を待ち、不要なら `hint` に従って取り下げてから更新し直す。
+- `recheck` は登録または前回の `keep` から24時間経過、期限超過、端末や PR の判定不能を知らせる。見直しごとに通知は1回。まだ必要なら `keep <質問ID>`、不要なら `withdraw`。時間の経過や状態不明だけで閉じない。
+- `cli_prompt` は全端末で確認画面が終わると自動で閉じる。`closed`（`reason: cli_prompt`）を受けたら、許可を推測せず、各端末の状態と画面を確かめてから進む。
+  - ツールは端末の終了か登録時からの `turn` の増加で、その端末の画面が終わったと判定する。登録時の状態なし・`blocked`・`error` から `idle`・`working`・`done` のいずれかに変わり、同じ状態が2回続いた場合も同じ。ref のない旧記録は自動で閉じない。
+- PR の照会でマージ・未マージの close・head SHA の変更が分かると、未回答のマージ確認は閉じる。回答時に `pr_unknown` なら状態が確認できるまで進めない。
+  - `pr`（`pr_state: merged` または `closed`）は[報告と終了](autonomy.md#報告と終了)に従う。別の質問を置く前に `update <ID> --state accepted --task <タスク名>` に戻す。
+  - SHA が変わったら（`closed` の `reason: sha_changed` を含む）、旧承認は使わない。`accepted` に戻し、新しい SHA の検査後にその SHA で `pr` に更新して聞き直す。別の依頼が進行中で戻せなければ、それを終えてから `show <ID>` と実際の PR を照合して再開する。

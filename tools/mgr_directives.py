@@ -1,4 +1,5 @@
 """Directive transitions. Callers hold the supervisor lock and authorize the actor."""
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 import re
@@ -75,7 +76,7 @@ def assign(project, body, condition, goal_hash, supervisor, manager):
     return item
 
 
-def ask(item, scene, body, target, policy, merge=False, github_only=False):
+def ask(item, scene, body, target, policy, merge=False, github_only=False, terminals=None, due=None):
     required = ("scene", "body", "target") if scene in ("must_stop", "merge_approval") else ("scene", "body")
     fields(dict(scene=scene, body=body, target=target), required)
     require(scene in SCENES | FIXED)
@@ -83,6 +84,14 @@ def ask(item, scene, body, target, policy, merge=False, github_only=False):
     qid = f'{item["id"]}-Q{len(item["questions"])+1}'
     q = dict(id=qid, scene=scene, target=target, body=body, answer=None, at=stamp(), github_only=github_only,
              answerer="supervisor" if scene in policy["supervisor_answers"] else "user")
+    if terminals:
+        q["terminals"] = terminals
+    if due is not None:
+        try:
+            require(datetime.fromisoformat(due).tzinfo is not None)
+        except ValueError:
+            require(False)
+        q["due"] = due
     item["questions"].append(q)
     if not merge:
         move(item, "question")
@@ -98,9 +107,27 @@ def question(items, key):
     for item in items:
         for q in item["questions"]:
             if q["id"] == key:
+                require(not q.get("closed"), "closed")
                 require(q in pending(item) and item["state"] in ("question", "pr"), "answered")
                 return item, q
     require(False, "not_found")
+
+
+def close(item, q, reason, by="system"):
+    q.update(closed=stamp(), reason=reason, closed_by=by)
+    if item["state"] == "question":
+        move(item, "accepted")
+
+
+def maintain(item, q, args):
+    if args.op == "withdraw":
+        require(text(args.reason))
+        close(item, q, args.reason, "manager")
+    else:
+        require(q.get("recheck"), "not_due")
+        q.setdefault("checks", []).append(dict(q.pop("recheck"), kept=stamp()))
+    save(item)
+    return dict(id=item["id"], question_id=q["id"], state=item["state"])
 
 
 def decision(data, project, by, pr=None):
@@ -110,8 +137,15 @@ def decision(data, project, by, pr=None):
 def answer(item, q, args, policy, direct):
     require(not q.get("github_only"), "github_only")
     by = "user" if direct else args.by
-    if not direct:
-        require(q["scene"] != "cli_prompt", "local_only")
+    require(q["scene"] != "cli_prompt", "local_only")
+    if item["state"] == "pr":
+        status = args.pr_checks.get(pr_version(item))
+        if not status:
+            observe_questions(item, args.pr_checks, {})
+            require(False, "pr_unknown")
+        if status != "open":
+            observe_pr(item, status)
+            require(False, "closed")
     data = parse(args.file.read_text())
     if by == "supervisor":
         require(q["scene"] in SCENES and q["scene"] in policy["supervisor_answers"]
@@ -134,6 +168,9 @@ def update(item, args, policy):
     transitions = {"received": {"accepted", "declined"}, "accepted": {"done", "failed", "pr"},
                    "pr": {"done", "failed", "accepted"}}
     state = args.state
+    if state in ("pr", "done", "failed") and pending(item):
+        raise hc.Failure("rejected", 1, cause="question_open", questions=pending(item),
+                         hint="mgr-hc directive withdraw <質問ID> --reason <理由>")
     require(state in transitions.get(item["state"], set()), "transition")
     required = {"accepted": ("task",), "declined": ("note",), "pr": ("pr", "sha", "decisions"),
                 "done": ("note", "decisions"), "failed": ("note", "decisions")}[state]
@@ -162,10 +199,11 @@ def update(item, args, policy):
         github_only = "mgr_prompts/settings.yaml" in changes.split("\0")
         item.update(pr=args.pr, sha=sha)
         item.pop("pr_state", None)
+        item.pop("pr_notice", None)
     for entry in entries:
         item["decisions"].append(decision(entry, item["project"], "manager", item["pr"]))
     for q in pending(item):
-        q["closed"] = stamp()
+        close(item, q, "accepted", "manager")
     item["note"] = args.note
     move(item, state)
     if state == "pr":
@@ -210,15 +248,107 @@ def show_report(items, hours):
 
 
 def pr_version(item):
-    return (item["id"], item["root"], item["pr"], item["sha"], item["history"][-1]["at"])
+    return (item["id"], item["root"], item["pr"], item["sha"], item["history"][-1]["at"], len(item["questions"]))
 
 
 def check_pr(item):
     try:
-        status = hc.request("gh", "pr", "view", item["pr"], "--json", "state")
-        return status["state"].lower()
+        status = hc.request("gh", "pr", "view", item["pr"], "--json", "state,headRefOid")
+        state = status["state"].lower()
+        if state in ("merged", "closed"):
+            return state
+        head = status.get("headRefOid")
+        if state == "open" and isinstance(head, str) and re.fullmatch("[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", head):
+            return "open" if head.lower() == item["sha"].lower() else "sha_changed"
     except hc.ERRORS:
         return None
+
+
+def answer_checks(key, root=None):
+    # Query outside the locks. The authoritative question is read again under lock.
+    for item in records():
+        if item["state"] == "pr" and (root is None or item["root"] == root):
+            if any(q["id"] == key and not q.get("github_only") for q in pending(item)):
+                return {pr_version(item): check_pr(item)}
+    return {}
+
+
+def observe_pr(item, state):
+    if state in ("merged", "closed"):
+        item["pr_notice"] = state
+    for q in pending(item):
+        close(item, q, state)
+        if state == "sha_changed":
+            q["notify_closed"] = True
+    save(item)
+
+
+def snapshot(t):
+    turn = t["turn"]
+    require(type(turn) is int and turn >= 0)
+    return dict(status=hc.status(t), turn=turn)
+
+
+def prompt_state(q, readings):
+    refs = q.get("terminals", {})
+    unknown = not refs
+    complete = bool(refs)
+    for ref, start in refs.items():
+        if start.get("ended"):
+            continue
+        now = readings.get(ref)
+        previous = start.pop("candidate", None)
+        if now is None:
+            unknown = True
+        elif now.get("finished") or now["turn"] > start["turn"]:
+            start["ended"] = True
+        elif now["turn"] < start["turn"]:
+            unknown = True
+        elif start["status"] in (None, "blocked", "error") and now["status"] in ("idle", "working", "done"):
+            if now["status"] == previous:
+                start["ended"] = True
+            else:
+                start["candidate"] = now["status"]
+        elif now["status"] not in (None, "blocked", "error"):
+            unknown = True
+        if not start.get("ended"):
+            complete = False
+    return complete, unknown
+
+
+def recheck_reason(q, unknown):
+    checks = q.get("checks")
+    since = checks[-1]["kept"] if checks else q["at"]
+    if q.get("due") and age(q["due"]) >= 0:
+        if not checks or datetime.fromisoformat(q["due"]) > datetime.fromisoformat(since):
+            return "due"
+    if age(since) >= 86400:
+        return "age"
+    if unknown and not checks:
+        return "unknown"
+
+
+def observe_questions(item, states, readings):
+    version = pr_version(item) if item["state"] == "pr" else None
+    state = states.get(version)
+    if state in ("merged", "closed", "sha_changed"):
+        if pending(item) or (state != "sha_changed" and state != item.get("pr_notice")):
+            observe_pr(item, state)
+        return
+    for q in pending(item):
+        unknown = version in states and state is None
+        before = deepcopy(q)
+        if q["scene"] == "cli_prompt" and q["id"] in readings:
+            complete, unknown = prompt_state(q, readings[q["id"]])
+            if complete:
+                close(item, q, "cli_prompt")
+                q["notify_closed"] = True
+        if not q.get("closed") and not q.get("recheck"):
+            reason = recheck_reason(q, unknown)
+            if reason:
+                q["recheck"] = dict(reason=reason, at=stamp(), message="まだ必要か確認中")
+        if q != before:
+            save(item)
 
 
 class Inbox:
@@ -238,6 +368,11 @@ class Inbox:
                         move(d, "cancelled")
                         save(d)
             for q in pending(d):
+                if d["state"] == "pr" and d.get("pr_state") in ("merged", "closed"):
+                    # Legacy PR outcomes already ended the question. Project that
+                    # fact on reads without rewriting old records.
+                    q.update(closed=True, reason=d["pr_state"], closed_by="system")
+                    continue
                 allowed = d["project"] not in portfolio.closing and q["scene"] in portfolio.policy["supervisor_answers"]
                 q["answerer"] = "supervisor" if allowed and not (
                     q.get("escalated") or q.get("unattended")) else "user"
@@ -251,12 +386,25 @@ class Inbox:
     def for_root(self, root):
         return [d for d in self.items if d["root"] == root]
 
-    def poll(self, items, space, ready, available, pr_states, *, consume=True):
+    def poll(self, items, space, ready, available, pr_states, *, consume=True, readings=None):
+        for item in items:
+            if item["state"] in ("question", "pr"):
+                observe_questions(item, pr_states, readings or {})
         for item in items:
             if item["state"] not in OPEN:
                 continue
             for q in item["questions"]:
                 event = dict(id=item["id"], question_id=q["id"])
+                if q.get("notify_closed"):
+                    if consume:
+                        q.pop("notify_closed")
+                        save(item)
+                    return dict(event, event="closed", reason=q["reason"])
+                if q in pending(item) and q.get("recheck") and not q["recheck"].get("delivered"):
+                    if consume:
+                        q["recheck"]["delivered"] = stamp()
+                        save(item)
+                    return dict(event, event="recheck", reason=q["recheck"]["reason"])
                 if q["answer"] and not q.get("delivered"):
                     if consume:
                         q["delivered"] = True
@@ -269,10 +417,10 @@ class Inbox:
                         save(item)
                     return dict(event, event="unattended")
             if item["state"] == "pr":
-                state = pr_states.get(pr_version(item))
+                state = item.get("pr_notice")
                 if state in ("merged", "closed") and not item.get("pr_state"):
                     if consume:
-                        item["pr_state"] = state
+                        item["pr_state"] = item.pop("pr_notice")
                         save(item)
                     return dict(event="pr", id=item["id"], question_id=None, pr_state=state)
         active = [d for d in items if d["state"] in ACTIVE]

@@ -39,6 +39,7 @@ exec /usr/bin/git "$@"
 """
 GH = """#!/bin/sh
 test ! -f "$HOME/no-gh" || exit 1
+if test "$1" = pr && test -f "$HOME/pr.json"; then cat "$HOME/pr.json"; exit; fi
 if test "$1" = pr; then echo '{"state":"MERGED"}'; exit; fi
 test "$1" = repo && test "$2" = view && test "$3" = https://github.com/example/control || exit 1
 visibility=PRIVATE
@@ -943,6 +944,72 @@ class TestTerminals(Sandbox):
 
 
 class TestDirectives(Sandbox):
+    def register_pr(self, key):
+        return self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/1",
+                        "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
+
+    def test_withdraw(self):
+        key = self.accepted()
+        qid = self.ask(key)["question_id"]
+        for state in ("pr", "done", "failed"):
+            error = self.mgr("update", key, "--state", state, rc=1)
+            self.assertEqual(error["cause"], "question_open")
+            self.assertEqual(error["questions"][0]["id"], qid)
+            self.assertIn("withdraw", error["hint"])
+        self.mgr("withdraw", qid, "--reason", " ", rc=1)
+        self.assertEqual(self.mgr("withdraw", qid, "--reason", "resolved")["state"], "accepted")
+        put(self.file, dict(text="yes", quote="yes"))
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
+        pr = self.register_pr(key)
+        old, current = pr["questions"]
+        self.assertIsNone(old["answer"])
+        self.assertEqual(old["reason"], "resolved")
+        self.assertFalse(pr["decisions"])
+        self.assertEqual(self.mgr("update", key, "--state", "done", rc=1)["cause"], "question_open")
+        self.assertEqual(self.mgr("withdraw", current["id"], "--reason", "retry")["state"], "pr")
+
+    def test_withdraw_race(self):
+        key = self.accepted()
+        qid = self.ask(key)["question_id"]
+        put(self.file, dict(text="yes", quote="yes"))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(self.answer, qid, "user", rc=None)
+            b = pool.submit(self.mgr, "withdraw", qid, "--reason", "resolved", rc=None)
+            self.assertEqual(sorted([a.result()[0], b.result()[0]]), [0, 1])
+        q = self.mgr("show", key)["questions"][0]
+        self.assertNotEqual(bool(q["answer"]), bool(q.get("closed")))
+        self.assertEqual(bool(q["answer"]), a.result()[0] == 0)
+
+    def test_pr_changed_while_busy(self):
+        key = self.accepted()
+        pr = self.register_pr(key)
+        qid = pr["questions"][0]["id"]
+        self.ready()
+        other = self.assign()
+        self.guards.pop("t2").close()
+        self.lease.unlink()
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid="0"*40))
+        put(self.file, dict(text="yes", quote="yes"))
+        self.assertEqual(self.mgr("answer", qid, "--file", self.file, rc=1)["cause"], "closed")
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
+        self.assertEqual(self.receive()["reason"], "sha_changed")
+        self.assertEqual(self.mgr("update", key, "--state", "accepted", "--task", "example", rc=1)["cause"], "busy")
+        self.invoke("cancel", other["id"])
+        self.mgr("update", key, "--state", "accepted", "--task", "example")
+        self.assertNotEqual(self.register_pr(key)["questions"][-1]["id"], qid)
+
+    def test_pr_late_answer(self):
+        key = self.accepted()
+        qid = self.register_pr(key)["questions"][0]["id"]
+        put(self.file, dict(text="yes", quote="yes"))
+        put(self.home / "pr.json", dict(state="OPEN"))
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "pr_unknown")
+        (self.home / "pr.json").unlink()
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
+        self.assertEqual(self.receive()["pr_state"], "merged")
+        self.assertIsNone(self.mgr("show", key)["questions"][0]["answer"])
+
+
     def test_parallel(self):
         self.setup_home()
         other = self.repo("second")
@@ -1118,7 +1185,9 @@ class TestDirectives(Sandbox):
         self.assertIn(self.git(self.root, "rev-parse", "HEAD"), question["target"])
         self.assertFalse(question["github_only"])
         put(self.file, dict(text="merge", quote="yes"))
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
         self.answer(question["id"], "user")
+        (self.home / "pr.json").unlink()
         self.assertEqual(self.receive()["event"], "answer")
         self.assertEqual(self.receive()["pr_state"], "merged")
         path = self.state / "directives" / (key + ".json")
@@ -2061,6 +2130,75 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertTrue(self.mgr("list")["directives"][0]["questions"][0]["delivered"])
         self.assertEqual(self.mgr("wait", "--collect")["event"], "none")
 
+    def prompt(self, key):
+        args = ["ask", key, "--scene", "cli_prompt", "--file", self.file]
+        self.mgr(*args, rc=1)
+        for address, status in (("t3", None), ("t4", dict(state="blocked"))):
+            labels = dict(self.term("t2")["labels"], **{"mgr.kind": "persona"})
+            self.plain(address, labels=labels, status=status, turn=0)
+            args.extend(["--terminal", terms.hc.ref(self.term(address))])
+        return self.mgr(*args)["question_id"]
+
+    def collect(self):
+        return self.mgr("wait", "--collect")
+
+    def test_prompt_then_merge(self):
+        key = self.accepted()
+        qid = self.prompt(key)
+        put(self.file, dict(text="yes", quote="yes"))
+        self.assertEqual(self.mgr("answer", qid, "--file", self.file, rc=1)["cause"], "local_only")
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "local_only")
+        self.edit("t3", turn=1)
+        self.assertEqual(self.collect()["event"], "none")
+        for state in ("idle", "working", "idle"):
+            self.edit("t4", status=dict(state=state))
+            self.assertEqual(self.collect()["event"], "none")
+            self.assertEqual(self.mgr("show", key)["state"], "question")
+        # The last empty collection starts a 60-second wake cooldown.
+        put(self.state / "wake" / (terms.hc.ref(self.term("t2")) + ".cooldown"), 0)
+        self.assertEqual(self.mgr("wait", "--wake")["event"], "closed")
+        self.assertEqual(self.collect()["question_id"], qid)
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
+        pr = self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/1",
+                      "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
+        self.assertIsNone(pr["questions"][0]["answer"])
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
+        fresh = pr["questions"][-1]["id"]
+        self.assertEqual(self.answer(fresh, "user")["answer"]["quote"], "yes")
+        self.assertEqual(self.collect()["event"], "answer")
+
+    def test_prompt_unknown(self):
+        key = self.accepted()
+        qid = self.prompt(key)
+        self.edit("t3", state="finished")
+        self.edit("t4", created_ms=999, turn=10)
+        event = self.collect()
+        self.assertEqual((event["event"], event["reason"]), ("recheck", "unknown"))
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertIn("recheck", self.project()["questions"][0])
+        self.mgr("keep", qid)
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertEqual(self.mgr("show", key)["state"], "question")
+
+    def test_due_and_age(self):
+        key = self.accepted()
+        args = ["ask", key, "--scene", "spec_choice", "--file", self.file, "--due"]
+        self.mgr(*args, "invalid", rc=1)
+        qid = self.mgr(*args, portfolio.stamp(time.time()-60))["question_id"]
+        self.assertEqual(self.collect()["reason"], "due")
+        self.mgr("keep", qid)
+        self.assertEqual(self.collect()["event"], "none")
+        path = self.state / "directives" / (key + ".json")
+        item = read(path)
+        q = item["questions"][0]
+        q.pop("due")
+        q["checks"][-1]["kept"] = portfolio.stamp(time.time()-86401)
+        put(path, item)
+        self.assertEqual(self.collect()["reason"], "age")
+        self.assertEqual(self.collect()["event"], "none")
+        self.assertIsNone(self.mgr("show", key)["questions"][0]["answer"])
+
     def test_pr_recheck(self):
         key = self.accepted()
         self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/1",
@@ -2069,7 +2207,9 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertFalse(self.mgr("show", key).get("pr_state"))
         (self.bin / "gh").write_text(GH.replace("MERGED", "CLOSED"))
         self.assertEqual(self.mgr("wait", "--collect")["pr_state"], "closed")
-        self.assertEqual(self.mgr("list")["directives"][0]["pr_state"], "closed")
+        item = self.mgr("list")["directives"][0]
+        self.assertEqual(item["pr_state"], "closed")
+        self.assertEqual(self.answer(item["questions"][0]["id"], "user", rc=1)["cause"], "closed")
         self.assertEqual(self.mgr("wait", "--collect")["event"], "none")
 
     def test_stop_and_reopen(self):
@@ -2344,6 +2484,8 @@ class TestCliCombinations(Sandbox):
 
                 self.assertEqual(receive()["event"], "directive")
                 self.mgr("update", key, "--state", "accepted", "--task", "example")
+                old = self.ask(key)["question_id"]
+                self.mgr("withdraw", old, "--reason", "resolved")
                 question = self.ask(key)["question_id"]
                 self.edit(supervisor, state="finished")
                 previous, supervisor = supervisor, f"t{i}"
@@ -2652,6 +2794,7 @@ class TestWaitGuard(unittest.TestCase):
             clock = stack.enter_context(patch.object(self.wake.time, "time"))
             space = SimpleNamespace(me="t1@1", sid="a", root="project", authorize=lambda: {})
             project = SimpleNamespace(projects={"a": {"root": space.root}}, policy={}, error=None)
+            stack.enter_context(patch.object(sup.directives, "save"))
             for state in ("merged", "closed"):
                 item = dict(id="item", root=space.root, project="a", state="pr",
                             sha="abc", pr="url", history=[dict(at="now")], questions=[])
@@ -2666,7 +2809,7 @@ class TestWaitGuard(unittest.TestCase):
                 for second in (100, 159, 160):
                     clock.return_value = second
                     checks = {sup.directives.pr_version(item): state} if second == 100 else {}
-                    result = sup.manager_command(args, space, "token", project, (True, False, checks))
+                    result = sup.manager_command(args, space, "token", project, (True, False, checks, {}))
                     if second < 160:
                         self.assertIsNone(result)
                 self.assertEqual(result["pr_state"], state)
