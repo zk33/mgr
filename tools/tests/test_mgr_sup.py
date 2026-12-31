@@ -703,6 +703,21 @@ sys.exit(sup.cli(["handoff", "accept"]))
         self.assertEqual(self.invoke("handoff", "start", "--file", self.file, rc=1)["cause"], "unsupported_cli")
         self.assertFalse(self.calls("hc", "run"))
 
+    def test_time_handoff(self):
+        self.setup_home()
+        path = self.state / "current.json"
+        registry = read(path)
+        self.assertLess(portfolio.age(registry["registered_at"]), 60)
+        put(self.state / "context.json", dict(ref=registry["ref"], at=portfolio.stamp(), used_percentage=69))
+        put(path, dict(registry, registered_at=portfolio.stamp(time.time() - 89*60)))
+        self.assertIs(self.invoke("status", "--after-work")["handoff"]["due"], False)
+        put(path, dict(registry, registered_at=portfolio.stamp(time.time() - 90*60)))
+        self.assertIs(self.invoke("status")["handoff"]["due"], False)
+        self.assertIs(self.invoke("status", "--after-work")["handoff"]["due"], True)
+        put(self.policy, dict(handoff_minutes=120))
+        self.save()
+        self.assertIs(self.invoke("status", "--after-work")["handoff"]["due"], False)
+
     def test_context(self):
         self.setup_home()
         self.assertNotIn("handoff", read(self.state / "current.json"))
