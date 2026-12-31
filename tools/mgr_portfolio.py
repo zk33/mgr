@@ -1,4 +1,5 @@
 """Local approval records and Git snapshots for the supervisor."""
+import base64
 from datetime import datetime, timezone
 import difflib
 import hashlib
@@ -74,7 +75,7 @@ def parse(raw):
 
 def git(root, *args, optional=False, index=None, errors="strict"):
     prefix = ("env", "GIT_INDEX_FILE=" + str(index)) if index else ()
-    p = hc.execute(*prefix, "git", "--no-replace-objects", "-C", root, *args)
+    p = hc.execute(*prefix, "git", "-C", root, *args)
     if p.returncode:
         if optional:
             return None
@@ -504,43 +505,42 @@ class Portfolio:
 
     def save_daily(self, body):
         require(text(body) and len(body) <= 600 and "\0" not in body)
-        head, latest = self.save_base()
-        require(head == latest == self.approved, "behind")
+        require(not self.error and self.approved == revision(self.root, "HEAD"), "behind")
         repo = self.config["repo"]
-        url = git(self.root, "remote", "get-url", "--push", "origin").strip()
-        require(repo_name(url) == repo, "invalid_origin")
-        ref = "refs/heads/mgr-reports"
-        name = datetime.now().date().isoformat() + ".md"
-        path = "reports/" + name
+        branch = "mgr-reports"
+        ref = "refs/heads/" + branch
+        path = "reports/" + datetime.now().date().isoformat() + ".md"
+        message = "Add " + path
 
-        # An independent history and index keep both drafts and approvals out of the report.
-        with tempfile.TemporaryDirectory(dir=STATE) as root:
-            git(root, "init", "--bare")
-            parents = ()
-            if git(root, "ls-remote", "--refs", url, ref):
-                git(root, "fetch", "--no-tags", "--depth=1", url, ref)
-                base = revision(root, "FETCH_HEAD")
-                require(base, "fetch_failed")
-                entries = git(root, "ls-tree", "-rz", base).split("\0")
-                require(all(re.fullmatch(r"100644 blob [0-9a-f]+\treports/[0-9]{4}-[0-9]{2}-[0-9]{2}\.md", e)
-                            for e in entries if e), "unexpected_file")
-                require(not git(root, "ls-tree", base, "--", path), "already_exists")
-                parents = ("-p", base)
+        def api(endpoint, method="GET", **data):
+            args = ("gh", "api", "--hostname", "github.com", "--method", method, f"repos/{repo}/{endpoint}")
+            if data:
+                with tempfile.NamedTemporaryFile(dir=STATE, mode="w") as payload:
+                    json.dump(data, payload)
+                    payload.flush()
+                    response = hc.execute(*args, "--input", payload.name)
             else:
-                base = git(root, "hash-object", "-w", "-t", "tree", os.devnull).strip()
-            index = Path(root) / "index"
-            git(root, "read-tree", base, index=index)
-            source = Path(root) / name
-            source.write_text(body, encoding="utf-8")
-            oid = git(root, "hash-object", "-w", "--no-filters", str(source)).strip()
-            git(root, "update-index", "--add", "--cacheinfo", "100644", oid, path, index=index)
-            tree = git(root, "write-tree", index=index).strip()
-            require(git(root, "diff", "--name-status", "--no-renames", "-z", base, tree, "--")
-                    == "A\0" + path + "\0", "unexpected_file")
-            commit = git(root, "commit-tree", tree, *parents, "-m", "Add " + path).strip()
-            home_check(self.config, True)
-            git(root, "-c", "push.followTags=false", "push", url, commit + ":" + ref)
-            return f"https://github.com/{repo}/blob/{commit}/{path}"
+                response = hc.execute(*args)
+            require(response.returncode == 0, "github_failed")
+            return parse(response.stdout)
+
+        refs = {r["ref"]: r["object"]["sha"] for r in api("git/matching-refs/heads/m")}
+        require(refs.get("refs/heads/main") == self.approved, "behind")
+        require(private(repo) is True, "not_private")
+        if ref in refs:
+            # Omitting the existing blob SHA makes this a create-only request.
+            result = api("contents/" + path, "PUT", branch=branch, message=message,
+                         content=base64.b64encode(body.encode()).decode())
+            require(result["content"]["path"] == path, "github_failed")
+            commit = result["commit"]["sha"]
+        else:
+            entry = dict(path=path, mode="100644", type="blob", content=body)
+            tree = api("git/trees", "POST", tree=[entry])
+            commit = api("git/commits", "POST", message=message, tree=tree["sha"], parents=[])["sha"]
+            result = api("git/refs", "POST", ref=ref, sha=commit)
+            require(result["ref"] == ref and result["object"]["sha"] == commit, "github_failed")
+        require(re.fullmatch("[0-9a-f]{40}", commit), "github_failed")
+        return f"https://github.com/{repo}/blob/{commit}/{path}"
 
     def save(self, target, quote, retry):
         if retry:

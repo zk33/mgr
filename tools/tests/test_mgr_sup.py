@@ -27,8 +27,7 @@ import mgr_usage as usage
 GIT = """#!/bin/sh
 for arg in "$@"; do
     case "$arg" in
-        commit-tree) test ! -f "$HOME/fail-commit" || exit 1 ;;
-        ls-remote|fetch|push)
+        fetch|push)
             echo "$*" >> "$HOME/network"
             test ! -e "$HOME/fail-$arg" || exit 1
             export GIT_ALLOW_PROTOCOL=file
@@ -40,6 +39,47 @@ exec /usr/bin/git "$@"
 """
 GH = """#!/bin/sh
 test ! -f "$HOME/no-gh" || exit 1
+if test "$1" = api; then
+exec python3 - "$@" <<'API'
+import base64, json, os, subprocess, sys
+from pathlib import Path
+home = Path(os.environ["HOME"])
+_, api, host, domain, flag, method, endpoint, *args = sys.argv
+assert (host, domain, flag) == ("--hostname", "github.com", "--method")
+assert endpoint.startswith("repos/example/control/")
+endpoint = endpoint.removeprefix("repos/example/control/")
+ref, sha = "refs/heads/mgr-reports", "a"*40
+daily, tree = home / "daily.json", home / "tree.json"
+data = json.loads(Path(args[1]).read_text()) if args else {}
+if method == "GET" and endpoint == "git/matching-refs/heads/m":
+    main = subprocess.check_output(["git", "rev-parse", "main"], cwd=home/"remotes/control").decode().strip()
+    result = [dict(ref="refs/heads/main", object=dict(sha=main))]
+    if daily.exists():
+        result.append(dict(ref=ref, object=dict(sha=sha)))
+elif method == "POST" and endpoint == "git/trees":
+    entry, = data["tree"]
+    assert entry["mode"] == "100644" and entry["type"] == "blob" and "base_tree" not in data
+    tree.write_text(json.dumps({entry["path"]: entry["content"]}))
+    result = dict(sha="b"*40)
+elif method == "POST" and endpoint == "git/commits":
+    assert data["tree"] == "b"*40 and data["parents"] == []
+    result = dict(sha=sha)
+elif method == "POST" and endpoint == "git/refs":
+    assert data == dict(ref=ref, sha=sha) and not daily.exists() and not (home/"fail-push").exists()
+    daily.write_text(tree.read_text())
+    result = dict(ref=ref, object=dict(sha=sha))
+else:
+    assert method == "PUT" and endpoint.startswith("contents/reports/") and "sha" not in data
+    assert data["branch"] == "mgr-reports"
+    path = endpoint.removeprefix("contents/")
+    reports = json.loads(daily.read_text())
+    assert path not in reports and not (home/"drop-branch").exists()
+    reports[path] = base64.b64decode(data["content"]).decode()
+    daily.write_text(json.dumps(reports))
+    result = dict(content=dict(path=path), commit=dict(sha=sha))
+print(json.dumps(result))
+API
+fi
 if test "$1" = pr && test -f "$HOME/pr.json"; then cat "$HOME/pr.json"; exit; fi
 if test "$1" = pr; then echo '{"state":"MERGED"}'; exit; fi
 test "$1" = repo && test "$2" = view && test "$3" = https://github.com/example/control || exit 1
@@ -460,27 +500,25 @@ class TestPortfolio(Sandbox):
             self.assertEqual(draft.read_text(), "draft")
             draft.unlink()
 
-    def test_daily_git_guards(self):
+    def test_daily_create_only(self):
         self.setup_home()
         head = self.save()["approved"]
         put(self.file, dict(CHOICE, project="a"))
         self.invoke("note", "--file", self.file)
         self.invoke("report")
-        put(self.policy, dict(report_hours=3))
-        self.git(self.control, "add", "policy.json")
-        tree = self.git(self.control, "write-tree")
-        other = self.git(self.control, "commit-tree", tree, "-m", "local")
-        self.git(self.control, "replace", head, other)
-        self.assertFalse(self.git(self.control, "status", "--porcelain"))
+        self.git(self.control, "config", "url.https://github.com/example/project.pushInsteadOf",
+                 "https://github.com/example/control")
+        for key in list(self.env):
+            if key.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_")):
+                del self.env[key]
         self.assertTrue(self.invoke("save", "--daily", stdin="判断")["pushed"])
-        remote = self.home / "remotes/control"
-        self.assertEqual(self.git(remote, "rev-parse", "main"), head)
-        self.assertEqual(self.git(remote, "ls-tree", "-r", "--name-only", "mgr-reports"),
-                         time.strftime("reports/%Y-%m-%d.md"))
+        self.assertEqual(self.git(self.home / "remotes/control", "rev-parse", "main"), head)
         self.invoke("report", "--done")
         self.invoke("note", "--file", self.file)
         self.invoke("report")
-        self.assertEqual(self.invoke("save", "--daily", stdin="別の判断", rc=1)["cause"], "already_exists")
+        self.invoke("save", "--daily", stdin="別の判断", rc=1)
+        self.invoke("report", "--done", rc=1)
+        self.assertEqual(read(self.home / "daily.json"), {time.strftime("reports/%Y-%m-%d.md"): "判断"})
 
     def test_align_and_save(self):
         self.setup_home()
@@ -1620,27 +1658,21 @@ test ! -f"""))
         self.goal.write_text("draft")
         self.git(self.control, "add", "goals/a.md")
         self.goal.write_text(GOAL)
-        fail = self.home / "fail-commit"
-        fail.touch()
-        self.assertEqual(self.invoke("save", "--daily", stdin=body, rc=1)["cause"], "git_failed")
-        self.assertFalse((self.control / "reports").exists())
-        fail.unlink()
         name = time.strftime("reports/%Y-%m-%d.md")
         (self.control / "reports").write_text("draft")
         remote = self.home / "remotes/control"
-        previous = self.home / "previous"
-        self.git(self.home, "init", "-b", "mgr-reports", str(previous))
-        (previous / "reports").mkdir()
-        (previous / "reports/2000-01-01.md").write_text("previous")
-        self.git(previous, "add", "reports")
-        self.git(previous, "commit", "-m", "previous")
-        self.git(previous, "push", str(remote), "mgr-reports")
-        old = self.git(remote, "rev-parse", "mgr-reports")
+        daily = self.home / "daily.json"
+        previous = {"reports/2000-01-01.md": "previous"}
+        put(daily, previous)
+        fail = self.home / "drop-branch"
+        fail.touch()
+        self.invoke("save", "--daily", stdin=body, rc=1)
+        self.assertFalse((self.home / "tree.json").exists())
+        self.invoke("report", "--done", rc=1)
+        fail.unlink()
         result = self.invoke("save", "--daily", stdin=body)
-        commit = self.git(remote, "rev-parse", "mgr-reports")
-        self.assertEqual(self.git(remote, "diff", "--name-status", old, commit), "A\t" + name)
-        self.assertTrue(result["saved"].endswith("/blob/" + commit + "/" + name))
-        self.assertEqual(self.git(remote, "show", "mgr-reports:" + name), body.strip())
+        self.assertEqual(read(daily), {**previous, name: body})
+        self.assertTrue(result["saved"].endswith("/blob/" + "a"*40 + "/" + name))
         self.assertEqual(self.git(remote, "rev-parse", "main"), head)
         self.assertEqual(self.git(self.control, "rev-parse", "HEAD"), head)
         self.assertEqual((self.control / "reports").read_text(), "draft")
