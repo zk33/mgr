@@ -147,6 +147,8 @@ class Sandbox(unittest.TestCase):
         if rc is None:
             return p.returncode, json.loads(p.stdout)
         self.assertEqual(p.returncode, rc, (args, p.stdout, p.stderr))
+        if args[0] == "inbox" and not rc:
+            return p.stdout.rstrip("\n")
         return json.loads(p.stdout)
 
     def mgr(self, *args, me="t2", **kwargs):
@@ -223,7 +225,7 @@ class Sandbox(unittest.TestCase):
         return key
 
     def ask(self, key, scene="spec_choice", **kwargs):
-        return self.mgr("ask", key, "--scene", scene, "--file", self.file, **kwargs)
+        return self.mgr("ask", key, "--title", "確認", "--scene", scene, "--file", self.file, **kwargs)
 
     def answer(self, q, by="supervisor", **kwargs):
         return self.invoke("answer", q, "--by", by, "--file", self.file, **kwargs)
@@ -945,8 +947,106 @@ class TestTerminals(Sandbox):
 
 class TestDirectives(Sandbox):
     def register_pr(self, key):
-        return self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/1",
+        return self.mgr("update", key, "--state", "pr", "--title", "変更", "--pr", "https://github.com/example/project/pull/1",
                         "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
+
+    def with_history(self, number):
+        key = self.accepted()
+        path = self.state / "directives" / (key + ".json")
+        item = read(path)
+        item["questions"] = [dict(id=f"{key}-Q{n}", number=n, closed=True, answer=None)
+                             for n in range(1, number + 1)]
+        put(path, item)
+        return key
+
+    def test_numbered_inbox(self):
+        key = self.with_history(11)
+        self.file.write_text("確認してください。\n続き")
+        args = ("ask", key, "--scene", "other", "--file", self.file)
+        options = ("--option", "進める", "--option", "戻す")
+        for invalid in ((), ("--title", " "), ("--title", "字"*41), ("--title", "改\n行"),
+                        ("--title", "確認", "--option", "一つ")):
+            self.assertEqual(self.mgr(*args, *invalid, rc=1)["cause"], "invalid")
+        self.assertEqual(self.mgr(*args, "--title", "方針", *options)["number"], 12)
+        self.assertEqual(self.mgr(*args, "--title", "入力")["number"], 13)
+        due = portfolio.stamp(time.time()+3600)
+        q = self.mgr(*args, "--title", "手順", *options, "--target", "対象", "--due", due)
+        self.assertEqual(q["number"], 14)
+        self.assertEqual(self.invoke("inbox", me="t2").splitlines(),
+                         ["判断 2件", "12　a　方針　0分", "14　a　手順　0分", "作業 1件", "13　a　入力　0分"])
+        self.assertEqual(self.invoke("inbox", "14").splitlines(),
+                         ["14　a　手順", "確認してください。", "続き", "a　進める", "b　戻す",
+                          "target　対象", "due　" + due, "答え方　14 a"])
+        self.assertIn("13 済んだ", self.invoke("inbox", "13"))
+        for data in (dict(text="はい"), dict(choice="c"), dict(choice="other")):
+            put(self.file, dict(data, quote="はい"))
+            self.assertEqual(self.answer("14", "user", rc=1)["cause"], "invalid")
+        quote = "14 a、12 b"
+        put(self.file, dict(choice="a", quote=quote))
+        self.answer("14", "user")
+        self.assertEqual(self.answer("14", "user", rc=1)["cause"], "answered")
+        self.assertEqual(self.invoke("inbox", "14", rc=1)["cause"], "not_found")
+        put(self.file, dict(choice="b", quote=quote))
+        self.mgr("answer", "12", "--file", self.file)
+        self.mgr("receive", "14")
+        self.mgr("withdraw", "13", "--reason", "不要")
+        self.assertEqual(self.invoke("inbox"), "判断 0件\n作業 0件")
+        questions = self.mgr("show", key)["questions"]
+        for index, letter, label in ((11, "b", "戻す"), (13, "a", "進める")):
+            answer = questions[index]["answer"]
+            self.assertEqual((answer["choice"], answer["text"], answer["quote"]), (letter, label, quote))
+
+    def test_numbered_quote(self):
+        for quote in ("14a", "１４　Ａ", "Q14番はA", "14 a 12 b", "14a、14a", "進める", "1.2a"):
+            with self.subTest(quote=quote):
+                sup.directives.check_quote(quote, 14, "a")
+        for quote in ("12 a", "14 b", "2a", "14a、14b", "Ｑ１４のＤ"):
+            with self.subTest(quote=quote), self.assertRaises(sup.hc.Failure) as error:
+                sup.directives.check_quote(quote, 14, "a")
+            self.assertEqual(error.exception.data["cause"], "quote_mismatch")
+
+    def test_legacy_numbers(self):
+        key = self.accepted()
+        self.assertEqual(self.ask(key, "other")["number"], 1)
+        self.mgr("withdraw", "1", "--reason", "不要")
+        self.assertEqual(self.ask(key, "other")["number"], 2)
+        put(self.file, dict(text="済んだ", quote="済んだ"))
+        self.mgr("answer", "2", "--file", self.file)
+        self.mgr("update", key, "--state", "done", "--note", "完了", "--decisions", "[]")
+        self.ready()
+        new = self.assign()["id"]
+        self.assertEqual(self.receive()["id"], new)
+        self.mgr("update", new, "--state", "accepted", "--task", "example")
+        self.assertEqual(self.ask(new, "other")["number"], 3)
+        self.file.write_text("質問\n本文")
+        self.ask(new, "other")
+        path = self.state / "directives" / (new + ".json")
+        item = read(path)
+        for q in item["questions"]:
+            for field in ("number", "title", "options"):
+                del q[field]
+        put(path, item)
+        self.assertIn("4　a　質問 本文", self.invoke("inbox"))
+        self.assertEqual([q["number"] for q in read(path)["questions"]], [3, 4])
+        put(self.file, dict(text="はい", quote="はい"))
+        self.answer("4", "user")
+        self.assertEqual(self.ask(new, "other")["number"], 5)
+        self.assertEqual([q["number"] for q in self.mgr("show", key)["questions"]], [1, 2])
+
+    def test_numbered_merge(self):
+        key = self.with_history(13)
+        pr = self.register_pr(key)
+        self.assertEqual(pr["number"], 14)
+        self.assertEqual(pr["questions"][-1]["options"],
+                         dict(a="この版を取り入れる(マージする)", b="直してほしい", c="取りやめる"))
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
+        put(self.file, dict(choice="a", quote="12 a"))
+        self.assertEqual(self.answer("14", "user", rc=1)["cause"], "quote_mismatch")
+        self.assertEqual(self.mgr("show", key)["questions"], pr["questions"])
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid="0"*40))
+        put(self.file, dict(choice="a", quote="14 a"))
+        self.assertEqual(self.answer("14", "user", rc=1)["cause"], "closed")
+        self.assertIsNone(self.mgr("show", key)["questions"][-1]["answer"])
 
     def test_withdraw(self):
         key = self.accepted()
@@ -985,7 +1085,7 @@ class TestDirectives(Sandbox):
         url = "https://github.com/example/project/pull/1"
         target = url + " " + self.git(self.root, "rev-parse", "HEAD")
         for value in (url, target):
-            error = self.mgr("ask", key, "--scene", "merge_approval", "--target", value,
+            error = self.mgr("ask", key, "--title", "確認", "--scene", "merge_approval", "--target", value,
                              "--file", self.file, rc=1)
             self.assertEqual(error["cause"], "use_pr")
         # Simulate a question recorded before PR registration was mandatory.
@@ -1082,7 +1182,7 @@ class TestDirectives(Sandbox):
         key = self.accepted()
         self.ask(key, "unknown", rc=1)
         self.ask(key, "must_stop", rc=1)
-        qid = self.mgr("ask", key, "--scene", "must_stop", "--target", "operation",
+        qid = self.mgr("ask", key, "--title", "確認", "--scene", "must_stop", "--target", "operation",
                        "--file", self.file)["question_id"]
         self.assertEqual(self.project()["state"], "question")
         put(self.file, dict(CHOICE, text="decision"))
@@ -1144,9 +1244,9 @@ class TestDirectives(Sandbox):
         self.assertEqual(error["cause"], "invalid")
         self.assertEqual(error["missing"], ["decisions"])
         self.assertEqual(self.mgr("update", key, "--state", "pr", rc=1)["missing"],
-                         ["pr", "sha", "decisions"])
+                         ["pr", "sha", "decisions", "title"])
         for value in ("", " "):
-            error = self.mgr("update", key, "--state", "pr", "--pr", value, "--decisions", "[]", rc=1)
+            error = self.mgr("update", key, "--state", "pr", "--title", "変更", "--pr", value, "--decisions", "[]", rc=1)
             self.assertEqual(error["missing"], ["pr", "sha"])
         data = [dict(CHOICE, why=" "), dict(CHOICE, impact="")]
         self.assertEqual(self.mgr(*done, "--decisions", json.dumps(data), rc=1)["missing"], ["why", "impact"])
@@ -1203,12 +1303,12 @@ class TestDirectives(Sandbox):
         key = self.accepted()
         for state in ("received", "question", "pr", "done", "failed"):
             self.mgr("update", key, "--state", state, rc=1)
-        pr = self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/1",
+        pr = self.mgr("update", key, "--state", "pr", "--title", "変更", "--pr", "https://github.com/example/project/pull/1",
                       "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
         question = pr["questions"][0]
         self.assertIn(self.git(self.root, "rev-parse", "HEAD"), question["target"])
         self.assertFalse(question["github_only"])
-        put(self.file, dict(text="merge", quote="yes"))
+        put(self.file, dict(choice="a", text="merge", quote="yes"))
         put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
         self.answer(question["id"], "user")
         (self.home / "pr.json").unlink()
@@ -1579,7 +1679,7 @@ for arg in "$@"; do'''.replace("COMMAND", command)))
 
     def test_manager_identity_and_handoff(self):
         key = self.accepted()
-        qid = self.mgr("ask", key, "--scene", "must_stop", "--target", "example",
+        qid = self.mgr("ask", key, "--title", "確認", "--scene", "must_stop", "--target", "example",
                        "--file", self.file)["question_id"]
         put(self.file, dict(text="ok", quote="ok"))
         self.edit("t2", pid=-1)
@@ -1600,7 +1700,7 @@ for arg in "$@"; do'''.replace("COMMAND", command)))
 
     def test_reopen_busy(self):
         key = self.accepted()
-        self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/5",
+        self.mgr("update", key, "--state", "pr", "--title", "変更", "--pr", "https://github.com/example/project/pull/5",
                  "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
         self.ready()
         other = self.assign()
@@ -1684,7 +1784,7 @@ for arg in "$@"; do'''.replace("COMMAND", command)))
 
     def test_slow_pr_discards_stale_result(self):
         key = self.accepted()
-        self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/5",
+        self.mgr("update", key, "--state", "pr", "--title", "変更", "--pr", "https://github.com/example/project/pull/5",
                  "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
         tool = self.bin / "gh"
         tool.write_text(tool.read_text().replace('then echo', '''then
@@ -1866,7 +1966,7 @@ class TestApprovalAndLifecycle(Sandbox):
 
     def test_github_only_and_issue(self):
         key = self.accepted()
-        args = ("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/3",
+        args = ("update", key, "--state", "pr", "--title", "変更", "--pr", "https://github.com/example/project/pull/3",
                 "--decisions", "[]")
         self.mgr(*args, "--sha", "0"*40, rc=1)
         settings = self.root / "mgr_prompts/settings.yaml"
@@ -2161,7 +2261,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertEqual(self.mgr("wait", "--collect")["event"], "none")
 
     def prompt(self, key):
-        args = ["ask", key, "--scene", "cli_prompt", "--file", self.file]
+        args = ["ask", key, "--title", "確認", "--scene", "cli_prompt", "--file", self.file]
         self.mgr(*args, rc=1)
         for address, status in (("t3", None), ("t4", dict(state="blocked"))):
             labels = dict(self.term("t2")["labels"], **{"mgr.kind": "persona"})
@@ -2190,11 +2290,12 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertEqual(self.collect()["question_id"], qid)
         self.assertEqual(self.collect()["event"], "none")
         self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
-        pr = self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/1",
+        pr = self.mgr("update", key, "--state", "pr", "--title", "変更", "--pr", "https://github.com/example/project/pull/1",
                       "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
         self.assertIsNone(pr["questions"][0]["answer"])
         put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
         fresh = pr["questions"][-1]["id"]
+        put(self.file, dict(choice="a", quote="yes"))
         self.assertEqual(self.answer(fresh, "user")["answer"]["quote"], "yes")
         self.assertEqual(self.collect()["event"], "answer")
 
@@ -2269,7 +2370,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
 
     def test_due_and_age(self):
         key = self.accepted()
-        args = ["ask", key, "--scene", "spec_choice", "--file", self.file, "--due"]
+        args = ["ask", key, "--title", "確認", "--scene", "spec_choice", "--file", self.file, "--due"]
         self.mgr(*args, "invalid", rc=1)
         qid = self.mgr(*args, portfolio.stamp(time.time()-60))["question_id"]
         self.assertEqual(self.collect()["reason"], "due")
@@ -2288,7 +2389,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
     def open_pr(self, key):
         sha = self.git(self.root, "rev-parse", "HEAD")
         put(self.home / "pr.json", dict(state="OPEN", headRefOid=sha))
-        pr = self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/1",
+        pr = self.mgr("update", key, "--state", "pr", "--title", "変更", "--pr", "https://github.com/example/project/pull/1",
                       "--sha", sha, "--decisions", "[]")
         return pr["questions"][-1]["id"]
 
@@ -2300,7 +2401,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
     def test_queued_unasked_before_other_pr(self):
         first = self.accepted()
         qid = self.open_pr(first)
-        put(self.file, dict(text="yes", quote="yes"))
+        put(self.file, dict(choice="a", text="yes", quote="yes"))
         self.mgr("answer", qid, "--file", self.file)
         self.ready()
         second = self.assign()["id"]
@@ -2317,7 +2418,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
     def test_receipt_before_exit_or_replacement(self):
         key = self.accepted()
         qid = self.open_pr(key)
-        put(self.file, dict(text="yes", quote="yes"))
+        put(self.file, dict(choice="a", text="yes", quote="yes"))
         self.answer(qid, "user")
         put(self.home / "pr.json", dict(state="CLOSED"))
         self.assertEqual(self.collect()["pr_state"], "closed")
@@ -2342,7 +2443,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertEqual(self.collect()["pr_state"], "merged")
         self.mgr("update", key, "--state", "accepted", "--task", "other")
         for received in (False, True):
-            qid = self.mgr("ask", key, "--scene", "must_stop", "--target", "change",
+            qid = self.mgr("ask", key, "--title", "確認", "--scene", "must_stop", "--target", "change",
                            "--file", self.file)["question_id"]
             put(self.file, dict(text="yes", quote="original"))
             self.answer(qid, "user")
@@ -2421,7 +2522,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
 
     def test_receipt_survives_other_questions(self):
         key = self.accepted()
-        approval = self.mgr("ask", key, "--scene", "must_stop", "--target", "change",
+        approval = self.mgr("ask", key, "--title", "確認", "--scene", "must_stop", "--target", "change",
                             "--file", self.file)["question_id"]
         put(self.file, dict(text="yes", quote="original"))
         self.answer(approval, "user")
@@ -2452,7 +2553,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         key = self.accepted()
         qid = self.open_pr(key)
         self.assertEqual(self.mgr("receive", qid, rc=1)["cause"], "unanswered")
-        put(self.file, dict(text="yes", quote="yes"))
+        put(self.file, dict(choice="a", text="yes", quote="yes"))
         self.assertEqual(self.answer(qid, "user")["answer"]["via"], "supervisor")
         self.assertEqual(self.collect()["answers_waiting"], [qid])
         self.assertEqual(self.collect()["event"], "none")
@@ -2477,7 +2578,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         qid = self.open_pr(key)
         args = ("withdraw", qid, "--reason", "changed")
         self.assertEqual(self.mgr(*args, "--answered", rc=1)["cause"], "unanswered")
-        put(self.file, dict(text="yes", quote="original"))
+        put(self.file, dict(choice="a", text="yes", quote="original"))
         self.assertEqual(self.mgr("answer", qid, "--file", self.file)["answer"]["via"], "manager")
         q = self.mgr("show", key)["questions"][-1]
         self.assertEqual(q["received_by"], "t2@2")
@@ -2497,7 +2598,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         TestReviewFixes.await_condition(self, lambda: portfolio.load(self.lease, {}).get("at"))
         self.assertNotEqual(self.project()["state"], "ready")
         self.assertEqual(self.assign(rc=1)["cause"], "not_ready")
-        put(self.file, dict(text="yes", quote="yes"))
+        put(self.file, dict(choice="a", text="yes", quote="yes"))
         self.answer(qid, "user")
         out, err = proc.communicate(timeout=12)
         self.assertEqual(json.loads(out)["event"], "answer", err)
@@ -2521,7 +2622,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.mgr("update", other, "--state", "accepted", "--task", "other", me="t3")
         labels = dict(self.term("t3")["labels"], **{"mgr.kind": "persona"})
         self.plain("t4", labels=labels, status=dict(app="codex", state="working"))
-        put(self.file, dict(text="private", quote="original"))
+        put(self.file, dict(choice="a", text="private", quote="original"))
         self.answer(qid, "user")
         self.assertFalse(self.project()["wake_allowed"])
         self.assertEqual(self.mgr("wait", "--answers", "--wake", me="t3")["event"], "answer")
@@ -2550,7 +2651,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertFalse(self.project()["wake_allowed"])
         self.cli = TOOLS / "mgr-hc"
         with fixtures.Commands.paused(self, "hc wait", "wait", "t3@3", "--wake", me="t2") as proc:
-            put(self.file, dict(text="secret", quote="original"))
+            put(self.file, dict(choice="a", text="secret", quote="original"))
             self.answer(qid, "user")
             self.assertTrue(self.project()["wake_allowed"])
             self.invoke("read", "a")
@@ -2581,7 +2682,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
     def test_held_answer_after_handoff(self):
         key = self.accepted()
         qid = self.open_pr(key)
-        put(self.file, dict(text="yes", quote="yes"))
+        put(self.file, dict(choice="a", text="yes", quote="yes"))
         self.answer(qid, "user")
         path = self.state / "directives" / (key + ".json")
         item = read(path)
@@ -2623,7 +2724,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
     def test_reopened_before_answer(self):
         key = self.accepted()
         qid = self.open_pr(key)
-        put(self.file, dict(text="yes", quote="yes"))
+        put(self.file, dict(choice="a", text="yes", quote="yes"))
         self.answer(qid, "user")
         put(self.home / "pr.json", dict(state="CLOSED"))
         self.assertEqual(self.mgr("wait", "--wake")["pr_state"], "closed")
@@ -2711,7 +2812,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
 
     def test_pr_recheck(self):
         key = self.accepted()
-        self.mgr("update", key, "--state", "pr", "--pr", "https://github.com/example/project/pull/1",
+        self.mgr("update", key, "--state", "pr", "--title", "変更", "--pr", "https://github.com/example/project/pull/1",
                  "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
         self.assertEqual(self.mgr("wait", "--wake")["pr_state"], "merged")
         self.assertFalse(self.mgr("show", key).get("pr_state"))

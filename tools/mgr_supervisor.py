@@ -38,6 +38,8 @@ def arguments(argv, manager):
         ask = commands.add_parser("ask")
         ask.add_argument("id")
         ask.add_argument("--scene", required=True)
+        ask.add_argument("--title")
+        ask.add_argument("--option", action="append", default=[])
         ask.add_argument("--target")
         ask.add_argument("--terminal", action="append", default=[])
         ask.add_argument("--due")
@@ -50,9 +52,10 @@ def arguments(argv, manager):
         update = commands.add_parser("update")
         update.add_argument("id")
         update.add_argument("--state", required=True)
-        for name in ("task", "pr", "sha", "note", "decisions", "issue"):
+        for name in ("task", "pr", "sha", "note", "decisions", "issue", "title"):
             update.add_argument("--" + name)
     else:
+        commands.add_parser("inbox").add_argument("number", nargs="?")
         commands.add_parser("open").add_argument("--cli", choices=("claude", "codex"), default="claude")
         for name in ("adopt", "status", "policy", "pause", "resume"):
             commands.add_parser(name)
@@ -331,8 +334,43 @@ def changes(summary, *, consume=True):
     return result
 
 
+def show_inbox(inbox, number):
+    groups = {"判断": [], "作業": []}
+    waiting = [(q["number"], d["project"], q) for d in inbox.items if d["state"] in directives.OPEN
+               for q in directives.pending(d) if q["answerer"] == "user"]
+    for n, project, q in sorted(waiting):
+        title = q.get("title") or " ".join(q["body"].splitlines())[:40]
+        heading = f"{n}　{project}　{title}"
+        options = q.get("options", {})
+        legacy = "title" not in q and q["scene"] != "cli_prompt" and not q.get("github_only")
+        decision = bool(options) or legacy
+        if number is None:
+            hours, minutes = divmod(max(0, int(age(q["at"]) // 60)), 60)
+            elapsed = (f"{hours}時間" if hours else "") + f"{minutes}分"
+            groups["判断" if decision else "作業"].append(f"{heading}　{elapsed}")
+        elif str(n) == number:
+            lines = [heading, q["body"]]
+            lines.extend(f"{letter}　{label}" for letter, label in options.items())
+            lines.extend(f"{key}　{q[key]}" for key in ("target", "due") if q.get(key))
+            if q["scene"] == "cli_prompt":
+                lines.append("確認画面のある端末でのみ操作してください")
+            elif q.get("github_only"):
+                lines.append("GitHub でのみ操作してください")
+            else:
+                reply = "a" if options else "済んだ"
+                if legacy:
+                    reply = "に続けて言葉で回答"
+                lines.append(f"答え方　{n} {reply}")
+            return "\n".join(lines)
+    require(number is None, "not_found")
+    return "\n".join(line for name, rows in groups.items() for line in [f"{name} {len(rows)}件", *rows])
+
+
 def command(args):
     op = args.op
+    if op == "inbox":
+        with state_lock():
+            return show_inbox(directives.Inbox(directives.include_closing(Portfolio())), args.number)
     if op in ("status", "watch"):
         return observe_all(op == "watch", waiter=args.waiter, collect=args.collect)
     if op == "answer":
@@ -586,13 +624,14 @@ def manager_command(args, space, token, portfolio, observations):
         policy = dict(portfolio.policy, supervisor_answers=[]) if key in portfolio.closing else portfolio.policy
         require(bool(args.terminal) == (args.scene == "cli_prompt"))
         refs = {ref: directives.snapshot(space.target(ref)) for ref in dict.fromkeys(args.terminal)}
-        return directives.ask(item, args.scene, args.file.read_text(), args.target, policy, terminals=refs, due=args.due)
+        return directives.ask(item, args.scene, args.file.read_text(), args.target, policy,
+                              inbox.next_number, args.title, args.option, terminals=refs, due=args.due)
     if item["state"] == "pr" and args.state == "accepted":
         require(not any(d["state"] in directives.ACTIVE for d in items), "busy")
     if args.state == "pr" and text(args.pr):
         repo = portfolio.project(key)["repo"]
         require(args.pr.lower().startswith(f"https://github.com/{repo.lower()}/pull/"))
-    return directives.update(item, args, portfolio.policy)
+    return directives.update(item, args, inbox)
 
 
 def stopped():
@@ -986,7 +1025,7 @@ def cli(argv, manager=False):
                 time.sleep(20)
         if manager:
             hc.add_answers(result, getattr(args, "space", None))
-        print(json.dumps(result, ensure_ascii=False))
+        print(result if args.op == "inbox" else json.dumps(result, ensure_ascii=False))
         return 0
     except hc.TerminalGone:
         print(json.dumps(dict(result="terminal_gone", cause="terminal_gone")))

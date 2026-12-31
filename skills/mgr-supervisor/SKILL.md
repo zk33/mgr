@@ -57,11 +57,17 @@ description: hc の Claude Code または Codex で複数プロジェクトの g
 
 ## 質問
 
-直接 manager が受けた仕事は待ち一覧に載せるだけで、回答も中継もしない。依頼の未回答分は最新の回答範囲を再確認する。許された場面で goal に基づき確信を持てる場合だけ `answer <質問ID> --by supervisor --file <JSON>` に text、why、impact、revert をすべて書く。
+直接 manager が受けた仕事には回答も中継もしない。依頼の未回答分は最新の回答範囲を再確認する。許された場面で goal に基づき確信を持てる場合だけ `answer <番号> --by supervisor --file <JSON>` に why、impact、revert と下記の回答（quote 不要）を書く。
 
-ユーザー判断が必要なら、PR の報告・完了確認も含め、質問全文と答える場所（このタブか該当 manager のタブ）を示す。`github_only` なら PR の URL を示して GitHub で本人にマージを頼み、どちらのタブの返答も中継しない。CLI の確認は対象タブを案内するだけ。PR 報告は `mgr-notify --type completion`、判断依頼は `mgr-notify --type confirmation` で1回通知してから `escalate <質問ID>` を記録する。通知済みなら繰り返さない。
+ユーザー判断が必要なら、PR の報告・完了確認も含め、未通知なら `mgr-notify --type confirmation`（PR 報告は `completion`）で1回通知してから `escalate <番号>` を記録する。`inbox <番号>` の出力と答える場所（このタブか該当 manager のタブ）を示す。`github_only` なら PR の URL を示して GitHub で本人にマージを頼み、どちらのタブの返答も中継しない。CLI の確認は対象タブを案内するだけ。
 
-複数の質問への返答は質問ごとに記録する。中継できる本人の返答は `answer <質問ID> --by user --file <JSON>` に text と quote（原文）を入れる。曖昧なら聞き直す。承認は指定された操作・版・PR の SHA 等の1件に限り、変われば再確認する。包括承認や mode・auto_scope 変更に使わない。先着の回答を採り、競合時は manager のタブの本人の指示を優先し、上書きしない。
+「一覧」には `inbox`、番号だけなら `inbox <番号>`。出力は常に番号も文言も変えずに見せ、内部 ID は出さない。
+- `2a` は番号2の a。行順や内部 ID の末尾で読まない。`14 a、12 b` は空白区切りも可。`14a`・全角・大文字も同じで、先頭の Q は無視する。番号なしや言葉だけでも対象と選択が一意なら受け、曖昧なら聞き直す。「全部OK」は受けない。`quote_mismatch` は原文を変えず聞き直す。
+- このタブで見せていない番号は登録せず、題名と選択肢を示して聞き直す。
+- 本人の回答は1件ずつ `answer <番号> --by user --file <JSON>`。各件の `quote` に同じ返答原文の全文を入れる。選択肢があれば `choice` に記号、補足は `text` に入れる。どれにも当たらなければ `choice` は `other` で `text` 必須。選択肢のない件は `choice` を省き `text` 必須。
+- 登録後は番号・題名・選んだ文言を返す。マージを許すのは該当するマージ確認の a だけ（選択肢のない旧確認は原文で判断）。マージ確認の b・c・`other` と作業の返答は何も許可しない。
+
+承認は指定された操作・版・PR の SHA 等の1件に限り、変われば再確認する。包括承認や mode・auto_scope 変更に使わない。先着の回答を採り、競合時は manager のタブの本人の指示を優先し、上書きしない。
 
 ## manager の起動
 

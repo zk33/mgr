@@ -3,6 +3,7 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 import re
+import unicodedata
 
 import mgr_hc as hc
 from mgr_portfolio import MAIN, STATE, SCENES, FIXED, age, git, load, parse, require, revision, stamp, text, write
@@ -76,14 +77,19 @@ def assign(project, body, condition, goal_hash, supervisor, manager):
     return item
 
 
-def ask(item, scene, body, target, policy, merge=False, github_only=False, terminals=None, due=None):
+def ask(item, scene, body, target, policy, number, title, options, *, merge=False, github_only=False,
+        terminals=None, due=None):
     require(merge or scene != "merge_approval", "use_pr")
     required = ("scene", "body", "target") if scene == "must_stop" or merge else ("scene", "body")
     fields(dict(scene=scene, body=body, target=target), required)
     require(scene in SCENES | FIXED)
     require(item["state"] in ({"pr"} if merge else {"accepted", "question"}), "transition")
+    require(text(title) and len(title) <= 40 and title.splitlines() == [title])
+    require(len(options) in (0, 2, 3, 4) and not (options and scene == "cli_prompt"))
+    require(all(text(option) and option.splitlines() == [option] for option in options))
     qid = f'{item["id"]}-Q{len(item["questions"])+1}'
-    q = dict(id=qid, scene=scene, target=target, body=body, answer=None, at=stamp(), github_only=github_only,
+    q = dict(id=qid, number=number, title=title, options=dict(zip("abcd", options)),
+             scene=scene, target=target, body=body, answer=None, at=stamp(), github_only=github_only,
              answerer="supervisor" if scene in policy["supervisor_answers"] else "user")
     if terminals:
         q["terminals"] = terminals
@@ -97,7 +103,7 @@ def ask(item, scene, body, target, policy, merge=False, github_only=False, termi
     if not merge and item["state"] == "accepted":
         move(item, "question")
     save(item)
-    return dict(question_id=qid, answerer=q["answerer"])
+    return dict(question_id=qid, answerer=q["answerer"], number=number)
 
 
 def pending(item):
@@ -144,10 +150,14 @@ def receive(item, q, manager):
     return dict(id=item["id"], question_id=q["id"], received_at=q["received_at"], received_by=q["received_by"])
 
 
+def matches(q, key):
+    return q["id"] == key or ("number" in q and str(q["number"]) == key)
+
+
 def question(items, key, *, answered=False):
     for item in items:
         for q in item["questions"]:
-            if q["id"] == key:
+            if matches(q, key):
                 require(not q.get("closed"), "closed")
                 if answered:
                     require(q["answer"], "unanswered")
@@ -185,6 +195,13 @@ def decision(data, project, by, pr=None):
     return dict(**fields(data, FIELDS), project=project, by=by, pr=pr, at=stamp())
 
 
+def check_quote(quote, number, choice):
+    pairs = re.findall(r"(?<![a-z0-9.])q?\s*([0-9]+)[\s番のは]*([a-d])(?![a-z0-9])",
+                       unicodedata.normalize("NFKC", quote).lower())
+    if pairs:
+        require({letter for n, letter in pairs if n.lstrip("0") == str(number)} == {choice}, "quote_mismatch")
+
+
 def answer(item, q, args, policy, manager=None):
     require(not q.get("github_only"), "github_only")
     by = "user" if manager else args.by
@@ -199,6 +216,13 @@ def answer(item, q, args, policy, manager=None):
             observe_pr(item, status)
             require(False, "closed")
     data = parse(args.file.read_text())
+    if q.get("options"):
+        choice = fields(data, ("choice",))["choice"]
+        require(choice in q["options"] or choice == "other")
+        if choice != "other":
+            data.setdefault("text", q["options"][choice])
+            if by == "user":
+                check_quote(fields(data, ("quote",))["quote"], q["number"], choice)
     if by == "supervisor":
         require(q["scene"] in SCENES and q["scene"] in policy["supervisor_answers"]
                 and not q.get("escalated") and not q.get("unattended"), "not_allowed")
@@ -207,6 +231,8 @@ def answer(item, q, args, policy, manager=None):
         values["quote"] = None
     else:
         values = fields(data, ("text", "quote"))
+    if q.get("options"):
+        values["choice"] = choice
     q["answer"] = dict(values, by=by, at=stamp(), direct=bool(manager), via="manager" if manager else "supervisor")
     q["received_at"] = None
     if item["state"] == "question" and not pending(item):
@@ -217,7 +243,7 @@ def answer(item, q, args, policy, manager=None):
     return dict(id=item["id"], question_id=q["id"], answer=q["answer"])
 
 
-def update(item, args, policy):
+def update(item, args, inbox):
     transitions = {"received": {"accepted", "declined"}, "accepted": {"done", "failed", "pr"},
                    "pr": {"done", "failed", "accepted"}}
     state = args.state
@@ -231,7 +257,7 @@ def update(item, args, policy):
             hint = ("回答は保留中です。受付を維持し、PR の再照会結果を待ってください。"
                     if held(item) else "mgr-hc directive receive <質問ID>")
             raise hc.Failure("rejected", 1, cause="answers_waiting", question_ids=ids, hint=hint)
-    required = {"accepted": ("task",), "declined": ("note",), "pr": ("pr", "sha", "decisions"),
+    required = {"accepted": ("task",), "declined": ("note",), "pr": ("pr", "sha", "decisions", "title"),
                 "done": ("note", "decisions"), "failed": ("note", "decisions")}[state]
     missing = missing_fields(vars(args), required)
     entries = []
@@ -273,10 +299,11 @@ def update(item, args, policy):
     item["last_update_step"] = len(item["history"])
     if state == "pr":
         target = item["pr"] + " " + item["sha"]
-        ask(item, "merge_approval", f"{target} をマージしますか？\n{args.note or ''}", target, policy, merge=True,
-            github_only=github_only)
-    else:
-        save(item)
+        options = [] if github_only else ["この版を取り入れる(マージする)", "直してほしい", "取りやめる"]
+        ask(item, "merge_approval", f"{target} をマージしますか？\n{args.note or ''}", target,
+            inbox.portfolio.policy, inbox.next_number, args.title, options, merge=True, github_only=github_only)
+        return dict(item, number=inbox.next_number)
+    save(item)
     return item
 
 
@@ -333,7 +360,7 @@ def answer_checks(key, root=None):
     # Query outside the locks. The authoritative question is read again under lock.
     for item in records():
         if item["state"] == "pr" and (root is None or item["root"] == root):
-            if any(q["id"] == key and not q.get("github_only") for q in pending(item)):
+            if any(matches(q, key) and not q.get("github_only") for q in pending(item)):
                 return {pr_version(item): check_pr(item)}
     return {}
 
@@ -488,9 +515,11 @@ def observe_questions(item, states, readings):
 class Inbox:
     def __init__(self, portfolio):
         self.portfolio = portfolio
-        self.items = []
+        self.items = list(records())
         self.goals = {}
-        for d in records():
+        self.next_number = 1 + max((q.get("number", 0) for d in self.items for q in d["questions"]), default=0)
+        legacy = []
+        for d in self.items:
             if d["state"] == "sent":
                 if age(d["history"][-1]["at"]) >= portfolio.policy["expire_minutes"] * 60:
                     move(d, "expired")
@@ -507,10 +536,15 @@ class Inbox:
                     # fact on reads without rewriting old records.
                     q.update(closed=True, reason=d["pr_state"], closed_by="system")
                     continue
+                if d["state"] in OPEN and "number" not in q:
+                    legacy.append((d, q))
                 allowed = d["project"] not in portfolio.closing and q["scene"] in portfolio.policy["supervisor_answers"]
                 q["answerer"] = "supervisor" if allowed and not (
                     q.get("escalated") or q.get("unattended")) else "user"
-            self.items.append(d)
+        for d, q in sorted(legacy, key=lambda pair: pair[1]["at"]):
+            q["number"] = self.next_number
+            self.next_number += 1
+            save(d)
 
     def goal(self, key):
         if key not in self.goals:
