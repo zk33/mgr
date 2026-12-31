@@ -251,26 +251,29 @@ class Inbox:
     def for_root(self, root):
         return [d for d in self.items if d["root"] == root]
 
-    def poll(self, items, space, ready, available, pr_states):
+    def poll(self, items, space, ready, available, pr_states, *, consume=True):
         for item in items:
             if item["state"] not in OPEN:
                 continue
             for q in item["questions"]:
                 event = dict(id=item["id"], question_id=q["id"])
                 if q["answer"] and not q.get("delivered"):
-                    q["delivered"] = True
-                    save(item)
+                    if consume:
+                        q["delivered"] = True
+                        save(item)
                     return dict(event, event="answer")
                 if (q in pending(item) and not q.get("unattended") and not q.get("escalated")
                         and (not available or age(q["at"]) >= self.portfolio.policy["unattended_minutes"] * 60)):
-                    q.update(unattended=stamp(), answerer="user")
-                    save(item)
+                    if consume:
+                        q.update(unattended=stamp(), answerer="user")
+                        save(item)
                     return dict(event, event="unattended")
             if item["state"] == "pr":
                 state = pr_states.get(pr_version(item))
                 if state in ("merged", "closed") and not item.get("pr_state"):
-                    item["pr_state"] = state
-                    save(item)
+                    if consume:
+                        item["pr_state"] = state
+                        save(item)
                     return dict(event="pr", id=item["id"], question_id=None, pr_state=state)
         active = [d for d in items if d["state"] in ACTIVE]
         if ready and available and not self.portfolio.error and len(active) == 1:
@@ -280,7 +283,8 @@ class Inbox:
                         move(item, "expired")
                         save(item)
                         continue
-                    item["receiver_ref"] = space.me
-                    move(item, "received")
-                    save(item)
+                    if consume:
+                        item["receiver_ref"] = space.me
+                        move(item, "received")
+                        save(item)
                     return dict(event="directive", id=item["id"], question_id=None)

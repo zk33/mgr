@@ -1,4 +1,5 @@
 """Local hc identities, receiver leases, and supervisor observations."""
+from contextlib import nullcontext
 import fcntl
 import json
 import os
@@ -11,6 +12,8 @@ import tempfile
 import time
 
 import mgr_hc as hc
+import mgr_llm as llm
+import mgr_wake as wake
 from mgr_portfolio import STATE, age, digest, git, load, parse, require, stamp, write
 from mgr_directives import ACTIVE
 
@@ -65,7 +68,7 @@ def caller():
 def authorize():
     t = caller()
     require(hc.ref(t) == current() and t["state"] == "live" and not t.get("parent")
-            and hc.inside(t.get("pid")) and not hc.at_shell(t)
+            and (hc.MONITOR or hc.inside(t.get("pid"))) and not hc.at_shell(t)
             and (t.get("labels") or {}).get("mgr.kind") == "supervisor", "not_supervisor")
 
 
@@ -138,8 +141,10 @@ def adopt(root):
     me = caller()
     ref = hc.ref(me)
     require(me["state"] == "live" and not me.get("parent") and not hc.at_shell(me)
-            and (me.get("labels") or {}).get("mgr.kind") in (None, "supervisor")
-            and hc.inside(me.get("pid")), "not_plain")
+            and (me.get("labels") or {}).get("mgr.kind") in (None, "supervisor"), "not_plain")
+    require(hc.inside(me.get("pid")), "outside")
+    app = wake.cli(me)
+    require(app != "unknown", "unknown_cli")
     if str(Path.cwd().resolve()) != root:
         raise hc.Failure("rejected", 1, cause="wrong_home", home=root)
     require(current() == ref or not supervisor(), "exists")
@@ -155,20 +160,26 @@ def adopt(root):
     require(hc.ref(checked) == ref and checked["labels"].get("mgr.kind") == "supervisor", "identity")
     write(CURRENT, dict(ref=ref, refs=refs))
     try:
-        usage_settings = configure_usage(root)
+        usage_settings = configure_usage(root) if app == "claude" else "not_applicable"
     except (*hc.ERRORS, RecursionError):
         usage_settings = "failed"
     return dict(ref=ref, usage_settings=usage_settings)
 
 
-def launch(root):
+def launch(root, cli="claude"):
     t = supervisor()
     if t:
-        return dict(ref=hc.ref(t), address=t["address"])
+        actual = wake.cli(t)
+        result = dict(ref=hc.ref(t), address=t["address"], cli=actual)
+        if actual not in ("unknown", cli):
+            result["hint"] = "統括役を替えるには今のタブを閉じてください"
+        return result
     _, sid, _ = hc.identity(root)
-    return hc.request("hc", "run", "--bg", "--no-parent", "--cwd", root, "--json",
-                      "--name", "mgr-supervisor", "--label", "herdr.space=" + sid,
-                      "--label", "herdr.tab=" + sid + ".mgr-supervisor", "--", "claude", "/mgr-supervisor")
+    result = hc.request("hc", "run", "--bg", "--no-parent", "--cwd", root, "--json",
+                        "--name", "mgr-supervisor", "--label", "herdr.space=" + sid,
+                        "--label", "herdr.tab=" + sid + ".mgr-supervisor", "--",
+                        *llm.command("mgr-supervisor", cli))
+    return dict(result, cli=cli)
 
 
 def receiver(space):
@@ -410,6 +421,7 @@ def input_state(screen, address):
 
 class Observation:
     def __init__(self, space, items, sample=None):
+        self.space = space
         self.path = observation_path(space)
         self.data = load(self.path, {})
         self.manager = None
@@ -432,8 +444,9 @@ class Observation:
             state = classify(t, offered, states, items, receiving, stopped)
             answered = any(q["answer"] and not q.get("delivered") for d in items
                            if d["state"] in ("accepted", "pr") for q in d["questions"])
+            unreceived = any(d["state"] == "sent" for d in items)
             eligible = stopped and not self.working and (
-                state == "lapsed" or (state == "in_progress" and answered))
+                state == "lapsed" or (state == "in_progress" and (answered or unreceived)))
             self.wake_failed = eligible and self.data.get("sent") == self.reference
             self.can_wake = eligible and not self.wake_failed
         except hc.ERRORS:
@@ -450,6 +463,8 @@ class Observation:
         result = hc.execute("hc", "read", t["address"])
         require(not result.returncode, "read_failed")
         screen = result.stdout.decode()
+        if wake.cli(t) == "codex":
+            return screen, [self.data.get("signature"), None, "not_needed"]
         token = [self.data.get("signature"), digest(screen), input_state(screen, t["address"])]
         return screen, token
 
@@ -461,16 +476,27 @@ class Observation:
 
     def wake(self, turn):
         require(self.can_wake and turn == self.manager["turn"], "not_lapsed")
-        _, token = self.screen()
-        require(token[2] in ("empty", "suggestion"), "input_" + token[2])
+        app = wake.cli(self.manager)
+        require(app != "unknown", "unknown_cli")
+        if app == "codex":
+            data = wake.lookup(self.space, self.reference)
+            token = [self.data.get("signature"), None, "not_needed"]
+        else:
+            _, token = self.screen()
+            require(token[2] in ("empty", "suggestion"), "input_" + token[2])
         require(self.data.get("read") == token, "screen_changed")
         t = live(self.reference)
-        require(t and not hc.at_shell(t) and t["turn"] == turn and hc.status(t) in ("idle", "done")
+        require(t and wake.cli(t) == app and not hc.at_shell(t) and t["turn"] == turn and hc.status(t) in ("idle", "done")
                 and t.get("status_ms") == self.manager.get("status_ms")
                 and t.get("labels") == self.manager.get("labels"), "changed")
         require(not PAUSE.exists(), "paused")
-        self.data.update(sent=self.reference, read=None)
-        write(self.path, self.data)
+        with wake.send_slot(self.reference) if app == "codex" else nullcontext():
+            self.data.update(sent=self.reference, read=None)
+            write(self.path, self.data)
+            if app == "codex":
+                if not wake.queue(data, "受付可能なら mgr-hc directive list で受付を再開してください。"):
+                    raise hc.Failure("wake_failed", 3, cause="wake_failed")
+                return lambda: wake.remote_result(t)
         try:
             return hc.send(t, WAKE)
         except hc.Failure as exc:
@@ -480,13 +506,13 @@ class Observation:
             raise
 
 
-def start(space):
+def start(space, launch):
     if space.path.exists():
         handoff = hc.record(space.path).get("handoff") or {}
         if handoff.get("state") == "offered":
             require(not live(handoff["successor_ref"]), "offered")
     with hc.common_lock():
         name = space.next_name(space.managers())
-        t = space.launch(name, "manager", space.root, ["claude", "/mgr"])
+        t = space.launch(name, "manager", space.root, llm.command("mgr", **launch))
         hc.save(space.path, dict(manager_ref=hc.ref(t)))
-    return dict(ref=hc.ref(t))
+    return dict(ref=hc.ref(t), **launch)

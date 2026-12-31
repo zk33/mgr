@@ -47,6 +47,24 @@ def fail(kind):
 def opt(flag):
     return args[args.index(flag)+1]
 
+def set_state(t, state):
+    status = None
+    if state:
+        status = {"state":state}
+        app = (t.get("status") or {}).get("app")
+        if app:
+            status["app"] = app
+    if status != t.get("status"):
+        t.update(status=status, status_ms=int(time.time()*1000))
+
+if tool == "codex" and args[:1] == ["queue"]:
+    if w.get("queue_error"):
+        fail("queue_failed")
+    if not w.get("queue_stall"):
+        target = terms[w.get("queue_target", os.environ["HC_TERMINAL_ID"])]
+        target["turn"] += 1
+        set_state(target, "working")
+    finish({})
 if tool == "mgr-notify":
     sys.exit()
 if tool == "launchctl":
@@ -76,7 +94,7 @@ if tool == "herdr-app":
         if "spaces" in w:
             finish({"spaces":w["spaces"]})
         if w.get("block_on_sync"):
-            terms[w["block_on_sync"]]["status"] = {"state":"blocked"}
+            set_state(terms[w["block_on_sync"]], "blocked")
         if w.get("drop_on_sync"):
             w["missing"] = w["drop_on_sync"]
         spaces = {}
@@ -143,9 +161,12 @@ if cmd == "run":
     a = w["addresses"].pop(0) if w.get("addresses") else "t"+str(w["counter"])
     labels = dict(args[i+1].split("=",1) for i,x in enumerate(args) if x=="--label")
     argv = args[args.index("--")+1:] if "--" in args else []
+    command = Path(argv[0]).name if argv else "claude"
+    app = "claude-code" if command == "claude" else command
     terms[a] = dict(address=a, created_ms=w["counter"], name=opt("--name"), labels=labels,
                     pid=int(os.environ["TEST_PID"]), parent=None, foreground=None, where=None,
-                    argv=argv, state=w.get("state","live"), turn=1, status=w.get("status",{"state":"idle"}))
+                    argv=argv, state=w.get("state","live"), turn=1,
+                    status_ms=int(time.time()*1000), status=w.get("status",{"state":"idle","app":app}))
     finish({"address":a})
 a = args[1]
 if a not in terms or w.get("missing") == a:
@@ -159,7 +180,7 @@ if cmd == "label":
 if cmd == "get":
     if w.get("startup", {}).get(a):
         state = w["startup"][a].pop(0)
-        t["status"] = {"state":state} if state else None
+        set_state(t, state)
     if w.get("offline") == a:
         fail("offline")
     finish(t)
@@ -177,7 +198,8 @@ if cmd == "wait":
     if w.get("events"):
         event = w["events"].pop(0)
         if not w["events"]:
-            t.update(status={"state":"done"},turn=2)
+            set_state(t, "done")
+            t["turn"] = 2
         if event is None:
             finish(None)
         finish({"reason":event})
@@ -217,6 +239,8 @@ class Commands(unittest.TestCase):
         self.cli.write_text((TOOLS / "mgr-hc").read_text())
         (self.bin / "mgr_hc.py").write_text((TOOLS / "mgr_hc.py").read_text().replace(
             "READY, DECISION, UI = 60, 540, 10", "READY, DECISION, UI = 10, 4, 1.2"))
+        for name in ("mgr_wake.py", "mgr_portfolio.py"):
+            (self.bin / name).write_text((TOOLS / name).read_text())
         self.cli.chmod(0o755)
         self.root = self.home / "project"
         self.root.mkdir()
@@ -282,6 +306,8 @@ class Commands(unittest.TestCase):
 
     def edit(self, a="t2", **changes):
         terms = self.world()["terms"]
+        if "status" in changes and changes["status"] != terms[a].get("status"):
+            changes.setdefault("status_ms", int(time.time()*1000))
         terms[a].update(changes)
         self.put(terms=terms)
 
@@ -311,7 +337,8 @@ class Commands(unittest.TestCase):
         w = self.world()
         w["counter"] += 1
         term = dict(address=address, name=None, created_ms=w["counter"], state="live",
-                    turn=1, status={"state":"idle"}, pid=os.getpid(), parent=None,
+                    turn=1, status_ms=int(time.time()*1000), status={"state":"idle","app":"claude-code"},
+                    pid=os.getpid(), parent=None,
                     foreground={"pid":os.getpid()+1, "name":"codex"}, where="Work / Shell",
                     labels={"herdr.space":"work", "herdr.tab":"tab-"+address})
         w["terms"][address] = dict(term, **changes)
@@ -705,6 +732,115 @@ class Commands(unittest.TestCase):
         self.assertEqual(self.invoke("send",target,"hi",rc=1),
                          dict(result="not_sent",cause="starting"))
         self.assertEqual(len(self.calls("hc","send")), 6)
+
+    def test_wait_queue(self):
+        self.boot()
+        self.env["CODEX_THREAD_ID"] = "manager-thread"
+        self.edit("t1", status=dict(state="done", app="codex"))
+        ref = self.spawn()["ref"]
+        notice = self.bin / "mgr-notify"
+        notice.write_text(FAKE)
+        notice.chmod(0o755)
+        for state, result in (("done", "stopped"), ("blocked", "blocked"), ("finished", "exited")):
+            self.edit(status=dict(state=state), state="finished" if state == "finished" else "live")
+            data = self.invoke("wait", ref, "--wake", rc=int(state != "done"))
+            self.assertEqual(data["result"], result)
+            self.assertIn("mgr-hc read " + ref, self.calls("codex")[-1][-1])
+        self.put(queue_error=True)
+        self.assertEqual(self.invoke("wait", ref, "--wake", rc=3)["result"], "wake_failed")
+        self.assertEqual(len(self.calls("mgr-notify", "--type", "confirmation")), 1)
+        self.assertEqual(len(self.calls("codex", "queue")), 4)
+
+    def test_target_failures_queue(self):
+        self.boot()
+        self.env["CODEX_THREAD_ID"] = "manager-thread"
+        self.edit("t1", status=dict(state="done", app="codex"))
+        ref = self.spawn()["ref"]
+        for i, fault in enumerate(("missing", "offline", "malformed"), 1):
+            self.put(missing=None, offline=None)
+            if fault == "malformed":
+                self.edit(status=42)
+            else:
+                self.put(**{fault: "t2"})
+            result = self.invoke("wait", ref, "--wake", rc=1 if fault == "missing" else 3)
+            calls = self.calls("codex", "queue")
+            self.assertEqual(len(calls), i)
+            self.assertIn("result=" + result["result"], calls[-1][-1])
+            self.assertIn("cause=", calls[-1][-1])
+            cooldown = self.home / "state/mgr/supervisor/wake/t1@1.cooldown"
+            self.assertGreater(float(cooldown.read_text()), time.time()+50)
+            cooldown.unlink()
+        self.record.write_text(json.dumps(dict(manager_ref="t9@9")))
+        self.invoke("wait", ref, "--wake", rc=1)
+        self.assertEqual(len(self.calls("codex")), 3)
+
+    def test_handoff_queue(self):
+        self.boot()
+        self.manager()
+        self.env["CODEX_THREAD_ID"] = "old-thread"
+        self.edit("t1", status=dict(state="working", app="codex"))
+        self.assertEqual(self.invoke("handoff", "wait", "--wake", rc=1)["state"], "none")
+        self.assertFalse(self.calls("codex"))
+        self.assertFalse(self.calls("mgr-notify"))
+        for state in ("accepted", "rejected", "cancelled"):
+            self.offer(state=state)
+            self.invoke("handoff", "wait", "--wake", rc=int(state != "accepted"))
+            message = self.calls("codex")[-1][-1]
+            self.assertIn("mgr-hc handoff status", message)
+            self.assertIn("t2@2", message)
+            self.assertIn(state, message)
+
+    def test_handoff_successor_does_not_wake_itself(self):
+        self.boot()
+        self.manager()
+        self.env["CODEX_THREAD_ID"] = "successor-thread"
+        self.edit("t1", status=dict(state="done", app="codex"))
+        self.edit("t2", status=dict(state="done", app="codex"))
+        handoff = dict(state="accepted", old_ref="t2@2", successor_ref="t1@1")
+        self.record.write_text(json.dumps(dict(manager_ref="t1@1", handoff=handoff)))
+        self.assertEqual(self.invoke("handoff", "wait", "--wake", rc=1)["state"], "accepted")
+        self.assertFalse(self.calls("codex"))
+        self.assertFalse(self.calls("mgr-notify"))
+        self.env["CODEX_THREAD_ID"] = "old-thread"
+        self.assertEqual(self.invoke("handoff", "wait", "--wake", me="t2")["state"], "accepted")
+        self.assertEqual(len(self.calls("codex", "queue")), 1)
+
+    def test_handoff_lost_during_wait(self):
+        self.boot()
+        self.manager()
+        self.offer()
+        self.env["CODEX_THREAD_ID"] = "old-thread"
+        self.edit("t1", status=dict(state="done", app="codex"))
+        with self.paused("hc get t2", "handoff", "wait", "--wake") as proc:
+            lost = time.monotonic()
+            self.put(missing="t1")
+            (self.home / "release").touch()
+            self.assertEqual(json.loads(proc.communicate(timeout=14)[0])["result"], "terminal_gone")
+        self.assertFalse(self.calls("codex"))
+        self.assertFalse(self.calls("mgr-notify"))
+        self.assertLess(time.monotonic() - lost, 30)
+        self.put(missing=None)
+        self.assertEqual(json.loads(self.record.read_text())["handoff"]["state"], "offered")
+        self.offer(state="accepted")
+        self.assertEqual(self.invoke("handoff", "wait", "--wake")["state"], "accepted")
+        self.assertEqual(len(self.calls("codex", "queue")), 1)
+
+    def test_wait_lost_before_queue(self):
+        self.boot()
+        self.env["CODEX_THREAD_ID"] = "old-thread"
+        self.edit("t1", status=dict(state="done", app="codex"))
+        ref = self.spawn()["ref"]
+        with self.paused("hc get t2", "wait", ref, "--wake") as proc:
+            lost = time.monotonic()
+            self.edit("t1", created_ms=99)
+            (self.home / "release").touch()
+            self.assertEqual(json.loads(proc.communicate(timeout=8)[0])["result"], "terminal_gone")
+        self.assertFalse(self.calls("codex"))
+        self.assertFalse(self.calls("mgr-notify"))
+        self.assertLess(time.monotonic() - lost, 30)
+        self.edit("t1", created_ms=1)
+        self.assertEqual(self.invoke("wait", ref, "--wake")["result"], "stopped")
+        self.assertEqual(len(self.calls("codex", "queue")), 1)
 
     def test_09_wait(self):
         self.boot()

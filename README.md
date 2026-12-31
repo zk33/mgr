@@ -17,7 +17,7 @@ macOS で次のツールを用意し、使うコマンドを `PATH` に通して
 - 任意で Antigravity CLI（`agy` 1.6.4）。[担当の設定](skills/mgr/references/persona-llm-map.yaml)で `model: agy` を選ぶ場合は、`concreteModel` と `effort` も指定します。hc 0.1.23 で利用でき、旧 herdr 0.9.5 では[画面の確認](docs/herdr-compatibility.md#antigravity-cli)が条件です。**既定の `auto` では、取り消せない操作でも確認なしで実行されることがあります。**
 - 任意で [`alerter`](https://github.com/vjeantet/alerter)。macOS の通知から作業画面を開けます。
 
-Codex の sandbox 内（`workspace-write` で確認）では `hc` が動かないため、`hc` で manager や担当に Codex を使うには、Codex を sandbox の外で実行する設定が必要です。**この設定では、Codex の操作は sandbox による制限を受けません。**
+Codex の sandbox 内（`workspace-write` で確認）では `hc` が動かないため、`hc` で統括役、manager、担当に Codex を使うには、Codex を sandbox の外で実行する設定が必要です。**この設定では、Codex の操作は sandbox による制限を受けません。**
 
 ## 導入
 
@@ -110,7 +110,7 @@ auto_scope: pr
 
 ## 複数のリポジトリを任せる
 
-統括役（`/mgr-supervisor`）に goal と優先順位を伝えると、次の作業を決めて各リポジトリの manager に依頼します。manager の質問の一部にも代わりに答えます。hc と Claude Code が必要です。**同時に進める数や利用率に固定の上限はなく、CLI の利用枠を短時間で使い切ることがあります。**
+統括役（`/mgr-supervisor`）に goal と優先順位を伝えると、次の作業を決めて各リポジトリの manager に依頼します。manager の質問の一部にも代わりに答えます。hc が必要です。統括役と manager は、それぞれ Claude Code と Codex のどちらでも動きます（Codex は 0.180.0 以降）。**同時に進める数や利用率に固定の上限はなく、CLI の利用枠を短時間で使い切ることがあります。**
 
 goal を置く非公開の GitHub リポジトリを用意し、その clone を登録して始めます。
 
@@ -118,7 +118,9 @@ goal を置く非公開の GitHub リポジトリを用意し、その clone を
 mgr-sup init /path/to/mgr-goals
 ```
 
-`mgr-sup init` で登録した clone のフォルダをアプリの新しいタブで開き、`claude` を起動します。Claude Code に `/mgr-supervisor` と入力します。
+`mgr-sup init` で登録した clone のフォルダをアプリの新しいタブで開き、`claude` を起動して `/mgr-supervisor` と入力します。Codex では `codex --no-daemon` を起動し、`$mgr-supervisor` と入力します。
+
+統括役が起動する manager は、既定では統括役と同じ CLI です。変えるには[モデル設定](docs/supervisor.md#manager-の-cli-とモデル)の `manager` を編集します。
 
 準備、任せる範囲、止め方は[統括役の使い方](docs/supervisor.md)を参照してください。
 
