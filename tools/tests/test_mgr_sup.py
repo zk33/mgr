@@ -28,13 +28,7 @@ GIT = """#!/bin/sh
 for arg in "$@"; do
     case "$arg" in
         commit-tree) test ! -f "$HOME/fail-commit" || exit 1 ;;
-        update-ref)
-            if test -f "$HOME/stage-draft"; then
-                file=$(cat "$HOME/stage-draft")
-                cp "$file" "$HOME/original" && echo draft > "$file" &&
-                    /usr/bin/git add "$file" && cp "$HOME/original" "$file" || exit 1
-            fi ;;
-        fetch|push)
+        ls-remote|fetch|push)
             echo "$*" >> "$HOME/network"
             test ! -e "$HOME/fail-$arg" || exit 1
             export GIT_ALLOW_PROTOCOL=file
@@ -443,10 +437,6 @@ class TestPortfolio(Sandbox):
         put(self.file, dict(CHOICE, project="a"))
         self.invoke("note", "--file", self.file)
         self.invoke("report")
-        folder = self.control / "reports"
-        folder.symlink_to(self.home)
-        self.invoke("save", "--daily", stdin="判断", rc=1)
-        folder.unlink()
         (self.home / "public").touch()
         self.assertEqual(self.invoke("save", "--daily", stdin="判断", rc=1)["cause"], "not_private")
         (self.home / "public").unlink()
@@ -454,31 +444,21 @@ class TestPortfolio(Sandbox):
         self.assertEqual(self.invoke("save", "--daily", stdin="判断", rc=1)["cause"], "behind")
         self.assertEqual(self.git(self.control, "rev-parse", "HEAD"), original)
         self.assertEqual(self.git(self.home / "remotes/control", "rev-parse", "main"), sha)
-        self.assertFalse(folder.exists())
         editor = self.home / "editor"
         name = "reports/2000-01-01.md"
         (editor / "reports").mkdir()
         (editor / name).write_text("remote")
         sha = self.commit(editor)
         self.git(self.control, "fetch", "origin")
-        folder.mkdir()
-        self.exclude.write_text(self.exclude.read_text() + "\nreports/\n")
-        draft = self.control / name
-        draft.write_text("draft")
-        self.assertEqual(self.invoke("approve", "home", sha, "--quote", "ok", rc=1)["cause"], "local_changes")
-        self.assertEqual(draft.read_text(), "draft")
-        draft.unlink()
-        self.invoke("approve", "home", sha, "--quote", "ok")
-        (self.home / "fail-push").touch()
-        self.assertFalse(self.invoke("save", "--daily", stdin="判断")["pushed"])
-        (self.home / "fail-push").unlink()
-        (editor / "README.md").write_text("update")
-        sha = self.commit(editor)
-        self.git(self.control, "fetch", "origin")
-        self.invoke("approve", "home", sha, "--quote", "ok")
-        report = self.invoke("report")
-        self.assertNotIn("saved", report)
-        self.assertEqual(report["pending"], 1)
+        self.exclude.write_text(self.exclude.read_text() + "\n/reports\n")
+        folder = self.control / "reports"
+        for draft in (folder, self.control / name):
+            draft.parent.mkdir(exist_ok=True)
+            draft.write_text("draft")
+            result = self.invoke("approve", "home", sha, "--quote", "ok", rc=1)
+            self.assertEqual(result["cause"], "unexpected_file")
+            self.assertEqual(draft.read_text(), "draft")
+            draft.unlink()
 
     def test_daily_git_guards(self):
         self.setup_home()
@@ -492,20 +472,15 @@ class TestPortfolio(Sandbox):
         other = self.git(self.control, "commit-tree", tree, "-m", "local")
         self.git(self.control, "replace", head, other)
         self.assertFalse(self.git(self.control, "status", "--porcelain"))
-        self.invoke("save", "--daily", stdin="判断", rc=1)
-        self.assertEqual(self.git(self.home / "remotes/control", "rev-parse", "main"), head)
-        self.git(self.control, "replace", "-d", head)
-        self.git(self.control, "rm", "-f", "policy.json")
-        fail = self.home / "fail-commit"
-        fail.touch()
-        self.assertEqual(self.invoke("save", "--daily", stdin="判断", rc=1)["cause"], "git_failed")
-        self.assertFalse((self.control / "reports").exists())
-        fail.unlink()
-        name = time.strftime("reports/%Y-%m-%d.md")
-        (self.home / "stage-draft").write_text(name)
         self.assertTrue(self.invoke("save", "--daily", stdin="判断")["pushed"])
-        self.assertEqual(self.git(self.control, "show", ":" + name), "draft")
-        self.assertEqual(self.git(self.home / "remotes/control", "show", "main:" + name), "判断")
+        remote = self.home / "remotes/control"
+        self.assertEqual(self.git(remote, "rev-parse", "main"), head)
+        self.assertEqual(self.git(remote, "ls-tree", "-r", "--name-only", "mgr-reports"),
+                         time.strftime("reports/%Y-%m-%d.md"))
+        self.invoke("report", "--done")
+        self.invoke("note", "--file", self.file)
+        self.invoke("report")
+        self.assertEqual(self.invoke("save", "--daily", stdin="別の判断", rc=1)["cause"], "already_exists")
 
     def test_align_and_save(self):
         self.setup_home()
@@ -1643,21 +1618,34 @@ test ! -f"""))
         self.assertEqual(report["progress"][0]["state"], "sent")
         head = self.git(self.control, "rev-parse", "HEAD")
         self.goal.write_text("draft")
-        self.invoke("save", "--daily", stdin=body, rc=1)
         self.git(self.control, "add", "goals/a.md")
         self.goal.write_text(GOAL)
-        self.invoke("save", "--daily", stdin=body, rc=1)
-        self.assertEqual(self.git(self.control, "show", ":goals/a.md"), "draft")
-        self.git(self.control, "add", "goals/a.md")
-        result = self.invoke("save", "--daily", stdin=body)
-        name = result["path"]
-        self.assertEqual(name, time.strftime("reports/%Y-%m-%d.md"))
+        fail = self.home / "fail-commit"
+        fail.touch()
+        self.assertEqual(self.invoke("save", "--daily", stdin=body, rc=1)["cause"], "git_failed")
+        self.assertFalse((self.control / "reports").exists())
+        fail.unlink()
+        name = time.strftime("reports/%Y-%m-%d.md")
+        (self.control / "reports").write_text("draft")
         remote = self.home / "remotes/control"
-        self.assertEqual(self.git(remote, "diff", "--name-status", head, "main"), "A\t" + name)
-        self.assertEqual(self.git(remote, "show", "main:" + name), body.strip())
-        self.assertEqual((self.control / name).read_text(), body)
-        self.assertFalse(self.git(self.control, "status", "--porcelain"))
-        self.invoke("save", "--daily", stdin=body, rc=1)
+        previous = self.home / "previous"
+        self.git(self.home, "init", "-b", "mgr-reports", str(previous))
+        (previous / "reports").mkdir()
+        (previous / "reports/2000-01-01.md").write_text("previous")
+        self.git(previous, "add", "reports")
+        self.git(previous, "commit", "-m", "previous")
+        self.git(previous, "push", str(remote), "mgr-reports")
+        old = self.git(remote, "rev-parse", "mgr-reports")
+        result = self.invoke("save", "--daily", stdin=body)
+        commit = self.git(remote, "rev-parse", "mgr-reports")
+        self.assertEqual(self.git(remote, "diff", "--name-status", old, commit), "A\t" + name)
+        self.assertTrue(result["saved"].endswith("/blob/" + commit + "/" + name))
+        self.assertEqual(self.git(remote, "show", "mgr-reports:" + name), body.strip())
+        self.assertEqual(self.git(remote, "rev-parse", "main"), head)
+        self.assertEqual(self.git(self.control, "rev-parse", "HEAD"), head)
+        self.assertEqual((self.control / "reports").read_text(), "draft")
+        self.assertEqual(self.git(self.control, "show", ":goals/a.md"), "draft")
+        self.assertEqual(self.goal.read_text(), GOAL)
         self.invoke("report", "--done")
         self.assertFalse(self.invoke("report")["progress"])
 
@@ -1673,16 +1661,28 @@ test ! -f"""))
         self.assertEqual(self.git(self.control, "rev-parse", "HEAD"), head)
         self.invoke("save", "--retry")
         (self.home / "fail-push").touch()
-        saved = self.invoke("save", "--daily", stdin="判断")
-        self.assertFalse(saved["pushed"])
-        self.invoke("note", "--file", self.file)
-        self.assertEqual(self.invoke("report")["saved"], saved["path"])
-        self.invoke("report", "--done", rc=1)
+        self.invoke("save", "--daily", stdin="判断", rc=1)
         (self.home / "fail-push").unlink()
-        self.assertTrue(self.invoke("save", "--retry")["pushed"])
-        self.assertEqual(self.invoke("report")["pending"], 2)
-        self.invoke("report", "--done")
-        self.assertEqual(self.invoke("report")["decisions"][0]["id"], "note/1")
+        for i in range(2):
+            self.control = self.home / f"clone{i}"
+            self.git(self.home, "clone", str(self.home / "remotes/control"), str(self.control))
+            self.git(self.control, "remote", "set-url", "origin", "https://github.com/example/control")
+            self.invoke("init", self.control)
+            self.invoke("adopt")
+            self.invoke("link", "a", self.root)
+            if i == 0:
+                self.save()
+                self.invoke("report", "--done", rc=1)
+                report = self.invoke("report")
+                self.assertNotIn("saved", report)
+                self.assertEqual(report["pending"], 1)
+                saved = self.invoke("save", "--daily", stdin="判断")
+                self.invoke("note", "--file", self.file)
+            else:
+                self.invoke("approve", "home", head, "--quote", "ok")
+                self.assertEqual(self.invoke("report")["saved"], saved["saved"])
+                self.invoke("report", "--done")
+                self.assertEqual(self.invoke("report")["decisions"][0]["id"], "note/1")
 
     def test_policy_report(self):
         key = self.accepted()
@@ -1704,6 +1704,7 @@ test ! -f"""))
                  "--decisions", json.dumps([CHOICE]))
         rows = self.invoke("report")["decisions"]
         self.assertEqual(len(rows), 3)
+        self.invoke("save", "--daily", stdin="判断3件")
         self.invoke("report", "--done")
         self.assertEqual(self.invoke("report")["decisions"], [])
 

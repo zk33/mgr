@@ -429,12 +429,6 @@ class Portfolio:
                 git(root, "merge-base", "--is-ancestor", head, self.latest, optional=True) is not None,
                 "local_commits")
         working_changes(root)
-        # reset --keep can overwrite even an ignored, untracked report.
-        added = git(root, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A",
-                    head, self.latest, "--", "reports/")
-        for name in filter(None, added.split("\0")):
-            require(not (Path(root) / "reports").is_symlink()
-                    and not os.path.lexists(Path(root) / name), "local_changes")
         require(git(root, "reset", "--keep", self.latest, optional=True) is not None, "local_changes")
 
     def approve(self, args):
@@ -445,11 +439,7 @@ class Portfolio:
             if self.approved:
                 changed = git(self.root, "diff", "--name-only", "-z", "--no-renames",
                               self.approved, self.latest, "--")
-                for name in filter(None, changed.split("\0")):
-                    if re.fullmatch(r"reports/[0-9]{4}-[0-9]{2}-[0-9]{2}\.md", name):
-                        blob(self.root, self.latest, name)  # Reject links even with explicit approval.
-                    else:
-                        require(allowed(name), "unexpected_file")
+                require(all(allowed(n) for n in changed.split("\0") if n), "unexpected_file")
             projects = snapshot(self.config, self.latest)[0]
             self.align_main()
             return self.record(self.latest, args.quote, projects, False)
@@ -512,43 +502,45 @@ class Portfolio:
         snapshot(self.config, tree)
         return self.home_diff(tree)
 
-    def commit_daily(self, body):
+    def save_daily(self, body):
         require(text(body) and len(body) <= 600 and "\0" not in body)
-        root = self.root
         head, latest = self.save_base()
         require(head == latest == self.approved, "behind")
+        repo = self.config["repo"]
+        url = git(self.root, "remote", "get-url", "--push", "origin").strip()
+        require(repo_name(url) == repo, "invalid_origin")
+        ref = "refs/heads/mgr-reports"
         name = datetime.now().date().isoformat() + ".md"
         path = "reports/" + name
-        require(not git(root, "status", "--porcelain", "--untracked-files=all",
-                        "--ignore-submodules=none"), "local_changes")
-        require(not git(root, "ls-tree", head, "--", path), "already_exists")
-        directory = Path(root) / "reports"
-        require(not directory.is_symlink() and not git(root, "ls-files", "--stage", "--", path),
-                "unexpected_file")
 
-        # Build from the approved tree and literal input, independent of filters and the user's index.
-        with tempfile.TemporaryDirectory(dir=STATE) as folder:
-            source, index = Path(folder) / name, Path(folder) / "index"
+        # An independent history and index keep both drafts and approvals out of the report.
+        with tempfile.TemporaryDirectory(dir=STATE) as root:
+            git(root, "init", "--bare")
+            parents = ()
+            if git(root, "ls-remote", "--refs", url, ref):
+                git(root, "fetch", "--no-tags", "--depth=1", url, ref)
+                base = revision(root, "FETCH_HEAD")
+                require(base, "fetch_failed")
+                entries = git(root, "ls-tree", "-rz", base).split("\0")
+                require(all(re.fullmatch(r"100644 blob [0-9a-f]+\treports/[0-9]{4}-[0-9]{2}-[0-9]{2}\.md", e)
+                            for e in entries if e), "unexpected_file")
+                require(not git(root, "ls-tree", base, "--", path), "already_exists")
+                parents = ("-p", base)
+            else:
+                base = git(root, "hash-object", "-w", "-t", "tree", os.devnull).strip()
+            index = Path(root) / "index"
+            git(root, "read-tree", base, index=index)
+            source = Path(root) / name
             source.write_text(body, encoding="utf-8")
             oid = git(root, "hash-object", "-w", "--no-filters", str(source)).strip()
-            add = ("update-index", "--add", "--cacheinfo", "100644", oid, path)
-            git(root, "read-tree", head, index=index)
-            git(root, *add, index=index)
+            git(root, "update-index", "--add", "--cacheinfo", "100644", oid, path, index=index)
             tree = git(root, "write-tree", index=index).strip()
-        require(git(root, "diff", "--name-status", "--no-renames", "-z", head, tree, "--")
-                == "A\0" + path + "\0", "unexpected_file")
-        commit = git(root, "commit-tree", tree, "-p", head, "-m", "Add " + path).strip()
-        directory.mkdir(exist_ok=True)
-        fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            with open(name, "x", encoding="utf-8", opener=lambda n, flags: os.open(n, flags, 0o600, dir_fd=fd)) as f:
-                f.write(body)
-        finally:
-            os.close(fd)
-        # Git locks the real index and refuses a conflicting staged addition.
-        git(root, "read-tree", "-m", head, commit)
-        git(root, "update-ref", "refs/heads/main", commit, head)
-        return commit, head, path
+            require(git(root, "diff", "--name-status", "--no-renames", "-z", base, tree, "--")
+                    == "A\0" + path + "\0", "unexpected_file")
+            commit = git(root, "commit-tree", tree, *parents, "-m", "Add " + path).strip()
+            home_check(self.config, True)
+            git(root, "-c", "push.followTags=false", "push", url, commit + ":" + ref)
+            return f"https://github.com/{repo}/blob/{commit}/{path}"
 
     def save(self, target, quote, retry):
         if retry:

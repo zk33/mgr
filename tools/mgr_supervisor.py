@@ -14,7 +14,7 @@ import mgr_llm as llm
 import mgr_wake as wakeup
 import mgr_directives as directives
 import mgr_terminals as terminals
-from mgr_portfolio import (APPROVALS, CONFIG, DIRECTIVE_ID, MAIN, STATE, Portfolio, age, blob, home_check,
+from mgr_portfolio import (APPROVALS, CONFIG, DIRECTIVE_ID, MAIN, STATE, Portfolio, age, home_check,
                            init, link, load, parse, require, revision, stamp, state_lock, text, write)
 from mgr_usage import usage
 
@@ -406,19 +406,16 @@ def command(args):
             terminals.authorize()
             if args.daily:
                 require(args.target is None and args.quote is None and not sys.stdin.isatty())
-                book = load(directives.DECISIONS, {})
-                require(book.get("shown_at") and not book.get("saved"), "no_report")
                 portfolio = Portfolio()
-                commit, head, path = portfolio.commit_daily(sys.stdin.read(601))
+                book = load(directives.DECISIONS, {})
+                require(book.get("shown_at") and not book.get("saved")
+                        and book.get("repo") == portfolio.config.get("repo"), "no_report")
+                url = portfolio.save_daily(sys.stdin.read(601))
                 with state_lock():
-                    portfolio.approvals = load(APPROVALS)
-                    require(portfolio.config == load(CONFIG) and portfolio.approvals["home"]["sha"] == head,
-                            "changed")
-                    portfolio.record(commit, None, portfolio.projects, True)
                     book = load(directives.DECISIONS)
-                    book["saved"] = path
+                    book["saved"] = url
                     write(directives.DECISIONS, book)
-                return dict(portfolio.publish(commit, head), path=path)
+                return dict(pushed=True, saved=url)
             result = Portfolio().save(args.target, args.quote, args.retry)
             with state_lock():
                 directives.Inbox(Portfolio())
@@ -463,14 +460,6 @@ def locked_command(args):
         return portfolio.diff(args.id)
     if op == "approve":
         result = portfolio.approve(args)
-        if args.id == "home":
-            book = load(directives.DECISIONS, {})
-            path = book.get("saved")
-            if path and blob(portfolio.root, portfolio.approved, path) != blob(portfolio.root, args.sha, path):
-                # A conflicting remote update discarded the report, not its pending decisions.
-                book.pop("saved")
-                book.update(shown=[], shown_at=None)
-                write(directives.DECISIONS, book)
         directives.Inbox(Portfolio())
         return result
     directives.include_closing(portfolio)
@@ -524,10 +513,12 @@ def locked_command(args):
         hours = portfolio.policy["report_hours"]
         if op == "note":
             return directives.report(inbox.items, hours, note=parse(args.file.read_text()))
+        repo = portfolio.config.get("repo")
         if args.done:
-            require(not portfolio.unpushed, "unpushed")
+            book = load(directives.DECISIONS, {})
+            require(repo and book.get("repo") == repo and book.get("saved"), "no_report")
             return directives.report(inbox.items, hours, done=True)
-        return directives.show_report(inbox.items, hours)
+        return directives.show_report(inbox.items, hours, repo)
     p = portfolio.project(args.id)
     space = hc.Space(*hc.identity(p["root"], require_git=True))
     items = inbox.for_root(space.root)

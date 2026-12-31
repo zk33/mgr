@@ -344,10 +344,13 @@ def report(items, hours, done=False, note=NO_NOTE):
                 due=bool((rows or changed) and age(since) >= hours * 3600))
 
 
-def show_report(items, hours):
+def show_report(items, hours, repo):
     result = report(items, hours)
     book = load(DECISIONS)
     result["progress"] = [summary(d) for d in items if d["history"][-1]["at"] > result["since"]]
+    if book.get("repo") != repo:
+        book.pop("saved", None)
+        book["repo"] = repo
     if book.get("saved"):
         return dict(result, saved=book["saved"])
     book["shown_at"] = stamp() if result["progress"] or result["decisions"] else None
