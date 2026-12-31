@@ -91,9 +91,12 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 | 待機 | Codex の回収 |
 | --- | --- |
-| `mgr-hc directive wait [--answers]` | `mgr-hc directive wait --collect [--answers]` を1回実行する。直接の作業中は `mgr-hc directive wait --answers --wake` を `mgr-hc directive wait --collect --answers` で回収する。失敗なら原因をユーザーに伝え、解消まで受付を張り直さない。成功なら [通知の扱い](manager.md#通知とユーザー入力の分離) と下記の受付手順に従う |
+| `mgr-hc directive wait`（通常。確認画面・回答待ちも含む） | `mgr-hc directive wait --collect` |
+| `mgr-hc directive wait --answers`（直接の仕事かその質問が残り、未完了の依頼もあるときだけ） | `mgr-hc directive wait --collect --answers` |
 | `mgr-hc wait <ref> --after <turn_before>` | `mgr-hc read <ref>` が失敗したら `chat.md` の依頼と成果物を照合し、完了とせずユーザーに報告する。同じ担当の待機は張り直さない。成功して担当がまだ作業中なら同じ `turn_before` で張り直し、それ以外は下記の送信後の回収へ |
 | `mgr-hc handoff wait` | `mgr-hc handoff status` で [転生](hc-reincarnation.md) の手順4へ |
+
+Codex の受付は、該当する行の回収を1回実行する。失敗なら原因をユーザーに伝え、解消まで受付を張り直さない。成功なら[通知の扱い](manager.md#通知とユーザー入力の分離)と下記の受付手順に従う。
 
 別のターンが始まっても生きている待機を重ねない。`already_waiting` は正常。統括役から `mgr-hc directive list` を促す定型文が届いたら、`--collect` はせず、[受付手順](#統括役との受付と回答)で依頼を確認する。上表の回収前に中断して担当の待機がなくなったら、`chat.md` の ref と `turn_before` で未回収の待機だけを張り直す。受付の再開前には [manager の手順](manager.md#統括役からの依頼) で記録を照合する。
 
@@ -166,9 +169,9 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 以下も `mgr-hc directive` を付ける。
 
 - 自分の依頼で未回答の質問が不要になったら `withdraw <質問ID> --reason <理由>` で取り下げる。依頼が `pr` なら `pr` のまま。回答と取り下げが競合したら先に成立した方を確認する。閉じた質問への回答は `closed` で拒否される。履歴を残し、閉じた理由を `chat.md` に記録する。
-- 回答後も、実行前に前提が変わったら操作を止め、`withdraw <質問ID> --answered --reason <理由>` で原文を残して取り下げる。PR のマージ後も、依頼を `accepted` に戻した後の別の承認は取り下げられる。受け取り後に manager の `update` が成功した場合など、`transition` で拒否されたら履歴と実行結果を確認する。取り下げの理由と成否を `chat.md` に残し、成否によらず古い承認では実行しない。このタブの本人の指示が回答と食い違えば本人を優先し、実行前なら同様に取り下げて必要なら聞き直す。実行後なら結果と指示との違いを知らせる。
+- 回答後も、実行前に前提が変わったら操作を止め、`withdraw <質問ID> --answered --reason <理由>` で原文を残して取り下げる。PR のマージ後も、依頼を `accepted` に戻した後の別の承認は取り下げられる。受け取り後に manager の `update` が成功した場合など、`transition` で拒否されたら履歴と実行結果を確認する。取り下げの理由と成否を `chat.md` に残し、成否によらず古い承認では実行しない。このタブの本人の指示が回答と食い違えば本人を優先し、実行前なら同様に取り下げ、まだ答えが要るなら[登録してから尋ねる](manager.md#登録してから尋ねる)。実行後なら結果と指示との違いを知らせる。
 - `pr`・`done`・`failed` への更新が `question_open` で拒否されたら、`questions` の各質問を確認する。まだ必要なら回答を待ち、不要なら `hint` に従って取り下げてから更新し直す。
-- `recheck` の `reason: answer_held` は、PR の close の再照会に連続で失敗し、`question_id` の回答を保留中という知らせ。保留が続けば転生後の後継にも1回届く。`receive` が `answer_held` で拒否された場合も同様に扱う。`keep` は使わず、`answers_waiting` にあっても保留中は受け取りも実行もせず、受付を続けて下記の PR の通知を待つ。
+- `recheck` の `reason: answer_held` は、PR の close の再照会に連続で失敗し、`question_id` の回答を保留中という知らせ。保留が続けば転生後の後継にも1回届く。`receive` が `answer_held` で拒否された場合も同様に扱う。`keep` は使わず、`answers_waiting` にあっても保留中は受け取りも実行もせず、受付を維持して下記の PR の通知を待つ。統括役から再開を促されたら、止まっている受付を[今の作業に応じて再開する](manager.md#統括役からの依頼)。
 - それ以外で `question_id` のある `recheck` は、`wait` または `wait --collect`（いずれも `--answers` を含む）で受信してから `reasons` をすべて確認する。`--wake` だけでは未受信で、受信前の `keep` は `not_delivered` で拒否される。質問がまだ必要なら `keep <質問ID>`、不要なら `withdraw`。時間の経過や状態不明だけで閉じない。回答済み・終了済みの質問は通知が止まり、`keep` できない。
   - 3つの理由は独立し、前の通知に未対応でも新しい理由を知らせる。受信までに重なった理由は1件の通知の `reasons` にまとめ、`reason` には `due`、`age`、`unknown` の順で最初に該当するものを返す。
   - `due` は同じ期限につき1回。別の理由で `keep` しても未通知の期限は残る。`age` は登録または直近の `keep` から24時間で1回。次の `keep` からまた24時間を数える。

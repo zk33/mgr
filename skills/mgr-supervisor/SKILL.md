@@ -84,9 +84,10 @@ description: hc の Claude Code または Codex で複数プロジェクトの g
 
 - status の state と since を使う。unknown・attention は何も送らず知らせ、absent で新たに作業を頼むか未完了の依頼があれば `start <id>`。handoff では後継だけが稼働中でも起動せず待ち、長引けばユーザーに知らせる。下記の例外を除き busy・in_progress は待つ。busy が長引けば `read <id>` で確認し必要なら知らせる。question は上記の手順で扱う。
 - 回答の保存は manager の受け取りや実行とは別。未受領のまま `answer_wait_minutes`（既定5分）が過ぎると、`watch` の `changes` に質問ごとに一度だけ出る（`kind: answer_waiting`、`to` は質問 ID）。監視を休んでいたら再開時に出る。`status` の `answers_waiting` と下記の送信条件を確かめる。回答を送り直したり、同じ承認を求め直したりしない。
-- `status` の各プロジェクトの `answers_held` は `answers_waiting` のうち PR の再照会待ちの質問 ID。保留中はその回答の通知と、その回答を理由にした `wake` はない。保留が解けた時点で既に通知時間を過ぎ、まだ未受領なら次の `watch` で知らせる。受付自体が止まった `lapsed` では再照会のため通常どおり `wake` を検討する。
+- PR の再照会待ちでも同じ時間で知らせる。保留中だけ `answer_waiting` に `held: true` が付き、解除時に再通知しない。現在の保留分は `status` の各プロジェクトの `answers_held`（`answers_waiting` のうち保留中の質問 ID）で確かめる。
+- 保留中は受け取りも実行も止める。受付が止まって再照会が進まない場合は、下記の条件で `wake` を使い受付の再開を促す。受付の更新が途切れても待機が生きていれば、保留を理由に送らない。
 - `wake_failed` なら再送せず、受付が再開しなかったことをユーザーに知らせ、待ち一覧に載せる。
-- `wake` の対象は `lapsed`、未受領の依頼を残して受付が止まった `in_progress`、保留中でない未受領の回答がある場合、または[未登録の停止](#登録のないまま止まったとき)の2段目で受付が止まっている場合。一時停止中・転生中でなく、manager 自身が120秒以上停止し、`wake_allowed: true` のときだけ送る。`read <id>` の1回分の結果を使い、対象の `cli` に従って読んだ turn で `wake <id> --turn N` を使う。保留中でない未受領の回答がある場合に限り、担当の端末が作業中でもよい（`busy`・`question` も対象）。両 CLI とも定型文だけを使う。回答や承認を含めず、依頼の確認と、必要な質問の登録か作業・受付の再開を促す。CLI が不明なら送らずユーザー待ちに載せる。
+- `wake` の対象は `lapsed`、未受領の依頼を残して受付が止まった `in_progress`、未受領の回答がある場合（保留分は上記の条件に従う）、または[未登録の停止](#登録のないまま止まったとき)の2段目で受付が止まっている場合。一時停止中・転生中でなく、manager 自身が120秒以上停止し、`wake_allowed: true` のときだけ送る。`read <id>` の1回分の結果を使い、対象の `cli` に従って読んだ turn で `wake <id> --turn N` を使う。未受領の回答がある場合（保留中を含む）に限り、担当の端末が作業中でもよい（`busy`・`question` も対象）。両 CLI とも定型文だけを使う。回答や承認を含めず、依頼の確認と、必要な質問の登録か作業・受付の再開を促す。CLI が不明なら送らずユーザー待ちに載せる。
   - Codex は `input: not_needed`。画面や入力欄を判定せず、wake による `codex queue` に任せる。`started`・`queued` は送信済み。`no_thread` は送れないのでユーザー待ちに載せる。
   - Claude は質問や選択画面がなく、`input` が `empty`（空）か `suggestion`（自動提案）のときだけ送る。文面から推測しない。それ以外や判別不能、送信直前の再確認で `input_draft`・`input_unknown` ならユーザー待ちに載せる。`screen_changed` なら改めて状態と画面を確認する。
 
@@ -98,4 +99,4 @@ description: hc の Claude Code または Codex で複数プロジェクトの g
 
 状況を聞かれたらユーザー待ち（プロジェクト、内容、答えるタブ、待ち始めた時刻）を先頭に、進行中と次の予定を示す。
 
-report.due、goal 達成、全対象がユーザー待ちになったときは `report` で未報告の統括役と manager の判断をまとめ、通知は `mgr-notify --type completion` を1回。話しかけられたときも返答に続けて示す。空なら送らず、manager の通知も繰り返さない。提示後にだけ `report --done`。修正希望は新しい依頼にし、今後の方針変更は別途差分を示して了承を得る。
+質問のない `done` だけでは個別に通知しない。report.due、goal 達成、全対象がユーザー待ちになったときは `report` で未報告の統括役と manager の判断をまとめ、通知は `mgr-notify --type completion` を1回。話しかけられたときも返答に続けて示す。空なら送らず、manager の通知も繰り返さない。提示後にだけ `report --done`。修正希望は新しい依頼にし、今後の方針変更は別途差分を示して了承を得る。

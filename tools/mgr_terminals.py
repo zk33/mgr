@@ -544,7 +544,8 @@ class Observation:
             self.manager = t
             self.reference = hc.ref(t) if t else None
             lease = load(receiver(space))
-            receiving = fresh(lease, self.reference) and waiter_alive(space, self.reference)
+            running = bool(self.reference and waiter_alive(space, self.reference))
+            receiving = fresh(lease, self.reference) and running
             signature = [self.reference, t["turn"], t.get("status_ms")] if t else None
             if not t or hc.status(t) not in ("idle", "done") or receiving:
                 signature = None
@@ -553,11 +554,15 @@ class Observation:
             stopped = signature is not None and age(self.data["idle_at"]) >= 120
             state = classify(t, offered, states, items, receiving and not lease.get("answers"), stopped)
             self.unasked.observe(items, t, members, offered or (receiving and lease.get("answers")), minutes)
-            answered = bool(outstanding(d for d in items if not held(d)))
+            # A live waiter owns the only PR polling slot even when its
+            # heartbeat expires. A held answer can only prompt a restart.
+            on_hold = bool(outstanding(filter(held, items)))
+            answered = bool(outstanding(d for d in items if not held(d))) or (on_hold and not running)
+            lapsed = state == "lapsed" and not (on_hold and running)
             unreceived = any(d["state"] == "sent" for d in items)
             eligible = stopped and (
                 self.unasked.remote_due() or (answered and state in ("busy", "question", "lapsed", "in_progress"))
-                or (not self.working and (state == "lapsed" or (state == "in_progress" and unreceived))))
+                or (not self.working and (lapsed or (state == "in_progress" and unreceived))))
             self.wake_failed = eligible and self.data.get("sent") == self.reference
             self.can_wake = eligible and not self.wake_failed
         except hc.ERRORS:

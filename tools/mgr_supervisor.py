@@ -187,14 +187,15 @@ def observe_all(watch, *, waiter=None, collect=False):
 def answer_alerts(inbox, *, consume):
     threshold = inbox.portfolio.policy["answer_wait_minutes"] * 60
     for item in inbox.items:
-        if directives.held(item):
-            continue
         for q in directives.outstanding([item]):
             if not q.get("waiting_notified") and age(q["answer"]["at"]) >= threshold:
                 if consume:
                     q["waiting_notified"] = stamp()
                     directives.save(item)
-                yield {"project": item["project"], "kind": "answer_waiting", "from": None, "to": q["id"]}
+                change = {"project": item["project"], "kind": "answer_waiting", "from": None, "to": q["id"]}
+                if directives.held(item):
+                    change["held"] = True
+                yield change
 
 
 def status(portfolio, inbox, samples, count, rates, trackers):

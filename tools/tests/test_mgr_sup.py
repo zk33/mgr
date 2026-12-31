@@ -2601,15 +2601,24 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.plain("t4", labels=labels, status=dict(app="codex", state="working"))
         self.project()
         put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time()-121)))
-        data = self.invoke("watch", "--collect")
-        self.assertEqual(data["projects"][0]["answers_held"], [qid])
-        self.assertFalse(data["projects"][0]["wake_allowed"])
-        self.assertFalse(any(c["kind"] == "answer_waiting" for c in data["changes"]))
+        for option, count in (("--wake", 1), ("--collect", 1), ("--collect", 0)):
+            data = self.invoke("watch", option)
+            project = data["projects"][0]
+            self.assertEqual(project["answers_waiting"], [qid])
+            self.assertEqual(project["answers_held"], [qid])
+            self.assertTrue(project["wake_allowed"])
+            alerts = [c for c in data["changes"] if c["kind"] == "answer_waiting"]
+            self.assertEqual([(c["to"], c["held"]) for c in alerts], [(qid, True)] * count)
+        self.assertEqual(self.mgr("receive", qid, me="t3", rc=1)["cause"], "answer_held")
+        self.invoke("read", "a")
+        self.invoke("wake", "a", "--turn", "1")
+        self.assertEqual(len(self.calls("hc", "send")), 1)
         offline.unlink()
         self.assertEqual(self.mgr("wait", "--collect", me="t3")["pr_state"], "closed")
         data = self.invoke("watch", "--collect")
         self.assertEqual(data["projects"][0]["answers_held"], [])
-        self.assertEqual([c["to"] for c in data["changes"] if c["kind"] == "answer_waiting"], [qid])
+        self.assertFalse(any(c["kind"] == "answer_waiting" for c in data["changes"]))
+        self.assertEqual(self.mgr("receive", qid, me="t3")["question_id"], qid)
 
     def test_reopened_before_answer(self):
         key = self.accepted()
@@ -2948,6 +2957,25 @@ class TestUnasked(unittest.TestCase):
             pr["questions"] = [dict(answer=answer)]
             self.assertIsNone(self.observe(460, items=[self.item, pr]).summary())
 
+    def test_held_wake_requires_stopped_receiver(self):
+        self.item.update(state="pr", pr_notice="unverified_close", questions=[dict(answer=dict(text="reply"))])
+        self.worker["status"]["state"] = "working"
+        def sample(second):
+            self.clock.return_value = second
+            return terms.Observation(self.space, [self.item], 1, (self.manager, False, [self.worker]))
+        with patch.object(terms, "waiter_alive", return_value=True) as alive:
+            put(terms.receiver(self.space), dict(ref="t1@1", at=portfolio.stamp(0)))
+            self.assertFalse(sample(0).can_wake)
+            self.assertFalse(sample(100).can_wake)
+            self.assertFalse(sample(221).can_wake)
+            self.worker["status"]["state"] = "done"
+            self.assertFalse(sample(222).can_wake)
+            self.worker["status"]["state"] = "working"
+            alive.return_value = False
+            self.assertTrue(sample(223).can_wake)
+            self.manager["status"]["state"] = "working"
+            self.assertFalse(sample(224).can_wake)
+
     def test_handoff_and_answers_lease(self):
         def sample(second, offered=False):
             self.clock.return_value = second
@@ -3038,6 +3066,23 @@ class TestRecheckOrder(unittest.TestCase):
         self.assertIsNone(read(live, None))
         self.assertEqual(read(live, None)["reason"], "unknown")
         self.assertIsNone(self.q["answer"])
+
+    def test_held_alert_threshold(self):
+        from types import SimpleNamespace
+        self.start()
+        self.item.update(state="pr", project="a", pr_notice="unverified_close")
+        self.inbox.items = [self.item]
+        self.inbox.portfolio = SimpleNamespace(policy=dict(answer_wait_minutes=5))
+        self.q.update(answer=dict(at=portfolio.stamp()), received_at=None)
+        self.clock.return_value = 299
+        self.assertFalse(list(sup.answer_alerts(self.inbox, consume=True)))
+        self.clock.return_value = 300
+        alert, = sup.answer_alerts(self.inbox, consume=True)
+        self.assertEqual((alert["kind"], alert["to"], alert["held"]), ("answer_waiting", self.q["id"], True))
+        self.clock.return_value = 3600
+        self.assertFalse(list(sup.answer_alerts(self.inbox, consume=True)))
+        self.item["pr_notice"] = "closed"
+        self.assertFalse(list(sup.answer_alerts(self.inbox, consume=True)))
 
     def test_receipt_alert_threshold(self):
         from types import SimpleNamespace
