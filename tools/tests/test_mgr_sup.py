@@ -1849,6 +1849,25 @@ messages.deliver(number, "reply")
         self.assertIsNone(self.mgr("show", key)["questions"][-2]["answer"])
         self.assertEqual(self.mgr(*answer, "--rev", "2")["answer"]["text"], "戻す")
 
+    def test_replace_before_escalate(self):
+        key = self.accepted()
+        args = ("ask", key, "--scene", "must_stop", "--option", "進める", "--option", "止める",
+                "--title", "確認", "--file", self.file, "--target")
+        qid = self.mgr(*args, "X")["question_id"]
+        self.invoke("watch", "--collect")
+        self.mgr(*args, "Y", "--replace", "1")
+        self.file.write_text("Xの説明")
+        before = self.mgr("show", key)
+        for ref, flags in (("1", ("--file", self.file)), (qid, ())):
+            error = self.invoke("escalate", ref, *flags, rc=1)
+            self.assertEqual((error["cause"], error["rev"]), ("question_changed", 2))
+        self.assertEqual(self.mgr("show", key), before)
+        self.assertIn(qid, [c["kind"] for c in self.invoke("watch", "--collect")["changes"]])
+        self.invoke("escalate", qid, "--rev", "2")
+        self.file.write_text("Yの説明")
+        q = self.invoke("escalate", "1", "--file", self.file, "--rev", "2")
+        self.assertEqual((q["target"], q["web_note"]), ("Y", "Yの説明"))
+
     def test_replace_by_number(self):
         key = self.accepted()
         first = self.ask(key)
@@ -1856,7 +1875,9 @@ messages.deliver(number, "reply")
         args = ("ask", key, "--scene", "spec_choice", "--title", "確認", "--file", self.file,
                 "--account", "例", "--replace", "1")
         for rev in (2, 3):
-            self.assertEqual(self.mgr(*args)["rev"], rev)
+            if rev == 3:
+                self.assertEqual(self.mgr(*args, rc=1)["cause"], "question_changed")
+            self.assertEqual(self.mgr(*args, "--rev", str(rev - 1))["rev"], rev)
             changes = self.invoke("watch", "--collect")["changes"]
             change, = [c for c in changes if c["kind"] == first["question_id"]]
             self.assertEqual(change["to"], ["supervisor", None, None, rev])
@@ -1864,6 +1885,8 @@ messages.deliver(number, "reply")
         self.assertEqual([v.get("rev", 1) for v in q["previous"]], [1, 2])
         put(self.file, dict(CHOICE, text="はい"))
         self.invoke("answer", "1", "--by", "supervisor", "--file", self.file, "--rev", "3")
+        self.assertEqual(self.correct(1, rc=1)["cause"], "question_changed")
+        self.invoke("correct", "1", "--file", self.file, "--rev", "3")
 
     def test_replace_rejected(self):
         key = self.accepted()
@@ -3297,7 +3320,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
                  "--title", "確認", "--file", self.file, "--account", "例", *flags)
         return self.mgr("show", key)["questions"][-1]
 
-    def apply_screen(self, qid, rc=0, during=None):
+    def apply_screen(self, qid, rc=0, during=None, rev=1):
         def delay(seconds):
             self.assertEqual(seconds, 3.5)
             with (self.state / "state.lock").open("a") as lock:
@@ -3319,12 +3342,25 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
             clock.sleep.side_effect = delay
             space = sup.hc.Space.current(with_title=False)
             try:
-                result = sup.manager_loop(sup.arguments(["apply", qid], True), space)
+                result = sup.manager_loop(sup.arguments(["apply", qid, "--rev", str(rev)], True), space)
             except sup.hc.Failure as error:
                 self.assertEqual(error.rc, rc, error.data)
                 return error.data
             self.assertEqual(rc, 0)
             return result
+
+    def test_replace_before_apply(self):
+        key = self.accepted()
+        qid = self.screen_question(key, self.claude)["id"]
+        self.screen_question(key, self.codex, "codex", "--replace", qid)
+        put(self.file, dict(choice="a", quote="a"))
+        self.invoke("answer", qid, "--by", "user", "--file", self.file, "--rev", "2")
+        for op in (("withdraw", qid, "--answered", "--reason", "不要"), ("receive", qid)):
+            self.assertEqual(self.mgr(*op, rc=1)["cause"], "question_changed")
+        self.mgr("receive", qid, "--rev", "2")
+        self.assertEqual(self.mgr("apply", qid, rc=1)["cause"], "question_changed")
+        self.assertFalse(self.calls("hc", "keys"))
+        self.assertEqual(self.apply_screen(qid, rev=2)["result"], "pressed")
 
     def test_prompt_quote(self):
         key = self.accepted()
@@ -3570,6 +3606,17 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         put(path, item)
         self.assertEqual(self.collect()["reason"], "age")
         self.assertEqual(self.collect()["event"], "none")
+
+    def test_replace_before_recheck(self):
+        key = self.accepted()
+        qid = self.ask(key)["question_id"]
+        self.mgr("ask", key, "--title", "確認", "--scene", "other", "--file", self.file,
+                 "--account", "例", "--due", portfolio.stamp(time.time()-60), "--replace", qid)
+        self.assertEqual(self.collect()["reason"], "due")
+        for op in (("withdraw", "1", "--reason", "不要"), ("keep", qid)):
+            self.assertEqual(self.mgr(*op, rc=1)["cause"], "question_changed")
+        self.mgr("keep", qid, "--rev", "2")
+        self.mgr("withdraw", "1", "--reason", "不要", "--rev", "2")
 
     def test_due_and_age(self):
         key = self.accepted()
@@ -4349,7 +4396,7 @@ class TestRecheckOrder(unittest.TestCase):
     def poll(self, unknown=False, consume=True):
         readings = {}
         if unknown is not None:
-            readings["question"] = {"ref": dict(identity_mismatch=True) if unknown else dict(status="blocked", turn=0)}
+            readings["question", 1] = {"ref": dict(identity_mismatch=True) if unknown else dict(status="blocked", turn=0)}
         return self.inbox.poll([self.item], None, False, True, {}, consume=consume, readings=readings)
 
     def keep(self):
@@ -4361,7 +4408,7 @@ class TestRecheckOrder(unittest.TestCase):
         live = dict(turn=0, status="blocked")
 
         def read(first, other=live):
-            readings = {"question": {"ref": first, "other": other}}
+            readings = {("question", 1): {"ref": first, "other": other}}
             return self.inbox.poll([self.item], None, False, True, {}, readings=readings)
 
         for _ in range(3):
@@ -4545,11 +4592,19 @@ class TestRecheckOrder(unittest.TestCase):
                 self.keep()
                 self.assertIsNone(self.poll(True))
 
+    def test_replace_during_prompt_read(self):
+        self.start()
+        self.q["rev"] = 2
+        finished = {"ref": dict(finished=True)}
+        for rev, expected in ((1, None), (2, "closed")):
+            result = self.inbox.poll([self.item], None, False, True, {}, readings={("question", rev): finished})
+            self.assertEqual(result and result["event"], expected)
+
     def test_end_before_collection(self):
         self.start(0)
         self.assertEqual(self.poll(consume=False)["reason"], "due")
         result = self.inbox.poll([self.item], None, False, True, {},
-                                 readings={"question": {"ref": dict(finished=True)}})
+                                 readings={("question", 1): {"ref": dict(finished=True)}})
         self.assertEqual(result["event"], "closed")
         self.assertIsNone(self.poll())
         self.assertIsNone(self.q["answer"])

@@ -66,6 +66,10 @@ def command(args):
         require(args.number and args.file)
         r = load(path(args.number))
         require(r and r.get("waiting"), "not_waiting")
+        if "question" in r:
+            _, q = find(args.number)
+            require(q["id"] == r["question"], "changed")
+            directives.check_rev(q, args.rev)
         through = r.pop("read", None)
         require(through is not None, "read_first")
         body = args.file.read_text(encoding="utf-8")

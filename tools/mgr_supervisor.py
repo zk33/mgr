@@ -32,8 +32,10 @@ def arguments(argv, manager):
     mode.add_argument("--collect", action="store_true")
     if manager:
         wait.add_argument("--answers", action="store_true")
-        commands.add_parser("apply").add_argument("id")
-        commands.add_parser("receive").add_argument("id")
+        for name in ("apply", "receive", "keep"):
+            command = commands.add_parser(name)
+            command.add_argument("id")
+            command.add_argument("--rev", type=int, default=1)
         for name in ("list", "stop"):
             commands.add_parser(name)
         commands.add_parser("show").add_argument("id")
@@ -41,6 +43,7 @@ def arguments(argv, manager):
         direct.add_argument("--task", required=True)
         direct.add_argument("--file", type=Path, required=True)
         ask = commands.add_parser("ask")
+        ask.add_argument("--rev", type=int, default=1)
         ask.add_argument("id")
         ask.add_argument("--scene", required=True)
         ask.add_argument("--title")
@@ -52,10 +55,10 @@ def arguments(argv, manager):
         ask.add_argument("--account")
         ask.add_argument("--replace")
         withdraw = commands.add_parser("withdraw")
+        withdraw.add_argument("--rev", type=int, default=1)
         withdraw.add_argument("id")
         withdraw.add_argument("--answered", action="store_true")
         withdraw.add_argument("--reason", required=True)
-        commands.add_parser("keep").add_argument("id")
         ask.add_argument("--file", type=Path, required=True)
         update = commands.add_parser("update")
         update.add_argument("id")
@@ -96,13 +99,16 @@ def arguments(argv, manager):
         approval.add_argument("--next", action="store_true")
         approval.add_argument("--file", type=Path)
         screen = commands.add_parser("web")
+        screen.add_argument("--rev", type=int, default=1)
         screen.add_argument("action", nargs="?", choices=("start", "stop", "serve", "reply"))
         screen.add_argument("number", nargs="?", type=int)
         screen.add_argument("--file", type=Path)
         correct = commands.add_parser("correct")
+        correct.add_argument("--rev", type=int, default=1)
         correct.add_argument("id")
         correct.add_argument("--file", type=Path, required=True)
         escalate = commands.add_parser("escalate")
+        escalate.add_argument("--rev", type=int, default=1)
         escalate.add_argument("id")
         escalate.add_argument("--file", type=Path)
         for name in ("read", "start", "show"):
@@ -477,6 +483,7 @@ def locked_command(args):
         # Append to the stored record without projecting policy changes onto pending questions.
         if args.id.isdecimal():
             item, q = directives.question(directives.records(), args.id, answered=True)
+            directives.check_rev(q, args.rev)
         else:
             item, q = find(directives.records(), args.id), None
         result = directives.correct(item, q, parse(args.file.read_text()))
@@ -536,6 +543,7 @@ def locked_command(args):
         return item
     if op in ("answer", "escalate"):
         item, q = directives.question(inbox.items, args.id)
+        directives.check_rev(q, args.rev)
         if op == "escalate":
             require(args.file or not (q.get("escalated") or q.get("unattended")), "already_notified")
             if args.file:
@@ -700,6 +708,7 @@ def manager_command(args, space, token, portfolio, observations):
         require((data.get("handoff") or {}).get("state") != "offered", "offered")
         item = find(items, args.id.rsplit("-Q", 1)[0])
         q = find(item["questions"], args.id)
+        directives.check_rev(q, args.rev)
         directives.check_prompt(item, q, space)
         return item, q
     if args.op == "receive" and "-C" in args.id:
@@ -708,6 +717,7 @@ def manager_command(args, space, token, portfolio, observations):
     if args.op in ("answer", "withdraw", "keep", "receive"):
         answered = args.op == "receive" or (args.op == "withdraw" and args.answered)
         item, q = directives.question(items, args.id, answered=answered)
+        directives.check_rev(q, args.rev)
         if args.op == "receive":
             return directives.receive(item, q, space.me)
         if args.op != "answer":
@@ -728,7 +738,7 @@ def manager_command(args, space, token, portfolio, observations):
             prompt = directives.capture(space, ref, targets[ref])
         return directives.ask(item, args.scene, args.file.read_text(), args.target, policy,
                               inbox.next_number, args.title, args.option, terminals=refs, due=args.due, prompt=prompt,
-                              account=args.account, replace=args.replace)
+                              account=args.account, replace=args.replace, rev=args.rev)
     if item["state"] == "pr" and args.state == "accepted" and item["kind"] != "direct":
         require(not any(d["state"] in directives.ACTIVE and d["kind"] != "direct" for d in items), "busy")
     if args.state == "pr" and text(args.pr):
@@ -939,7 +949,7 @@ def prompt_readings(space):
         for q in directives.pending(item):
             if q["scene"] != "cli_prompt":
                 continue
-            current = readings[q["id"]] = {}
+            current = readings[q["id"], q.get("rev", 1)] = {}
             for ref, start in q.get("terminals", {}).items():
                 if start.get("ended"):
                     continue
