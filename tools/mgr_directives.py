@@ -322,8 +322,23 @@ def update(item, args, inbox):
 NO_NOTE = object()
 
 
+def saved_daily(batch):
+    for path in WEB.glob("*.json"):
+        page = load(path)
+        if "daily" in page and page.get("batch") == batch:
+            return page
+    return None
+
+
 def report(items, hours, done=False, note=NO_NOTE):
     book = load(DECISIONS, dict(notes=[], reported=[], since=stamp()))
+    # The page can survive a stop before the decisions book is updated.
+    # Reconcile before exposing any material for the next report.
+    saved = saved_daily(book["batch"]) if book.get("shown") and book.get("batch") else None
+    if saved:
+        require(saved["decisions"] == book["shown"], "report_changed")
+        book["reported"].extend(saved["decisions"])
+        book.update(since=saved["daily"]["at"], shown=[])
     if note is not NO_NOTE:
         values = fields(note, (*FIELDS, "project"))
         book["notes"].append(decision(values, values["project"], "supervisor"))
@@ -338,7 +353,7 @@ def report(items, hours, done=False, note=NO_NOTE):
         book["reported"].extend(row["id"] for row in rows if row["id"] in book.get("shown", []))
         book.update(since=stamp(), shown=[])
         rows = [row for row in rows if row["id"] not in book["reported"]]
-    if done or note is not NO_NOTE or not DECISIONS.exists():
+    if saved or done or note is not NO_NOTE or not DECISIONS.exists():
         write(DECISIONS, book)
     return dict(decisions=rows, pending=len(rows), due=bool(rows and age(book["since"]) >= hours * 3600))
 
@@ -346,7 +361,12 @@ def report(items, hours, done=False, note=NO_NOTE):
 def show_report(items, hours):
     summary = report(items, hours)
     book = load(DECISIONS)
-    book["shown"] = [d["id"] for d in summary["decisions"]]
+    shown = [d["id"] for d in summary["decisions"]]
+    if shown:
+        if shown != book.get("shown") or "batch" not in book:
+            book["batch"] = book.get("batch", 0) + 1
+        summary["batch"] = book["batch"]
+    book["shown"] = shown
     write(DECISIONS, book)
     return summary
 

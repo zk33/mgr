@@ -105,9 +105,11 @@ def arguments(argv, manager):
         assign.add_argument("--condition", required=True)
         assign.add_argument("--file", type=Path, required=True)
         commands.add_parser("note").add_argument("--file", type=Path, required=True)
-        report = commands.add_parser("report").add_mutually_exclusive_group()
-        report.add_argument("--done", action="store_true")
-        report.add_argument("--daily")
+        report = commands.add_parser("report")
+        delivery = report.add_mutually_exclusive_group()
+        delivery.add_argument("--done", action="store_true")
+        delivery.add_argument("--daily", type=int)
+        report.add_argument("--file", type=Path)
     answer = commands.add_parser("answer")
     answer.add_argument("id")
     answer.add_argument("--file", type=Path, required=True)
@@ -520,8 +522,9 @@ def locked_command(args):
         hours = portfolio.policy["report_hours"]
         if op == "note":
             return directives.report(inbox.items, hours, note=parse(args.file.read_text()))
+        require((args.daily is not None) == (args.file is not None))
         if args.daily is not None:
-            return web.messages.publish(inbox, hours, args.daily)
+            return web.messages.publish(inbox, hours, args.daily, args.file.read_text(encoding="utf-8"))
         if args.done:
             return directives.report(inbox.items, hours, done=True)
         return directives.show_report(inbox.items, hours)

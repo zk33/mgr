@@ -21,28 +21,24 @@ def records():
         yield load(file)
 
 
-def publish(inbox, hours, body):
+def publish(inbox, hours, batch, body):
     require(text(body) and len(body) <= 1000)
-    summary = directives.report(inbox.items, hours)
-    if not summary["pending"]:
-        return summary
-    shown = load(directives.DECISIONS).get("shown", [])
-    require(shown, "report_first")
-    # Saving the page and marking decisions are two atomic writes. Recover
-    # after an interruption between them without publishing the same page twice.
-    published = {uid: r["number"] for r in records() for uid in r.get("decisions", [])}
-    remaining = [uid for uid in shown if uid not in published]
-    if remaining:
+    book = load(directives.DECISIONS, {})
+    require(book.get("batch") == batch, "report_first")
+    saved = directives.saved_daily(batch)
+    if saved:
+        require(saved["daily"]["body"] == body, "already_published")
+        number = saved["number"]
+    else:
+        require(book.get("shown"), "report_first")
         number = inbox.next_number
         at = stamp()
         day = datetime.fromisoformat(at).astimezone(timezone(timedelta(hours=9)))
         daily = dict(number=number, title=day.strftime("%Y年%m月%d日の日報"), body=body, at=at, scene="daily")
         require(not path(number).exists(), "number_in_use")
-        write(path(number), dict(number=number, project=None, daily=daily, decisions=remaining,
-                                 messages=[], receipts={}))
-    else:
-        number = published[shown[-1]]
-    return dict(directives.report(inbox.items, hours, done=True), number=number)
+        write(path(number), dict(number=number, project=None, daily=daily, batch=batch,
+                                 decisions=book["shown"], messages=[], receipts={}))
+    return dict(directives.report(inbox.items, hours), number=number, created=not saved)
 
 
 def waiting():

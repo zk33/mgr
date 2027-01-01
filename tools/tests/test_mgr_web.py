@@ -278,32 +278,77 @@ class TestDaily(unittest.TestCase):
         self.note = dict(project="example", what="判断", why="理由", impact="影響", revert="戻し方")
 
     def test_publish(self):
-        self.assertFalse(messages.publish(self.inbox, 24, self.body)["pending"])
+        self.assertNotIn("batch", sup.directives.show_report([], 24))
+        with self.assertRaises(sup.hc.Failure):
+            messages.publish(self.inbox, 24, 1, self.body)
         self.assertFalse(list(messages.records()))
         sup.directives.report([], 24, note=self.note)
         with self.assertRaises(sup.hc.Failure):
-            messages.publish(self.inbox, 24, self.body)
-        sup.directives.show_report([], 24)
+            messages.publish(self.inbox, 24, 1, self.body)
+        batch = sup.directives.show_report([], 24)["batch"]
         sup.directives.report([], 24, note=self.note)
         for body in (" ", "あ"*1001):
             with self.assertRaises(sup.hc.Failure):
-                messages.publish(self.inbox, 24, body)
+                messages.publish(self.inbox, 24, batch, body)
         with patch.object(messages, "write", side_effect=OSError), self.assertRaises(OSError):
-            messages.publish(self.inbox, 24, self.body)
+            messages.publish(self.inbox, 24, batch, self.body)
         self.assertEqual(sup.directives.report([], 24)["pending"], 2)
         with patch.object(sup.directives, "write", side_effect=OSError), self.assertRaises(OSError):
-            messages.publish(self.inbox, 24, self.body)
+            messages.publish(self.inbox, 24, batch, self.body)
         inbox = sup.directives.Inbox(None)
         self.assertEqual(inbox.next_number, 2)
-        result = messages.publish(inbox, 24, self.body)
+        result = messages.publish(inbox, 24, batch, self.body)
         self.assertEqual((result["number"], result["pending"]), (1, 1))
         self.assertEqual(len(list(messages.records())), 1)
         self.assertEqual(result["decisions"][0]["id"], "note/1")
 
+    def test_reread_after_interrupted_publish(self):
+        sup.directives.report([], 24, note=dict(self.note, what="A"))
+        first = sup.directives.show_report([], 24)["batch"]
+        with patch.object(sup.directives, "write", side_effect=OSError), self.assertRaises(OSError):
+            messages.publish(self.inbox, 24, first, "A")
+        with self.assertRaises(sup.hc.Failure):
+            messages.publish(self.inbox, 24, first, "別の文")
+        # A manager can add B before any supervisor command runs recovery.
+        inbox = sup.directives.Inbox(None)
+        inbox.items.append(dict(id="entry", decisions=[dict(self.note, what="B")]))
+        summary = sup.directives.show_report(inbox.items, 24)
+        self.assertEqual([d["what"] for d in summary["decisions"]], ["B"])
+        self.assertNotEqual(first, summary["batch"])
+        with self.assertRaises(sup.hc.Failure):
+            messages.publish(inbox, 24, first, "A")
+        self.assertEqual(sup.directives.report(inbox.items, 24)["pending"], 1)
+        self.assertTrue(messages.publish(inbox, 24, summary["batch"], "B")["created"])
+        self.assertFalse(sup.directives.report(inbox.items, 24)["pending"])
+        self.assertCountEqual([(r["daily"]["body"], r["decisions"]) for r in messages.records()],
+                              [("A", ["note/0"]), ("B", ["entry/0"])])
+
+    def test_daily_file_and_stale_batch(self):
+        def report(*args):
+            portfolio = SimpleNamespace(policy={"report_hours": 24})
+            with patch.object(web.terminals, "authorize"), patch.object(sup, "Portfolio", return_value=portfolio):
+                return sup.locked_command(sup.arguments(["report", *args], False))
+
+        sup.directives.report([], 24, note=self.note)
+        batch = str(report()["batch"])
+        source = messages.FILES.parent / "body"
+        source.write_text("記号 `code` $(text)\n本文", encoding="utf-8")
+        with self.assertRaises(sup.hc.Failure):
+            report("--daily", batch)
+        sup.directives.report([], 24, note=self.note)
+        current = str(report()["batch"])
+        with self.assertRaises(sup.hc.Failure):
+            report("--daily", batch, "--file", str(source))
+        self.assertEqual(report()["pending"], 2)
+        self.assertFalse(list(messages.records()))
+        result = report("--daily", current, "--file", str(source))
+        self.assertEqual(result["pending"], 0)
+        self.assertEqual(messages.load(messages.path(1))["daily"]["body"], source.read_text(encoding="utf-8"))
+
     def test_check_and_reply(self):
         sup.directives.report([], 24, note=self.note)
-        sup.directives.show_report([], 24)
-        messages.publish(self.inbox, 24, self.body)
+        batch = sup.directives.show_report([], 24)["batch"]
+        messages.publish(self.inbox, 24, batch, self.body)
         def page():
             rows = web.listing(self.inbox, "1")
             return web.render(rows, "1", False)[1]
