@@ -275,16 +275,30 @@ class TestMessages(unittest.TestCase):
         messages.command(SimpleNamespace(action=None, number=None, file=None))
         reply = messages.FILES / "reply"
         reply.write_text("返事")
-        messages.command(SimpleNamespace(action="reply", number=1, file=reply))
+        messages.command(SimpleNamespace(action="reply", number=1, rev=1, file=reply))
         self.assertFalse(messages.waiting())
         self.assertEqual(messages.load(messages.path(1))["unread"], 2)
         self.assertIsNone(self.q["answer"])
+
+    def test_replace_before_reply(self):
+        messages.submit(1, dict(action="comment", text="質問", id="comment", revision=self.data["revision"]))
+        messages.command(sup.arguments(["web"], False))
+        self.q.update(rev=2)
+        reply = messages.FILES / "reply"
+        reply.write_text("返事")
+        args = ["web", "reply", "1", "--file", str(reply)]
+        with self.assertRaises(sup.hc.Failure) as error:
+            messages.command(sup.arguments(args, False))
+        self.assertEqual(error.exception.data["cause"], "question_changed")
+        self.assertEqual(messages.waiting(), [1])
+        messages.command(sup.arguments([*args, "--rev", "2"], False))
+        self.assertFalse(messages.waiting())
 
     def test_followup_during_reply(self):
         self.q["scene"] = "other"
         revision = messages.revision(self.d, self.q)
         read = SimpleNamespace(action=None, number=None, file=None)
-        reply = SimpleNamespace(action="reply", number=1, file=messages.FILES / "reply")
+        reply = SimpleNamespace(action="reply", number=1, rev=1, file=messages.FILES / "reply")
         reply.file.write_text("返事")
         messages.submit(1, dict(action="comment", text="最初", id="start", revision=revision))
         for attached in (False, True):
@@ -497,7 +511,7 @@ class TestDaily(unittest.TestCase):
         self.assertEqual(len(entry["messages"]), 1)
         reply = messages.FILES / "reply"
         reply.write_text("返事の文")
-        messages.command(SimpleNamespace(action="reply", number=1, file=reply))
+        messages.command(SimpleNamespace(action="reply", number=1, rev=1, file=reply))
         self.assertIn("返事の文", page())
         messages.submit(1, dict(action="reopen", revision=rev, id="again", base="check"))
         messages.submit(1, data)

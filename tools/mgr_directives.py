@@ -92,8 +92,14 @@ def assign(project, body, condition, goal_hash, supervisor, manager, *, task=Non
     return item
 
 
+def check_rev(q, rev):
+    current = q.get("rev", 1)
+    if rev != current:
+        raise hc.Failure("rejected", 1, cause="question_changed", rev=current)
+
+
 def ask(item, scene, body, target, policy, number, title, options, *, merge=False, github_only=False,
-        terminals=None, due=None, prompt=None, account=None, replace=None):
+        terminals=None, due=None, prompt=None, account=None, replace=None, rev=1):
     check_corrections(item)
     require(merge or scene != "merge_approval", "use_pr")
     questions = item["questions"]
@@ -103,6 +109,7 @@ def ask(item, scene, body, target, policy, number, title, options, *, merge=Fals
         old = questions[index]
         require(not old.get("closed"), "closed")
         require(not old["answer"], "answered")
+        check_rev(old, rev)
         require(item["state"] == "question", "transition")
     required = ("scene", "body", "target") if scene == "must_stop" or merge else ("scene", "body")
     fields(dict(scene=scene, body=body, target=target), required)
@@ -304,8 +311,6 @@ def check_quote(quote, number, choice, *, strict=False):
 
 
 def answer(item, q, args, policy, manager=None, *, web=None):
-    if web is None and args.rev != q.get("rev", 1):
-        raise hc.Failure("rejected", 1, cause="question_changed", rev=q.get("rev", 1))
     by = "user" if manager else args.by
     require(by == "user" or item.get("kind") != "direct", "not_allowed")
     require(not q.get("github_only"), "github_only")
@@ -825,8 +830,9 @@ def observe_questions(item, states, readings):
             else:
                 unknown = False
                 q.pop("pr_failed", None)
-        if q["scene"] == "cli_prompt" and q["id"] in readings:
-            complete, unknown = prompt_state(q, readings[q["id"]])
+        key = (q["id"], q.get("rev", 1))
+        if q["scene"] == "cli_prompt" and key in readings:
+            complete, unknown = prompt_state(q, readings[key])
             if complete:
                 close(item, q, "cli_prompt")
                 q["notify_closed"] = True
