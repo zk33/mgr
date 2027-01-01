@@ -16,7 +16,7 @@ import mgr_llm as llm
 import mgr_wake as wake
 from mgr_usage import context_percent
 from mgr_portfolio import STATE, age, digest, git, load, parse, require, stamp, state_lock, write
-from mgr_directives import ACTIVE, OPEN, held, outstanding, pending
+from mgr_directives import ACTIVE, OPEN, corrections_waiting, held, outstanding, pending
 
 CURRENT = STATE / "current.json"
 HANDOFF = STATE / "handoff.json"
@@ -565,7 +565,7 @@ class Unasked:
     def observe(self, items, manager, members, excluded, minutes):
         self.stage = 0
         active = next((d for d in items if d["state"] in ("received", "accepted")), None)
-        if not active or any(pending(d) for d in items if d["state"] in OPEN) or outstanding(items):
+        if not active or corrections_waiting(items) or any(pending(d) for d in items if d["state"] in OPEN) or outstanding(items):
             if self.data:
                 self.path.unlink(missing_ok=True)
                 self.data = {}
@@ -863,7 +863,8 @@ class Observation:
             # A live waiter owns the only PR polling slot even when its
             # heartbeat expires. A held answer can only prompt a restart.
             on_hold = bool(outstanding(filter(held, items)))
-            answered = bool(outstanding(d for d in items if not held(d))) or (on_hold and not running)
+            answered = (bool(corrections_waiting(items)) or bool(outstanding(d for d in items if not held(d)))
+                        or (on_hold and not running))
             lapsed = state == "lapsed" and not (on_hold and running)
             unreceived = any(d["state"] == "sent" for d in items)
             eligible = stopped and (
