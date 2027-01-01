@@ -136,12 +136,53 @@ class TestMessages(unittest.TestCase):
         self.assertEqual(len(list(messages.alerts(consume=True))), 1)
         self.assertFalse(list(messages.alerts(consume=True)))
         self.assertEqual(messages.waiting(), [1])
+        messages.command(SimpleNamespace(action=None, number=None, file=None))
         reply = messages.FILES / "reply"
         reply.write_text("返事")
         messages.command(SimpleNamespace(action="reply", number=1, file=reply))
         self.assertFalse(messages.waiting())
         self.assertEqual(messages.load(messages.path(1))["unread"], 2)
         self.assertIsNone(self.q["answer"])
+
+    def test_followup_during_reply(self):
+        self.q["scene"] = "other"
+        revision = messages.revision(self.d, self.q)
+        read = SimpleNamespace(action=None, number=None, file=None)
+        reply = SimpleNamespace(action="reply", number=1, file=messages.FILES / "reply")
+        reply.file.write_text("返事")
+        messages.submit(1, dict(action="comment", text="最初", id="start", revision=revision))
+        for attached in (False, True):
+            messages.command(read)
+            list(messages.alerts(consume=True))
+            if attached:
+                messages.submit(1, dict(self.data, revision=revision, comment="添付", comment_id="attached"))
+                messages.deliver(1, "first")
+            else:
+                messages.submit(1, dict(action="comment", text="追伸", id="extra", revision=revision))
+            messages.command(reply)
+            self.assertEqual(messages.waiting(), [1])
+            self.assertEqual(len(list(messages.alerts(consume=True))), 1)
+            self.assertFalse(list(messages.alerts(consume=True)))
+            thread, = messages.command(read)
+            self.assertEqual(thread["messages"][-1]["through"], len(thread["messages"]) - 2)
+        messages.command(reply)
+        self.assertFalse(messages.waiting())
+
+    def test_comment_retry_with_answer(self):
+        self.q["scene"] = "other"
+        revision = messages.revision(self.d, self.q)
+        comment = dict(action="comment", id="note", text="補足", revision=revision)
+        answer = dict(self.data, revision=revision, comment="補足", comment_id="note")
+        messages.submit(1, comment)
+        with self.assertRaises(sup.hc.Failure):
+            messages.submit(1, answer)
+        answer["comment_id"] = comment["id"] = "next"
+        messages.submit(1, answer)
+        with self.assertRaises(sup.hc.Failure):
+            messages.submit(1, comment)
+        messages.deliver(1, answer["id"])
+        messages.submit(1, comment)
+        self.assertEqual(len(messages.load(messages.path(1))["messages"]), 2)
 
     def test_unsupported(self):
         for change in (dict(github_only=True), dict(title=""), dict(scene="cli_prompt")):

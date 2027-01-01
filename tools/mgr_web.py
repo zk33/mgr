@@ -332,6 +332,7 @@ def controls(q):
     pending = r.get("pending")
     restored = r.get("restored", {})
     state = dict(revision=q["revision"], pending=pending, restored=restored, unread=r.get("unread"),
+                 delivered=(q.get("answer") or {}).get("web_id"),
                  receipts=list(r.get("receipts", {})), fixed=q["scene"] in FIXED,
                  merge=q["scene"] == "merge_approval")
     html = f'<section id="send" data-state="{escape(json.dumps(state))}">'

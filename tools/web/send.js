@@ -27,66 +27,94 @@ function setup(section) {
   const prefix = "web:" + location.pathname + ":";
   const id = () => Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
   const storageError = "この端末に保存できません。";
-  let draft, key;
-  try {
-    // Keep competing tabs' unsent submissions separate.
-    const keys = Object.keys(localStorage).filter(k => k.startsWith(prefix));
-    const drafts = keys.map(k => JSON.parse(localStorage.getItem(k))).filter(Boolean);
-    for (const entry of drafts) {
-      if (!state.receipts.includes(entry.id)) continue;
-      const old = prefix + entry.id;
-      if (entry.action === "comment" && (entry.choice || entry.words || entry.base)) {
-        // Acknowledging a comment must never consume a separate answer draft.
-        Object.assign(entry, { id: id(), talk: "", action: undefined });
-        localStorage.setItem(prefix + entry.id, JSON.stringify(entry));
-      }
-      localStorage.removeItem(old);
-    }
-    const unsent = drafts.filter(entry => !state.receipts.includes(entry.id)).sort((a, b) => b.at - a.at);
-    draft = unsent[0] || {};
-    key = prefix + (draft.id || id());
-    for (const entry of unsent.slice(1)) showDraft(entry);
-  } catch {
-    warn(storageError);
-    return;
-  }
+  const drafts = {};
+  const restored = state.restored;
+  const receipt = key => state.receipts.includes(key);
 
   function showDraft(entry) {
     const content = [entry.choice, entry.words, entry.talk].filter(Boolean).join("\n");
     if (content) byId("draft").textContent += "未送信\n" + content + "\n";
   }
 
-  const restored = state.restored;
-  if (restored.id && draft.base !== restored.id) {
-    const previous = { choice: restored.choice, words: restored.choice ? restored.text : "",
-      talk: restored.choice ? restored.comment : restored.text, revision: restored.revision };
-    if (draft.words || draft.choice || draft.talk) showDraft(previous);
-    else draft = previous;
+  function store(entry) {
+    localStorage.setItem(prefix + entry.id, JSON.stringify(entry));
+    return entry;
   }
-  if (answer && draft.revision === state.revision) {
-    for (const input of choices) input.checked = input.value === draft.choice;
-  }
-  if (words) words.value = draft.words || "";
-  else if (draft.words || draft.choice || (!answer && draft.action === "answer")) {
-    showDraft(draft);
-    key = prefix + id();
-    draft = {};
-  }
-  talk.value = draft.talk || "";
-  if (draft.revision && draft.revision !== state.revision) warn("内容が変わりました。もう一度確認してください。");
 
-  function save(action) {
-    const next = { choice: selected(), words: words?.value || "", talk: talk.value,
-      revision: state.revision, action, at: Date.now(), base: restored.id };
+  // A receipt for a pending answer only acknowledges the hold. Keep both
+  // parts locally until the directive itself records that submission.
+  function remember(data, entries) {
+    const parts = [];
+    if (data.choice) parts.push({ kind: "answer", words: data.text, choice: data.choice });
+    const comment = data.choice ? data.comment : data.text;
+    if (comment) parts.push({ kind: "comment", talk: comment, token: data.comment_id });
+    for (const part of parts) {
+      if (entries.some(e => e.kind === part.kind &&
+        (e.sent === data.id || (part.token && e.token === part.token)))) continue;
+      entries.push(store({ ...part, id: id(), revision: data.revision, at: Date.now(),
+        sent: data.id, via: "answer" }));
+    }
+  }
+
+  function entries() {
+    return Object.keys(localStorage).filter(k => k.startsWith(prefix))
+      .map(k => JSON.parse(localStorage.getItem(k))).filter(Boolean);
+  }
+
+  try {
+    const all = entries();
+    const marker = "restored:" + location.pathname;
+    if (restored.id && localStorage.getItem(marker) !== restored.id) {
+      remember(restored, all);
+      localStorage.setItem(marker, restored.id);
+    }
+    for (const entry of all.sort((a, b) => b.at - a.at)) {
+      if (entry.token && receipt(entry.token)) {
+        localStorage.removeItem(prefix + entry.id);
+        continue;
+      }
+      if (entry.sent && receipt(entry.sent)) {
+        if (entry.via === "comment" || entry.sent === state.delivered) {
+          localStorage.removeItem(prefix + entry.id);
+          continue;
+        }
+        if (entry.sent === state.pending?.id) continue;
+        // An undo or a failed recheck needs a fresh submission number.
+        delete entry.sent;
+        delete entry.via;
+        store(entry);
+      }
+      if (drafts[entry.kind] || (entry.kind === "answer" && !words)) showDraft(entry);
+      else drafts[entry.kind] = entry;
+    }
+  } catch {
+    warn(storageError);
+    return;
+  }
+
+  if (drafts.answer?.revision === state.revision) {
+    for (const input of choices) input.checked = input.value === drafts.answer.choice;
+  }
+  if (words) words.value = drafts.answer?.words || "";
+  talk.value = drafts.comment?.talk || "";
+  if (Object.values(drafts).some(d => d.revision !== state.revision)) warn("内容が変わりました。もう一度確認してください。");
+
+  function save(kind, sent, via, attached) {
+    const previous = drafts[kind];
+    const fields = kind === "answer" ? { choice: selected(), words: words.value } : { talk: talk.value };
+    const entry = { ...fields, kind, revision: state.revision, at: Date.now(), sent, via, attached };
+    if (kind === "comment") {
+      entry.token = previous?.talk === talk.value && previous.token ? previous.token : id();
+    }
     try {
-      const stored = JSON.parse(localStorage.getItem(key));
-      const competing = draft.id && (!stored || stored.at !== draft.at);
-      const previous = key;
-      if (competing || (draft.action && action !== draft.action)) key = prefix + id();
-      next.id = key.slice(prefix.length);
-      localStorage.setItem(key, JSON.stringify(next));
-      if (!competing && previous !== key) localStorage.removeItem(previous);
-      draft = next;
+      // A different tab may have continued editing the same draft.
+      const unchanged = previous && localStorage.getItem(prefix + previous.id) === JSON.stringify(previous);
+      // After a lost response the previous answer may still be pending on
+      // the server. Editing another version must not overwrite that copy.
+      const inFlight = previous?.via === "answer" && previous.sent !== sent &&
+        !(entry.token && entry.token === previous.token);
+      entry.id = unchanged && !inFlight ? previous.id : id();
+      drafts[kind] = store(entry);
       return true;
     } catch {
       warn(storageError);
@@ -102,7 +130,7 @@ function setup(section) {
     }
   }
   for (const field of [...choices, words, talk].filter(Boolean)) {
-    field.addEventListener("input", () => { update(); save(); });
+    field.addEventListener("input", () => { update(); save(field === talk ? "comment" : "answer"); });
   }
   update();
 
@@ -123,14 +151,37 @@ function setup(section) {
       if (choice === "other" && !words.value.trim()) return warn("答えを書いてください。");
     }
     if (action === "comment" && !talk.value.trim()) return warn("コメントを書いてください。");
-    if (action !== "undo" && !save(action)) return;
-    const payload = { action, id: draft.id, revision: state.revision };
-    if (action === "undo") payload.id = state.pending.id;
+    const payload = { action, revision: state.revision };
+    if (action === "undo") {
+      try {
+        remember(state.pending, entries());
+      } catch {
+        // A full device must not prevent revoking an approval.
+        warn(storageError);
+      }
+      payload.id = state.pending.id;
+    }
     if (action === "comment") payload.text = talk.value;
     if (action === "answer") {
       payload.choice = choice;
       payload.text = words ? words.value : talk.value;
       if (words && !state.fixed && talk.value.trim()) payload.comment = talk.value;
+    }
+    if (action !== "undo") {
+      const parts = [];
+      if (action === "answer" && words) parts.push("answer");
+      if (action === "comment" || !words || payload.comment) parts.push("comment");
+      if (parts.includes("comment") && !drafts.comment?.token && !save("comment")) return;
+      const previous = drafts[parts[0]];
+      // Retry the exact request even when an unrelated field has changed.
+      const same = previous?.via === action && previous.revision === state.revision &&
+        parts.every(kind => drafts[kind]?.sent === previous.sent) &&
+        !(action === "answer" && words && !payload.comment && previous.attached);
+      payload.id = action === "comment" ? drafts.comment.token : same ? previous.sent : id();
+      if (payload.comment) payload.comment_id = drafts.comment.token;
+      for (const kind of parts) {
+        if (!save(kind, payload.id, action, Boolean(payload.comment))) return;
+      }
     }
     const fields = [...document.querySelectorAll("#item input, #send textarea, #send button")];
     for (const field of fields) field.disabled = true;

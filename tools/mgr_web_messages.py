@@ -38,14 +38,21 @@ def command(args):
         require(args.number and args.file)
         r = load(path(args.number))
         require(r and r.get("waiting"), "not_waiting")
+        through = r.pop("read", None)
+        require(through is not None, "read_first")
         body = args.file.read_text(encoding="utf-8")
         require(text(body))
-        r["messages"].append(dict(by="supervisor", text=body, at=stamp()))
-        r.update(waiting=False, unread=len(r["messages"]))
+        waiting = len(r["messages"]) > through
+        r["messages"].append(dict(by="supervisor", text=body, at=stamp(), through=through))
+        r.update(waiting=waiting, unread=len(r["messages"]))
         write(path(args.number), r)
         return dict(number=args.number)
     require(args.number is None and args.file is None)
     threads = {r["question"]: r for r in records() if r.get("waiting")}
+    for r in threads.values():
+        if r.get("read") != len(r["messages"]):
+            r["read"] = len(r["messages"])
+            write(path(r["number"]), r)
     return [dict(project=d["project"], question=q, messages=threads[q["id"]]["messages"])
             for d in directives.records() for q in d["questions"] if q["id"] in threads]
 
@@ -99,6 +106,10 @@ def answer_data(d, q, data):
     return dict(id=data["id"], choice=choice, text=quote, quote=quote)
 
 
+def valid_id(key):
+    return isinstance(key, str) and re.fullmatch("[a-zA-Z0-9-]{1,80}", key)
+
+
 def submit(number, data):
     action = data["action"]
     d, q = find(number)
@@ -112,7 +123,7 @@ def submit(number, data):
             write(file, r)
         return
     key = data["id"]
-    require(isinstance(key, str) and re.fullmatch("[a-zA-Z0-9-]{1,80}", key))
+    require(valid_id(key))
     pending = r.get("pending")
     if action == "undo":
         if r.get("undone") == key:
@@ -129,11 +140,16 @@ def submit(number, data):
     if action == "comment":
         require(available(d, q) or file.exists() or (q["answer"] or {}).get("by") == "user", "closed")
         require(text(data["text"]))
+        require(not pending or pending.get("comment_id") != key, "busy")
         r["messages"].append(dict(by="user", text=data["text"], at=stamp()))
         r.update(waiting=True, notified=False)
     else:
         require(action == "answer" and not pending, "busy")
-        require(set(data) - {"comment"} == {"action", "id", "revision", "choice", "text"})
+        if "comment_id" in data:
+            token = data["comment_id"]
+            require("comment" in data and valid_id(token) and token != key)
+            require(token not in r["receipts"], "busy")
+        require(set(data) - {"comment", "comment_id"} == {"action", "id", "revision", "choice", "text"})
         answer_data(d, q, data)
         r.pop("restored", None)
         r.pop("failure", None)
@@ -176,6 +192,10 @@ def deliver(number, key):
                     args = SimpleNamespace(by="user", pr_checks=checks)
                     directives.answer(d, q, args, None, web=values)
                 if data.get("comment"):
+                    if "comment_id" in data:
+                        comment = dict(action="comment", id=data["comment_id"], text=data["comment"],
+                                       revision=data["revision"])
+                        r["receipts"][comment["id"]] = digest(json.dumps(comment, sort_keys=True))
                     r["messages"].append(dict(by="user", text=data["comment"], at=stamp()))
                     r.update(waiting=True, notified=False)
             except hc.Failure as exc:
