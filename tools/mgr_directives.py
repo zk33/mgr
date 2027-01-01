@@ -429,7 +429,7 @@ def update(item, args, inbox):
         ids = [q["id"] for q in outstanding([item])]
         if ids:
             hint = ("回答は保留中です。受付を維持し、PR の再照会結果を待ってください。"
-                    if held(item) else "mgr-hc directive receive <質問ID>")
+                    if held(item) else "mgr-hc directive receive <質問ID> --rev <show で照合した質問の rev（なければ1）>")
             raise hc.Failure("rejected", 1, cause="answers_waiting", question_ids=ids, hint=hint)
     required = {"accepted": ("task",), "declined": ("note",), "pr": ("pr", "sha", "decisions", "title"),
                 "done": ("note", "decisions"), "failed": ("note", "decisions")}[state]

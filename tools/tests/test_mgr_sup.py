@@ -4614,7 +4614,7 @@ class TestRecheckOrder(unittest.TestCase):
                     self.assertIn("保留中", data["hint"])
                     self.assertNotIn("receive", data["hint"])
                 else:
-                    self.assertEqual(data["hint"], "mgr-hc directive receive <質問ID>")
+                    self.assertEqual(data["hint"], "mgr-hc directive receive <質問ID> --rev <show で照合した質問の rev（なければ1）>")
 
     def test_held_alert_threshold(self):
         from types import SimpleNamespace
