@@ -129,6 +129,8 @@ class Sandbox(unittest.TestCase):
         self.repo("project")
         self.guards = {}
         self.state = self.home / "state/mgr/supervisor"
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "web.stopped").touch()
         self.plain("t1")
         self.plain("t2")
         self.file = self.home / "body"
@@ -1280,6 +1282,11 @@ class TestDirectives(Sandbox):
                          ["14　a　手順", "確認してください。", "続き", "a　進める", "b　戻す",
                           "target　対象", "due　" + due, "答え方　14 a"])
         self.assertIn("13 済んだ", self.invoke("inbox", "13"))
+        self.file.write_text("補足")
+        annotated = self.invoke("escalate", "14", "--file", self.file)
+        self.assertEqual(annotated["web_note"], "補足")
+        self.assertEqual(annotated["target"], "対象")
+        self.assertEqual(annotated["options"], {"a": "進める", "b": "戻す"})
         for data in (dict(text="はい"), dict(choice="c"), dict(choice="other")):
             put(self.file, dict(data, quote="はい"))
             self.assertEqual(self.answer("14", "user", rc=1)["cause"], "invalid")

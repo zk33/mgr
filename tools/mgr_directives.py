@@ -553,14 +553,14 @@ def observe_questions(item, states, readings):
 
 
 class Inbox:
-    def __init__(self, portfolio):
+    def __init__(self, portfolio, *, read_only=False):
         self.portfolio = portfolio
         self.items = list(records())
         self.goals = {}
         self.next_number = 1 + max((q.get("number", 0) for d in self.items for q in d["questions"]), default=0)
         legacy = []
         for d in self.items:
-            if d["state"] == "sent":
+            if not read_only and d["state"] == "sent":
                 if age(d["history"][-1]["at"]) >= portfolio.policy["expire_minutes"] * 60:
                     move(d, "expired")
                     save(d)
@@ -584,7 +584,12 @@ class Inbox:
         for d, q in sorted(legacy, key=lambda pair: pair[1]["at"]):
             q["number"] = self.next_number
             self.next_number += 1
-            save(d)
+            if not read_only:
+                save(d)
+
+    def user_questions(self):
+        return sorted((q["number"], d["project"], q) for d in self.items if d["state"] in OPEN
+                      for q in pending(d) if q["answerer"] == "user")
 
     def goal(self, key):
         if key not in self.goals:
