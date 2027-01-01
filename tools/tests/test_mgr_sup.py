@@ -247,6 +247,101 @@ class Sandbox(unittest.TestCase):
 
 
 class TestPortfolio(Sandbox):
+    def reject_learned(self, cause, *args):
+        def state():
+            approvals = self.state / "approvals.json"
+            return (self.git(self.control, "rev-parse", "HEAD", "origin/main"),
+                    self.git(self.control, "ls-files", "--stage"),
+                    approvals.read_bytes() if approvals.exists() else None)
+
+        before = state()
+        self.assertEqual(self.invoke("save", "--learned", *args, rc=1)["cause"], cause)
+        self.assertEqual(state(), before)
+
+    def test_learned_save(self):
+        self.setup_home()
+        parent = self.save()["approved"]
+        learned = self.control / "learned.md"
+        learned.write_text("lesson\n")
+        self.assertEqual(self.invoke("policy")["learned"], "")
+        result = self.invoke("save", "--learned")
+        self.assertTrue(result["pushed"])
+        sha = result["approved"]
+        for ref in ("HEAD", "origin/main"):
+            self.assertEqual(self.git(self.control, "rev-parse", ref), sha)
+        self.assertEqual(self.git(self.control, "rev-parse", "HEAD^"), parent)
+        self.assertEqual(self.git(self.control, "diff", "--name-only", parent, sha), "learned.md")
+        approved = read(self.state / "approvals.json")["home"]
+        self.assertEqual(approved["sha"], sha)
+        self.assertIsNone(approved["quote"])
+        self.assertEqual(self.invoke("policy")["learned"], learned.read_text())
+
+    def test_learned_goal(self):
+        self.setup_home()
+        self.save()
+        original = self.project()["goal_hash"]
+        (self.control / "learned.md").write_text("lesson")
+        self.invoke("save", "--learned")
+        self.assertEqual(self.invoke("diff")["diff"], "")
+        self.goal.write_text(GOAL + "next")
+        draft = self.invoke("diff", "--draft")
+        self.assertIn("+next", draft["diff"])
+        self.assertNotIn("learned.md", draft["diff"])
+        project = self.project()
+        self.assertEqual(project["goal"], "ok")
+        self.assertEqual(project["goal_hash"], original)
+        self.invoke("save", draft["to"], "--quote", "yes")
+        self.assertNotEqual(self.project()["goal_hash"], original)
+        self.assertEqual(self.invoke("policy")["learned"], "lesson")
+
+    def test_learned_mixed(self):
+        self.setup_home()
+        put(self.policy, {})
+        extra = self.control / "extra.txt"
+        extra.write_text("original")
+        instructions = self.control / "policy.md"
+        instructions.write_text("instructions")
+        self.commit(self.control)
+        self.save()
+        (self.control / "learned.md").write_text("lesson")
+        for path in (self.goal, self.portfolio, self.policy, instructions, self.control / "README.md", extra):
+            for change in ("modified", "staged", "deleted"):
+                with self.subTest(path=path.name, change=change):
+                    if change == "deleted":
+                        path.unlink()
+                    else:
+                        path.write_text("draft")
+                        if change == "staged":
+                            self.git(self.control, "add", str(path))
+                    self.reject_learned("unexpected_file")
+                    self.git(self.control, "restore", "--staged", "--worktree", "--", str(path))
+        (self.control / "new.txt").touch()
+        self.reject_learned("unexpected_file")
+
+    def test_learned_guards(self):
+        self.setup_home()
+        self.reject_learned("unapproved")
+        sha = self.save()["approved"]
+        self.reject_learned("unchanged")
+        learned = self.control / "learned.md"
+        learned.symlink_to("README.md")
+        self.reject_learned("unexpected_file")
+        learned.unlink()
+        learned.write_text("学" * 4001)
+        self.reject_learned("too_long")
+        learned.write_text("学" * 4000)
+        for args in [(sha,), ("--quote", "yes"), ("--retry",)]:
+            self.reject_learned("invalid", *args)
+        for flag, cause in [("public", "not_private"), ("fail-fetch", "fetch_failed")]:
+            (self.home / flag).touch()
+            self.reject_learned(cause)
+            (self.home / flag).unlink()
+        self.git(self.control, "add", "learned.md")
+        learned.write_text("different")
+        self.reject_learned("local_changes")
+        learned.write_text("学" * 4000)
+        self.assertTrue(self.invoke("save", "--learned")["pushed"])
+
     def test_init_outside_control_clone(self):
         for cwd in (self.home, self.root):
             with self.subTest(cwd=cwd.name):
@@ -433,11 +528,70 @@ class TestPortfolio(Sandbox):
         self.assertEqual(self.project()["goal"], "ok")
         self.assertEqual(self.invoke("policy")["values"]["report_hours"], 3)
 
-    def advance_remote(self):
+    def test_learned_retry(self):
+        self.setup_home()
+        failure = self.home / "fail-push"
+        failure.touch()
+        self.assertFalse(self.save()["pushed"])
+        learned = self.control / "learned.md"
+        learned.write_text("first")
+        failure.unlink()
+        self.assertTrue(self.invoke("save", "--learned")["pushed"])
+        self.assertEqual(self.git(self.control, "show", "origin/main:goals/a.md"), GOAL.strip())
+        failure.touch()
+        learned.write_text("second")
+        result = self.invoke("save", "--learned")
+        self.assertFalse(result["pushed"])
+        self.assertTrue(self.invoke("status")["home"]["unpushed"])
+        self.assertEqual(self.invoke("policy")["learned"], "second")
+        failure.unlink()
+        self.assertTrue(self.invoke("save", "--retry")["pushed"])
+        self.assertEqual(self.git(self.control, "rev-parse", "origin/main"), result["approved"])
+
+    def test_learned_behind(self):
+        self.setup_home()
+        self.save()
+        failure = self.home / "fail-push"
+        failure.touch()
+        learned = self.control / "learned.md"
+        learned.write_text("lesson")
+        self.assertFalse(self.invoke("save", "--learned")["pushed"])
+        failure.unlink()
+        sha = self.advance_remote()
+        self.reject_learned("behind")
+        self.assertEqual(self.invoke("save", "--retry", rc=1)["cause"], "behind")
+        self.assertIn("-lesson", self.invoke("diff")["diff"])
+        self.invoke("approve", "home", sha, "--quote", "ok")
+        learned.write_text("lesson")
+        self.assertTrue(self.invoke("save", "--learned")["pushed"])
+        self.assertEqual(self.goal.read_text(), GOAL + "remote")
+        self.assertEqual(self.invoke("policy")["learned"], "lesson")
+
+    def test_learned_remote(self):
+        self.setup_home()
+        (self.control / "learned.md").write_text("first")
+        self.save()
+        sha = self.advance_remote("learned.md", "second")
+        self.assertIn("+second", self.invoke("diff")["diff"])
+        self.assertEqual(self.invoke("policy")["learned"], "first")
+        self.invoke("approve", "home", sha, "--quote", "yes")
+        self.assertEqual(self.invoke("policy")["learned"], "second")
+
+    def test_learned_pending(self):
+        self.setup_home()
+        self.save()
+        self.goal.write_text(GOAL + "next")
+        target = self.invoke("diff", "--draft")["to"]
+        (self.control / "learned.md").write_text("lesson")
+        self.reject_learned("unexpected_file")
+        self.assertEqual(self.invoke("save", target, "--quote", "yes", rc=1)["cause"], "changed")
+        self.assertEqual(self.invoke("policy")["learned"], "")
+
+    def advance_remote(self, name="goals/a.md", content=GOAL + "remote"):
         editor = self.home / "editor"
         self.git(self.home, "clone", str(self.home / "remotes/control"), str(editor))
         self.git(editor, "remote", "set-url", "origin", "https://github.com/example/control")
-        (editor / "goals/a.md").write_text(GOAL + "remote")
+        (editor / name).write_text(content)
         sha = self.commit(editor)
         self.git(self.control, "fetch", "origin")
         return sha

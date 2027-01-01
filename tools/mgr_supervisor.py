@@ -81,6 +81,7 @@ def arguments(argv, manager):
         save = commands.add_parser("save")
         save.add_argument("target", nargs="?")
         save.add_argument("--retry", action="store_true")
+        save.add_argument("--learned", action="store_true")
         save.add_argument("--quote")
         commands.add_parser("seen").add_argument("ids", nargs="+")
         cancel = commands.add_parser("cancel")
@@ -429,7 +430,7 @@ def command(args):
             return Portfolio().draft()
         if op == "save":
             terminals.authorize()
-            result = Portfolio().save(args.target, args.quote, args.retry)
+            result = Portfolio().save(args.target, args.quote, args.retry, args.learned)
             with state_lock():
                 directives.Inbox(Portfolio())
             return result
@@ -482,7 +483,7 @@ def locked_command(args):
     portfolio = Portfolio()
     if op == "policy":
         return dict(values=portfolio.policy, changes=portfolio.changes, instructions=portfolio.instructions,
-                    policy_error=portfolio.error)
+                    learned=portfolio.learned, policy_error=portfolio.error)
     if op == "diff":
         return portfolio.diff(args.id)
     if op == "approve":
