@@ -91,6 +91,9 @@ def arguments(argv, manager):
         screen.add_argument("action", nargs="?", choices=("start", "stop", "serve", "reply"))
         screen.add_argument("number", nargs="?", type=int)
         screen.add_argument("--file", type=Path)
+        correct = commands.add_parser("correct")
+        correct.add_argument("id")
+        correct.add_argument("--file", type=Path, required=True)
         escalate = commands.add_parser("escalate")
         escalate.add_argument("id")
         escalate.add_argument("--file", type=Path)
@@ -210,13 +213,13 @@ def observe_all(watch, *, waiter=None, collect=False, after_work=False):
 def answer_alerts(inbox, *, consume):
     threshold = inbox.portfolio.policy["answer_wait_minutes"] * 60
     for item in inbox.items:
-        for q in directives.outstanding([item]):
-            if not q.get("waiting_notified") and age(q["answer"]["at"]) >= threshold:
+        for q in directives.outstanding([item]) + directives.corrections_waiting([item]):
+            if not q.get("waiting_notified") and age(q.get("answer", q)["at"]) >= threshold:
                 if consume:
                     q["waiting_notified"] = stamp()
                     directives.save(item)
                 change = {"project": item["project"], "kind": "answer_waiting", "from": None, "to": q["id"]}
-                if directives.held(item):
+                if "answer" in q and directives.held(item):
                     change["held"] = True
                 yield change
 
@@ -252,7 +255,7 @@ def status(portfolio, inbox, samples, count, rates, trackers, after_work):
                              goal_fetched_at=fetch.get("at"), goal_error=fetch.get("error"),
                              closing=key in portfolio.closing,
                              unasked=trackers[key].summary() if key in trackers else None,
-                             answers_waiting=[q["id"] for q in directives.outstanding(items)],
+                             answers_waiting=[q["id"] for q in directives.outstanding(items) + directives.corrections_waiting(items)],
                              answers_held=[q["id"] for q in directives.outstanding(filter(directives.held, items))],
                              directives=[directives.summary(d) for d in items],
                              questions=[q for d in items for q in directives.pending(d)]))
@@ -452,6 +455,13 @@ def locked_command(args):
         return terminals.launch(config["home"], args.cli) if op == "open" else terminals.adopt(config["home"])
     if op != "policy":
         terminals.authorize()
+    if op == "correct":
+        # Append to the stored record without projecting policy changes onto pending questions.
+        if args.id.isdecimal():
+            item, q = directives.question(directives.records(), args.id, answered=True)
+        else:
+            item, q = find(directives.records(), args.id), None
+        return directives.correct(item, q, parse(args.file.read_text()))
     if op == "resume":
         PAUSE.unlink(missing_ok=True)
         return dict(paused=False)
@@ -613,7 +623,7 @@ def manager_command(args, space, token, portfolio, observations):
     if args.op == "list":
         return dict(enrolled=True, closing=key in portfolio.closing,
                     directives=[dict(directives.summary(d), pr_state=d.get("pr_state"), questions=d["questions"],
-                                     carry_over=directives.carry_over(d, space.me))
+                                     corrections=d.get("corrections", []), carry_over=directives.carry_over(d, space.me))
                                 for d in items if d["state"] in directives.OPEN])
     if args.op == "wait":
         available, members, pr_states, readings = observations
@@ -651,6 +661,9 @@ def manager_command(args, space, token, portfolio, observations):
                     tracker.cancel_queue()
                 raise
         return result
+    if args.op == "receive" and "-C" in args.id:
+        item = find(items, args.id.rsplit("-C", 1)[0])
+        return directives.receive_correction(item, find(item.get("corrections", []), args.id), space.me)
     if args.op in ("answer", "withdraw", "keep", "receive"):
         answered = args.op == "receive" or (args.op == "withdraw" and args.answered)
         item, q = directives.question(items, args.id, answered=answered)

@@ -394,7 +394,7 @@ def detail(q):
         else:
             body += f'<div class="choice"><b>{escape(key)}</b><span>{escape(label)}</span></div>'
     if r.get("failure"):
-        reason = "先に回答が届いたか、質問が閉じました" if r["failure"] == "closed" else "内容か対象が変わりました"
+        reason = "先に回答が届いたか、質問が閉じました" if r["failure"] == "closed" else "内容か対象が変わったか、依頼に訂正が届きました"
         if q.get("reason") == "sha_changed":
             reason = "PR の版が変わりました"
         body += f'<p class="warn">この回答は使っていません。{reason}。</p>'
