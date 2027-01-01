@@ -252,14 +252,29 @@ def check_permission(quote, number):
     # A numbered answer must consist entirely of selections, without qualifications.
     pair = r"q?\s*[0-9]+[\s番のは]*[a-d]"
     require(re.fullmatch(rf"{pair}(?:(?:\s+|\s*[,、]\s*){pair})*", reply), "quote_mismatch")
-    check_quote(reply, number, "a")
+    check_quote(reply, number, "a", strict=True)
 
 
-def check_quote(quote, number, choice):
-    pairs = re.findall(r"(?<![a-z0-9.])q?\s*([0-9]+)[\s番のは]*([a-d])(?![a-z0-9])",
-                       unicodedata.normalize("NFKC", quote).lower())
-    if pairs:
-        require({letter for n, letter in pairs if n.lstrip("0") == str(number)} == {choice}, "quote_mismatch")
+def has_word_answer(reply, number):
+    # Only relax matching for clearly separated, numbered answers.
+    parts = re.split(r"[,、。;\n]+|\s+(?=q?[0-9])", reply.strip(" 、,。;\n"))
+    answers = []
+    for part in parts:
+        match = re.fullmatch(r"q?\s*([0-9]+)(?:[\s番のは]*[a-d]|"
+                             r"\s*(?:番\s*)?[は:]\s*([ぁ-んァ-ヶー一-龯々]{2,}))", part.strip())
+        if not match:
+            return False
+        if match[1].lstrip("0") == str(number):
+            answers.append(match[2])
+    return len(answers) == 1 and answers[0] is not None
+
+
+def check_quote(quote, number, choice, *, strict=False):
+    reply = unicodedata.normalize("NFKC", quote).lower()
+    pairs = re.findall(r"(?<![a-z0-9.])q?\s*([0-9]+)[\s番のは]*([a-d])(?![a-z0-9])", reply)
+    letters = {letter for n, letter in pairs if n.lstrip("0") == str(number)}
+    if pairs and letters != {choice}:
+        require(not strict and not letters and has_word_answer(reply, number), "quote_mismatch")
 
 
 def answer(item, q, args, policy, manager=None, *, web=None):
@@ -295,7 +310,7 @@ def answer(item, q, args, policy, manager=None, *, web=None):
                 if q.get("prompt", {}).get("actions", {}).get(choice) == "allow":
                     check_permission(quote, q["number"])
                 else:
-                    check_quote(quote, q["number"], choice)
+                    check_quote(quote, q["number"], choice, strict=q["scene"] in FIXED)
     if by == "supervisor":
         require(q["scene"] in SCENES and q["scene"] in policy["supervisor_answers"]
                 and not q.get("escalated") and not q.get("unattended"), "not_allowed")
