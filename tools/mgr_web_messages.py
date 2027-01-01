@@ -1,4 +1,5 @@
 """Per-question conversation and delayed delivery. Mutations use the supervisor state lock."""
+from datetime import datetime, timedelta, timezone
 import json
 import re
 from threading import Timer
@@ -6,9 +7,9 @@ from types import SimpleNamespace
 
 import mgr_directives as directives
 import mgr_hc as hc
-from mgr_portfolio import FIXED, STATE, Portfolio, digest, load, require, stamp, state_lock, text, write
+from mgr_portfolio import FIXED, Portfolio, digest, load, require, stamp, state_lock, text, write
 
-FILES = STATE / "web"
+FILES = directives.WEB
 
 
 def path(number):
@@ -20,17 +21,44 @@ def records():
         yield load(file)
 
 
+def publish(inbox, hours, batch, body):
+    require(text(body) and len(body) <= 1000)
+    book = load(directives.DECISIONS, {})
+    require(book.get("batch") == batch, "report_first")
+    saved = directives.saved_daily(batch)
+    if saved:
+        require(saved["daily"]["body"] == body, "already_published")
+        number = saved["number"]
+    else:
+        require(book.get("shown"), "report_first")
+        number = inbox.next_number
+        at = stamp()
+        day = datetime.fromisoformat(at).astimezone(timezone(timedelta(hours=9)))
+        daily = dict(number=number, title=day.strftime("%Y年%m月%d日の日報"), body=body, at=at, scene="daily")
+        require(not path(number).exists(), "number_in_use")
+        write(path(number), dict(number=number, project=None, daily=daily, batch=batch,
+                                 decisions=book["shown"], messages=[], receipts={}))
+    return dict(directives.report(inbox.items, hours), number=number, created=not saved)
+
+
 def waiting():
     return [r["number"] for r in records() if r.get("waiting")]
 
 
 def alerts(*, consume):
     for r in records():
-        if r.get("waiting") and not r.get("notified"):
-            if consume:
+        comment = r.get("waiting") and not r.get("notified")
+        if not comment and not r.get("check_changed"):
+            continue
+        event = {"kind": "web", "project": r["project"], "from": None, "to": r["number"]}
+        if r.get("check_changed"):
+            event["checked"] = bool(r.get("checked"))
+        if consume:
+            r.pop("check_changed", None)
+            if comment:
                 r["notified"] = True
-                write(path(r["number"]), r)
-            yield {"kind": "web", "project": r["project"], "from": None, "to": r["number"]}
+            write(path(r["number"]), r)
+        yield event
 
 
 def command(args):
@@ -48,13 +76,15 @@ def command(args):
         write(path(args.number), r)
         return dict(number=args.number)
     require(args.number is None and args.file is None)
-    threads = {r["question"]: r for r in records() if r.get("waiting")}
-    for r in threads.values():
+    pending = [r for r in records() if r.get("waiting")]
+    for r in pending:
         if r.get("read") != len(r["messages"]):
             r["read"] = len(r["messages"])
             write(path(r["number"]), r)
-    return [dict(project=d["project"], question=q, messages=threads[q["id"]]["messages"])
-            for d in directives.records() for q in d["questions"] if q["id"] in threads]
+    threads = {r["question"]: r for r in pending if "question" in r}
+    questions = [dict(project=d["project"], question=q, messages=threads[q["id"]]["messages"])
+                 for d in directives.records() for q in d["questions"] if q["id"] in threads]
+    return questions + [dict(daily=r["daily"], messages=r["messages"]) for r in pending if "daily" in r]
 
 
 def inbox():
@@ -107,17 +137,32 @@ def answer_data(d, q, data):
     return dict(id=data["id"], choice=choice, text=quote, quote=quote)
 
 
+def add_comment(r, data):
+    if "comment_id" in data:
+        comment = dict(action="comment", id=data["comment_id"], text=data["comment"], revision=data["revision"])
+        r["receipts"][comment["id"]] = digest(json.dumps(comment, sort_keys=True))
+    r["messages"].append(dict(by="user", text=data["comment"], at=stamp()))
+    r.update(waiting=True, notified=False)
+
+
 def valid_id(key):
     return isinstance(key, str) and re.fullmatch("[a-zA-Z0-9-]{1,80}", key)
 
 
 def submit(number, data):
     action = data["action"]
-    d, q = find(number)
-    require(supported(q), "unsupported")
     file = path(number)
-    r = load(file, dict(number=number, project=d["project"], question=q["id"], messages=[], receipts={}))
-    require(r["question"] == q["id"], "changed")
+    r = load(file, {})
+    daily = r.get("daily")
+    if daily:
+        require(action in ("comment", "seen", "check", "reopen"), "unsupported")
+        d, q = {}, daily
+    else:
+        d, q = find(number)
+        require(supported(q), "unsupported")
+        if not r:
+            r = dict(number=number, project=d["project"], question=q["id"], messages=[], receipts={})
+        require(r["question"] == q["id"], "changed")
     if action == "seen":
         if r.get("unread") and data["count"] == r["unread"]:
             r.pop("unread")
@@ -138,8 +183,17 @@ def submit(number, data):
         require(r["receipts"][key] == fingerprint, "duplicate")
         return
     require(data["revision"] == revision(d, q), "changed")
-    if action == "comment":
-        require(available(d, q) or file.exists() or (q["answer"] or {}).get("by") == "user", "closed")
+    if daily and action in ("check", "reopen"):
+        require(data.get("base") == r.get("check_id") and bool(r.get("checked")) == (action == "reopen"),
+                "changed")
+        r.update(checked=stamp() if action == "check" else None, check_id=key, check_changed=True)
+        if action == "check" and "comment" in data:
+            token = data["comment_id"]
+            require(valid_id(token) and token != key and text(data["comment"]))
+            require(token not in r["receipts"], "busy")
+            add_comment(r, data)
+    elif action == "comment":
+        require(daily or available(d, q) or file.exists() or (q["answer"] or {}).get("by") == "user", "closed")
         require(text(data["text"]))
         require(not pending or pending.get("comment_id") != key, "busy")
         r["messages"].append(dict(by="user", text=data["text"], at=stamp()))
@@ -155,6 +209,7 @@ def submit(number, data):
         r.pop("restored", None)
         r.pop("failure", None)
         r["pending"] = data
+        r["label"] = q.get("options", {}).get(data["choice"])
     r["receipts"][key] = fingerprint
     write(file, r)
     if action == "answer":
@@ -193,12 +248,7 @@ def deliver(number, key):
                     args = SimpleNamespace(by="user", pr_checks=checks)
                     directives.answer(d, q, args, None, web=values)
                 if data.get("comment"):
-                    if "comment_id" in data:
-                        comment = dict(action="comment", id=data["comment_id"], text=data["comment"],
-                                       revision=data["revision"])
-                        r["receipts"][comment["id"]] = digest(json.dumps(comment, sort_keys=True))
-                    r["messages"].append(dict(by="user", text=data["comment"], at=stamp()))
-                    r.update(waiting=True, notified=False)
+                    add_comment(r, data)
             except hc.Failure as exc:
                 r.update(restored=data, failure=exc.data.get("cause", "changed"))
             write(file, r)
