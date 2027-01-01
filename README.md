@@ -87,7 +87,7 @@ printf '\n%s\n' '/tasks/' '/mgr_prompts/' >> "$(git rev-parse --git-path info/ex
 
 「PR で止めて」なら介入でも自分でマージします。「マージまで」なら自動でも[条件](skills/mgr/references/core/autonomy.md)を満たすと manager がマージします。GitHub で `main` を保護し、レビュー承認を必須にすると、承認が揃うまで自動マージは止まります。[介入時の承認例](docs/agent-operation.md#介入用の合言葉)も参照してください。
 
-リポジトリの既定を変えるには `mgr_prompts/settings.yaml` を `origin/main` に反映します。手元だけのファイルは使われません。次の例ではどちらの進め方でも自分でマージします。
+既定を変えるには `mgr_prompts/settings.yaml` を `origin/main` に反映します。手元だけのファイルは使われません。次の例では両モードで自分でマージします。
 
 ```yaml
 mode:
@@ -98,7 +98,7 @@ auto_scope: pr
 
 ### マージ範囲の設定
 
-`auto_scope` には次の3つを指定できます。設定を変える PR は、内容を確認して自分でマージしてください。この PR を[統括役](#複数のリポジトリを任せる)の依頼で作った場合、manager はマージしないので、GitHub でマージします。
+設定変更の PR は内容を確認して自分でマージしてください。[統括役](#複数のリポジトリを任せる)の依頼なら manager はマージできず、本人が GitHub でマージします。
 
 | 値 | 合格した PR の扱い |
 | --- | --- |
@@ -106,7 +106,7 @@ auto_scope: pr
 | `merge` | manager がマージする。マージで本番 deploy が起きる場合や、起きるか分からない場合は、先に確認する |
 | `merge_deploy` | manager がマージする。**マージに伴う本番 deploy と、それに含まれる migration も確認なしで進む** |
 
-`merge_deploy` は設定でだけ指定でき、依頼文では指定できません。この値でも、別に行う release、データの削除、`mgr_prompts/` や `.github/` などを変える PR のマージは確認を求めます。プロジェクトに deploy を禁じる決まりがあれば、それに従います。
+`merge_deploy` は設定でのみ指定でき、プロジェクトの deploy 禁止も守ります。別途の release、データ削除、`mgr_prompts/` や `.github/` などを変える PR のマージは要確認です。`mgr_prompts/` 内の記録だけで担当の動き方や規則・手順・設定・指示が変わらない場合は、その場所を理由に止めません。迷えば確認します。
 
 ## 複数のリポジトリを任せる
 
