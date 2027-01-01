@@ -144,7 +144,8 @@ class TestMessages(unittest.TestCase):
         self.assertEqual(record["failure"], "changed")
         self.assertEqual(record["restored"], self.data)
         self.assertEqual(record["messages"], [])
-        self.assertIn("内容か対象が変わったか、依頼に訂正が届きました", web.detail(dict(self.q, thread=record)))
+        question = dict(self.q, thread=record, revision=messages.revision(self.d, self.q), done=False)
+        self.assertIn("内容か対象が変わったか、依頼に訂正が届きました", web.detail(question))
 
     def test_correction_before_merge_delivery(self):
         self.prepare_merge()
