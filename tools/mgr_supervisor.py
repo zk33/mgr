@@ -87,7 +87,10 @@ def arguments(argv, manager):
         approval.add_argument("--quote", required=True)
         approval.add_argument("--next", action="store_true")
         approval.add_argument("--file", type=Path)
-        commands.add_parser("web").add_argument("action", choices=("start", "stop", "serve"))
+        screen = commands.add_parser("web")
+        screen.add_argument("action", nargs="?", choices=("start", "stop", "serve", "reply"))
+        screen.add_argument("number", nargs="?", type=int)
+        screen.add_argument("--file", type=Path)
         escalate = commands.add_parser("escalate")
         escalate.add_argument("id")
         escalate.add_argument("--file", type=Path)
@@ -181,6 +184,7 @@ def observe_all(watch, *, waiter=None, collect=False, after_work=False):
             if watch:
                 terminals.authorize()
                 data["changes"] = changes(data, consume=not waiter)
+                data["changes"].extend(web.messages.alerts(consume=not waiter))
                 data["changes"].extend(answer_alerts(inbox, consume=not waiter))
                 for key, tracker in trackers.items():
                     event = tracker.supervisor_event(key, consume=not waiter)
@@ -257,7 +261,7 @@ def status(portfolio, inbox, samples, count, rates, trackers, after_work):
     except hc.Failure as exc:
         launch = exc.data
     handoff = terminals.handoff_status(portfolio.policy["handoff_minutes"] if after_work else None)
-    return dict(handoff=handoff, manager_launch=launch, projects=projects, waiting_user=waiting,
+    return dict(web=web.messages.waiting(), handoff=handoff, manager_launch=launch, projects=projects, waiting_user=waiting,
                 paused=PAUSE.exists(), policy_error=portfolio.error,
                 usage=rates, home=portfolio.home(), report=report, live_terminals=count,
                 finished=[directives.summary(d) for d in inbox.items
@@ -382,6 +386,11 @@ def command(args):
     if op == "handoff" and args.action == "close":
         return terminals.close_handoff()
     if op == "web":
+        if args.action in (None, "reply"):
+            with state_lock():
+                terminals.authorize()
+                return web.messages.command(args)
+        require(args.number is None and args.file is None)
         return web.command(args.action)
     if op == "inbox":
         with state_lock():
@@ -491,7 +500,7 @@ def locked_command(args):
     if op in ("answer", "escalate"):
         item, q = directives.question(inbox.items, args.id)
         if op == "escalate":
-            require(not q.get("escalated") and not q.get("unattended"), "already_notified")
+            require(args.file or not (q.get("escalated") or q.get("unattended")), "already_notified")
             if args.file:
                 note = args.file.read_text(encoding="utf-8")
                 require(text(note))
