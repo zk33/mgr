@@ -232,6 +232,10 @@ class Sandbox(unittest.TestCase):
     def answer(self, q, by="supervisor", **kwargs):
         return self.invoke("answer", q, "--by", by, "--file", self.file, **kwargs)
 
+    def correct(self, key, text="変更", quote="こちらに変更", **kwargs):
+        put(self.file, dict(text=text, quote=quote))
+        return self.invoke("correct", str(key), "--file", self.file, **kwargs)
+
     def project(self):
         return self.invoke("status")["projects"][0]
 
@@ -1262,6 +1266,150 @@ class TestDirectives(Sandbox):
                              for n in range(1, number + 1)]
         put(path, item)
         return key
+
+    def test_correction_during_work(self):
+        key = self.accepted()
+        path = self.state / "directives" / (key + ".json")
+        legacy = read(path)
+        legacy.pop("corrections")
+        put(path, legacy)
+        self.assertEqual(self.assign(rc=1)["cause"], "not_ready")
+        cid = self.correct(key, quote="原文\n続き")["correction_id"]
+        self.assertEqual(cid, key + "-C1")
+        self.assertEqual(self.mgr("list")["answers_waiting"], [cid])
+        event = self.receive()
+        self.assertEqual((event["event"], event["correction_id"], event["question_id"]), ("correction", cid, None))
+        self.assertEqual(self.mgr("wait", "--answers", "--collect")["event"], "none")
+        item = self.mgr("show", key)
+        self.assertTrue(item["verified"])
+        self.assertEqual(item["corrections"][0]["quote"], "原文\n続き")
+        self.assertEqual(self.mgr("list")["directives"][0]["corrections"], item["corrections"])
+        errors = [self.ask(key, rc=1)] + [self.mgr("update", key, "--state", state, rc=1)
+                                          for state in ("pr", "done", "failed")]
+        for error in errors:
+            self.assertEqual(error["cause"], "corrections_waiting")
+            self.assertEqual(error["correction_ids"], [cid])
+            self.assertIn("directive receive", error["hint"])
+        receipt = self.mgr("receive", cid)
+        before = path.read_bytes()
+        self.assertEqual(self.mgr("receive", cid), receipt)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertNotIn("answers_waiting", self.mgr("list"))
+        q = self.ask(key)
+        put(self.file, dict(CHOICE, text="first"))
+        self.answer(q["question_id"])
+        self.mgr("receive", q["question_id"])
+        before = read(path)
+        second = self.correct(q["number"])
+        self.assertEqual(second["correction_id"], key + "-C2")
+        self.assertEqual(read(path)["questions"], before["questions"])
+        self.assertEqual(read(path)["corrections"][-1]["question_id"], q["question_id"])
+        self.assertEqual(self.receive()["question_id"], q["question_id"])
+        self.mgr("receive", second["correction_id"])
+        self.mgr("update", key, "--state", "done", "--note", "ok", "--decisions", "[]")
+        self.assertEqual(self.correct(key, rc=1)["cause"], "transition")
+
+    def test_correction_is_not_approval(self):
+        key = self.accepted()
+        self.mgr("receive", self.correct(key)["correction_id"])
+        pr = self.register_pr(key)
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
+        quote = f'{pr["number"]} a マージして'
+        path = self.state / "directives" / (key + ".json")
+        before = read(path)
+        self.correct(key, quote=quote)
+        after = read(path)
+        self.assertIsNone(after["questions"][-1]["answer"])
+        self.assertEqual(after["corrections"].pop()["quote"], quote)
+        self.assertEqual(after, before)
+        put(self.file, dict(choice="a", quote=quote))
+        self.answer(str(pr["number"]), "user")
+        self.assertEqual(self.receive()["event"], "correction")
+        self.assertEqual(self.receive()["event"], "answer")
+
+    def test_correction_rejections(self):
+        self.boot()
+        key = self.assign()["id"]
+        path = self.state / "directives" / (key + ".json")
+        def rejected(target, cause, **kwargs):
+            before = path.read_bytes()
+            self.assertEqual(self.correct(target, rc=1, **kwargs)["cause"], cause)
+            self.assertEqual(path.read_bytes(), before)
+        rejected(key, "transition")
+        self.invoke("cancel", key)
+        rejected(key, "transition")
+        key = self.assign()["id"]
+        path = self.state / "directives" / (key + ".json")
+        self.lease.unlink()
+        self.receive()
+        rejected(key, "invalid", text=" ")
+        rejected(key, "invalid", quote="")
+        before = path.read_bytes()
+        self.correct(key, me="t2", rc=1)
+        self.assertEqual(path.read_bytes(), before)
+        cid = self.correct(key)["correction_id"]
+        self.mgr("update", key, "--state", "accepted", "--task", "example")
+        self.mgr("receive", cid)
+        q = self.ask(key)
+        rejected(q["number"], "unanswered")
+        self.answer(q["question_id"], "user")
+        rejected(q["number"], "user_answered")
+        self.mgr("receive", q["question_id"])
+        q = self.ask(key)
+        self.mgr("withdraw", q["question_id"], "--reason", "resolved")
+        rejected(q["number"], "closed")
+        self.mgr("update", key, "--state", "failed", "--note", "end", "--decisions", "[]")
+        rejected(key, "transition")
+
+    def test_correction_before_decline(self):
+        self.boot()
+        key = self.assign()["id"]
+        self.lease.unlink()
+        self.receive()
+        cid = self.correct(key)["correction_id"]
+        args = ("update", key, "--state", "declined", "--note", "end")
+        self.assertEqual(self.mgr(*args, rc=1)["cause"], "corrections_waiting")
+        self.mgr("receive", cid)
+        self.mgr(*args)
+
+    def test_correction_handoff(self):
+        key = self.accepted()
+        first = self.correct(key)["correction_id"]
+        self.mgr("receive", first)
+        self.invoke("pause")
+        second = self.correct(key)["correction_id"]
+        self.assertEqual(self.receive()["correction_id"], second)
+        self.invoke("resume")
+        put(self.portfolio, dict(projects=[]))
+        self.save()
+        self.assertTrue(self.project()["closing"])
+        self.plain("t3", labels=self.term("t2")["labels"])
+        handoff = dict(old_ref="t2@2", successor_ref="t3@3", state="offered")
+        put(self.record, dict(manager_ref="t2@2", handoff=handoff))
+        third = self.correct(key)["correction_id"]
+        put(self.record, dict(manager_ref="t3@3"))
+        self.assertEqual(self.receive("t3")["correction_id"], second)
+        self.assertEqual(self.receive("t3")["correction_id"], third)
+        self.assertEqual(self.mgr("wait", "--collect", me="t3")["event"], "none")
+
+    def test_correction_alert(self):
+        key = self.accepted()
+        self.ask(key)
+        cid = self.correct(key)["correction_id"]
+        self.edit("t2", status=dict(app="claude", state="done"))
+        self.assertEqual(self.project()["answers_waiting"], [cid])
+        put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time()-121)))
+        project = self.project()
+        self.assertEqual(project["state"], "question")
+        self.assertTrue(project["wake_allowed"])
+        path = self.state / "directives" / (key + ".json")
+        item = read(path)
+        item["corrections"][0]["at"] = portfolio.stamp(time.time()-301)
+        put(path, item)
+        for count in (1, 0):
+            changes = self.invoke("watch", "--collect")["changes"]
+            alerts = [c for c in changes if c["kind"] == "answer_waiting"]
+            self.assertEqual([c["to"] for c in alerts if "held" not in c], [cid]*count)
 
     def test_numbered_inbox(self):
         key = self.with_history(11)
@@ -3045,6 +3193,12 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         offline.touch()
         self.assertEqual(self.collect()["event"], "none")
         self.assertEqual(self.collect()["reason"], "answer_held")
+        cid = self.correct(key)["correction_id"]
+        put(self.state / "wake/t2@2.cooldown", 0)
+        self.assertEqual(self.mgr("wait", "--answers", "--wake")["event"], "correction")
+        self.assertEqual(self.collect()["correction_id"], cid)
+        self.mgr("receive", cid)
+        self.assertEqual(self.mgr("receive", qid, rc=1)["cause"], "answer_held")
         self.plain("t3", labels=self.term("t2")["labels"])
         put(self.record, dict(manager_ref="t3@3"))
         self.assertEqual(self.mgr("wait", "--collect", me="t3")["reason"], "answer_held")

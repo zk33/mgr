@@ -72,7 +72,7 @@ def assign(project, body, condition, goal_hash, supervisor, manager):
     item = dict(id=prefix + f"{number:03d}", project=project["id"], repo=project["repo"], root=project["root"],
                 condition=condition, goal_hash=goal_hash, kind=project["kind"], body=body,
                 supervisor_ref=supervisor, receiver_ref=manager, task=None, issue=None,
-                pr=None, note=None, decisions=[], questions=[], history=[])
+                pr=None, note=None, decisions=[], questions=[], corrections=[], history=[])
     move(item, "sent")
     save(item)
     return item
@@ -80,6 +80,7 @@ def assign(project, body, condition, goal_hash, supervisor, manager):
 
 def ask(item, scene, body, target, policy, number, title, options, *, merge=False, github_only=False,
         terminals=None, due=None):
+    check_corrections(item)
     require(merge or scene != "merge_approval", "use_pr")
     required = ("scene", "body", "target") if scene == "must_stop" or merge else ("scene", "body")
     fields(dict(scene=scene, body=body, target=target), required)
@@ -116,6 +117,40 @@ def waiting(q):
     # separately instead of presenting it as a new answer.
     return (bool(q["answer"]) and not q.get("closed") and not q.get("received_at")
             and ("received_at" in q or not q.get("delivered")))
+
+
+def correct(item, q, data):
+    require(item["state"] in OPEN and item["state"] != "sent", "transition")
+    if q:
+        require(q["answer"]["by"] == "supervisor", "user_answered")
+    values = fields(data, ("text", "quote"))
+    entries = item.setdefault("corrections", [])
+    cid = f'{item["id"]}-C{len(entries)+1}'
+    qid = q["id"] if q else None
+    entries.append(dict(values, id=cid, question_id=qid, at=stamp(), received_at=None))
+    save(item)
+    return dict(id=item["id"], question_id=qid, correction_id=cid)
+
+
+def corrections_waiting(items):
+    return [c for d in items if d["state"] in OPEN and d["state"] != "sent"
+            for c in d.get("corrections", []) if not c.get("received_at")]
+
+
+def check_corrections(item):
+    ids = [c["id"] for c in corrections_waiting([item])]
+    if ids:
+        raise hc.Failure("rejected", 1, cause="corrections_waiting", correction_ids=ids,
+                         hint="mgr-hc directive receive <訂正ID>")
+
+
+def receive_correction(item, correction, manager):
+    if not correction.get("received_at"):
+        require(item["state"] in OPEN and item["state"] != "sent", "transition")
+        correction.update(delivered=True, received_at=stamp(), received_by=manager)
+        save(item)
+    return dict(id=item["id"], correction_id=correction["id"], received_at=correction["received_at"],
+                received_by=correction["received_by"])
 
 
 def outstanding(items):
@@ -256,6 +291,8 @@ def update(item, args, inbox):
     transitions = {"received": {"accepted", "declined"}, "accepted": {"done", "failed", "pr"},
                    "pr": {"done", "failed", "accepted"}}
     state = args.state
+    if state != "accepted":
+        check_corrections(item)
     if state in ("pr", "done", "failed") and pending(item):
         raise hc.Failure("rejected", 1, cause="question_open", questions=pending(item),
                          hint="mgr-hc directive withdraw <質問ID> --reason <理由>")
@@ -607,6 +644,12 @@ class Inbox:
         for item in items:
             if item["state"] not in OPEN:
                 continue
+            for c in corrections_waiting([item]):
+                if not c.get("delivered") or c.get("delivered_to") != recipient:
+                    if consume:
+                        c.update(delivered=True, delivered_to=recipient)
+                        save(item)
+                    return dict(event="correction", id=item["id"], question_id=c["question_id"], correction_id=c["id"])
             # A close or reopening changes how the manager must interpret an
             # earlier answer, even when the head is identical.
             notice = item.get("pr_notice") if item["state"] == "pr" else None

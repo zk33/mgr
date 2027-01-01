@@ -1010,9 +1010,9 @@ def add_answers(output, space):
             return
         import mgr_directives as directives
         space.authorize()
-        items = (d for d in directives.records() if d["root"] == space.root)
-        ids = [q["id"] for q in directives.outstanding(items)]
-        if not all(re.fullmatch(r"D-\d{8}-\d+-Q\d+", key) for key in ids):
+        items = [d for d in directives.records() if d["root"] == space.root]
+        ids = [q["id"] for q in directives.outstanding(items) + directives.corrections_waiting(items)]
+        if not all(re.fullmatch(r"D-\d{8}-\d+-[QC]\d+", key) for key in ids):
             return
     except (ImportError, RecursionError, *ERRORS):
         return
