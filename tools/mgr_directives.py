@@ -31,6 +31,19 @@ def accepting(items):
     return all(d.get("kind") != "direct" and d["state"] in ("accepted", "question") for d in occupying(items))
 
 
+def idle_candidates(items):
+    # Untasked directives wait independently until grouped by the manager.
+    waiting_ids = set()
+    waiting_tasks = set()
+    for d in items:
+        if d["state"] in OPEN and (pending(d) or outstanding([d]) or corrections_waiting([d])):
+            waiting_ids.add(d["id"])
+            if d.get("task"):
+                waiting_tasks.add(d["task"])
+    return [d for d in items if d.get("kind") != "direct" and d["state"] in ("received", "accepted")
+            and d["id"] not in waiting_ids and d.get("task") not in waiting_tasks]
+
+
 def summary(item):
     keys = ("id", "project", "state", "kind", "condition", "task", "issue", "pr", "note")
     return dict({k: item.get(k) for k in keys}, since=item["history"][-1]["at"])
@@ -74,6 +87,7 @@ def save(item):
 
 
 def move(item, state):
+    item.pop("note_unseen", None)
     item["history"].append(dict(state=state, at=stamp()))
     item["state"] = state
 
@@ -414,6 +428,14 @@ def check_merge_group(item, items, read_only):
 
 
 def update(item, args, inbox):
+    if item["state"] == "accepted" and args.state == "accepted":
+        # Recording the remainder is not progress: it must not end an
+        # approval's execution interval or restart the stall clock.
+        require(item.get("kind") != "direct", "transition")
+        fields(vars(args), ("note",))
+        item.update(note=args.note, note_unseen=True)
+        save(item)
+        return item
     transitions = {"received": {"accepted", "declined"}, "accepted": {"done", "failed", "pr"},
                    "pr": {"done", "failed", "accepted"}}
     state = args.state

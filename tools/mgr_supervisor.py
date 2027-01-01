@@ -208,8 +208,9 @@ def observe_all(watch, *, waiter=None, collect=False, after_work=False):
                 data["changes"] = changes(data, consume=not waiter)
                 data["changes"].extend(web.messages.alerts(consume=not waiter))
                 data["changes"].extend(answer_alerts(inbox, consume=not waiter))
-                for key, tracker in trackers.items():
-                    event = tracker.supervisor_event(key, consume=not waiter)
+                data["changes"].extend(note_alerts(inbox, consume=not waiter))
+                for key, obs in trackers.items():
+                    event = obs.supervisor_event(key, consume=not waiter)
                     if event:
                         data["changes"].append(event)
                 if not data["changes"]:
@@ -239,6 +240,15 @@ def answer_alerts(inbox, *, consume):
                 yield change
 
 
+def note_alerts(inbox, *, consume):
+    for item in inbox.items:
+        if item.get("note_unseen"):
+            if consume:
+                item.pop("note_unseen")
+                directives.save(item)
+            yield {"project": item["project"], "kind": "note", "from": None, "to": item["id"]}
+
+
 def status(portfolio, inbox, samples, count, rates, trackers, after_work):
     projects = []
     for key, project in portfolio.projects.items():
@@ -256,7 +266,7 @@ def status(portfolio, inbox, samples, count, rates, trackers, after_work):
                     terminals.Unasked(space).interrupt(unknown=True)
                     require(False, "unknown")
                 obs = terminals.Observation(space, items, portfolio.policy["unasked_minutes"], sample)
-                trackers[key] = obs.unasked
+                trackers[key] = obs
             state, since, manager, working = obs.state, obs.data["since"], obs.reference, obs.working
             app = wakeup.cli(obs.manager)
             can_wake, wake_failed, assignable = obs.can_wake, obs.wake_failed, obs.assignable
@@ -270,7 +280,8 @@ def status(portfolio, inbox, samples, count, rates, trackers, after_work):
                              task_counts=task_counts(root), goal=goal, goal_hash=goal_hash,
                              goal_fetched_at=fetch.get("at"), goal_error=fetch.get("error"),
                              closing=key in portfolio.closing,
-                             unasked=trackers[key].summary() if key in trackers else None,
+                             unasked=trackers[key].unasked.summary() if key in trackers else None,
+                             stalled=trackers[key].stalled() if key in trackers else None,
                              answers_waiting=[q["id"] for q in directives.outstanding(items) + directives.corrections_waiting(items)],
                              answers_held=[q["id"] for q in directives.outstanding(filter(directives.held, items))],
                              directives=[directives.summary(d) for d in items],
