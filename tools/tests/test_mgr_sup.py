@@ -1528,7 +1528,7 @@ class TestDirectives(Sandbox):
         ev = self.receive()
         self.assertEqual((ev["event"], ev["id"], ev["question_id"]), ("answer", b, qb["question_id"]))
         self.mgr("receive", c)
-        self.mgr("receive", qb["question_id"])
+        self.mgr("receive", qb["question_id"], "--rev", "2")
         self.mgr("update", b, "--state", "done", "--note", "B", "--decisions", "[]")
         finish = ("update", a, "--state", "done", "--note", "A", "--decisions", "[]")
         self.assertEqual(self.mgr(*finish, rc=1)["cause"], "question_open")
@@ -1615,11 +1615,55 @@ class TestDirectives(Sandbox):
         f = {d["id"]: d["note"] for d in self.invoke("status")["finished"]}
         self.assertEqual(f, {a: "result " + a, b: "result " + b})
 
+    def test_combined_web_correction(self):
+        a, b = self.combined_pair()
+        submit = """
+import mgr_web_messages as messages
+messages.schedule = lambda *args: None
+d, q = messages.find(1)
+messages.submit(1, dict(action="answer", id="reply", choice="a", text="", revision=messages.revision(d, q)))
+"""
+        subprocess.run([sys.executable, "-c", submit], cwd=TOOLS, env=self.env, check=True)
+        self.correct(b)
+        deliver = 'import mgr_web_messages as messages; messages.deliver(1, "reply")'
+        subprocess.run([sys.executable, "-c", deliver], cwd=TOOLS, env=self.env, check=True)
+        q = self.mgr("show", a)["questions"][-1]
+        self.assertIsNone(q["answer"])
+        self.assertEqual(q["reason"], "group_changed")
+
+    def test_combined_tabs_and_questions(self):
+        a, b = self.combined_pair()
+        put(self.file, dict(choice="a", quote="1 a"))
+        self.answer("1", "user")
+        self.mgr("receive", "1")
+        cid = self.correct(a)["correction_id"]
+        self.assertEqual(self.mgr("receive", "1", rc=1)["cause"], "closed")
+        self.mgr("receive", cid)
+        self.mgr("update", a, "--state", "accepted", "--task", "example")
+        self.file.write_text("続けますか？")
+        old = self.ask(b)["question_id"]
+        put(self.file, dict(text="はい", quote="はい"))
+        self.mgr("answer", old, "--file", self.file)
+        n = str(self.register_pr(a)["number"])
+        put(self.file, dict(choice="a", quote=n + " a"))
+        self.mgr("answer", n, "--file", self.file)
+        self.mgr("withdraw", old, "--answered", "--reason", "変更")
+        self.assertEqual(self.mgr("show", a)["questions"][-1]["reason"], "group_changed")
+        self.mgr("update", a, "--state", "accepted", "--task", "example")
+        n = str(self.register_pr(a)["number"])
+        self.file.write_text("変更しますか？")
+        new = self.ask(b)["question_id"]
+        self.mgr("withdraw", new, "--reason", "不要")
+        put(self.file, dict(choice="a", quote=n + " a"))
+        self.assertEqual(self.answer(n, "user", rc=1)["cause"], "closed")
+        self.assertEqual(self.mgr("answer", n, "--file", self.file, rc=1)["cause"], "closed")
+
     def test_combined_correction(self):
         a, b = self.combined_pair()
         c = self.correct(b)["correction_id"]
         self.assertIsNone(self.mgr("show", a)["questions"][-1]["answer"])
         self.assertEqual(self.mgr("list")["answers_waiting"], [c])
+        self.assertEqual(self.receive()["reason"], "group_changed")
         self.assertEqual(self.receive()["correction_id"], c)
         self.mgr("receive", c)
         self.mgr("update", a, "--state", "accepted", "--task", "example")

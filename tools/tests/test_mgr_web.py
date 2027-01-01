@@ -196,6 +196,103 @@ class TestMessages(unittest.TestCase):
         self.assertEqual((answer["by"], answer["via"], answer["choice"]), ("user", "web", "a"))
         self.assertGreater(answer["at"], correction["at"])
 
+    def test_combined_approval(self):
+        self.prepare_merge()
+        phases = {"web": ("before", "submitted", "undo", "answered", "received"),
+                  "supervisor": ("before", "answered", "received"), "manager": ("before", "received")}
+        number = 0
+        for via, steps in phases.items():
+            for side in ("owner", "peer"):
+                for phase in steps:
+                    number += 1
+                    with self.subTest(via=via, side=side, phase=phase):
+                        self.check_combined_approval(number, via, side, phase)
+
+    def check_combined_approval(self, number, via, side, phase):
+        directives = sup.directives
+        portfolio = SimpleNamespace(closing={}, policy={"supervisor_answers": []})
+        q = dict(self.q, number=number)
+        owner = dict(self.d, task="shared", questions=[q])
+        peer = dict(owner, id="peer", state="accepted", questions=[])
+        items = [owner, peer]
+        q["merge_group"] = directives.merge_group(owner, items, registering=True)
+        data = dict(self.data, revision=messages.revision(owner, q))
+
+        def view():
+            return directives.Inbox(portfolio, read_only=True).items
+
+        def find(n):
+            d = view()[0]
+            return d, d["questions"][0]
+
+        with patch.object(directives, "records", return_value=items), \
+                patch.object(directives, "WEB", messages.FILES), \
+                patch.object(directives, "query_pr", return_value=("open", None)), \
+                patch.object(messages, "find", find):
+            if phase != "before":
+                if via == "web":
+                    messages.submit(number, data)
+                    if phase not in ("submitted", "undo"):
+                        messages.deliver(number, data["id"])
+                else:
+                    file = messages.FILES / "reply"
+                    file.write_text(json.dumps(dict(choice="a", quote=f"{number} a")))
+                    args = SimpleNamespace(by="user", file=file,
+                                           pr_checks=directives.answer_checks(str(number)))
+                    directives.answer(owner, q, args, {}, "manager" if via == "manager" else None)
+                if phase == "received" and via != "manager":
+                    directives.receive(owner, q, "manager")
+            self.correct(owner if side == "owner" else peer)
+            if phase == "undo":
+                messages.submit(number, dict(action="undo", id=data["id"]))
+            if phase in ("submitted", "undo"):
+                messages.deliver(number, data["id"])
+                self.assertEqual(messages.load(messages.path(number))["restored"], data)
+            if phase == "before" and via == "web":
+                with self.assertRaises(sup.hc.Failure):
+                    messages.submit(number, data)
+            self.assertEqual(view()[0]["questions"][0]["reason"], "group_changed")
+            self.assertFalse(directives.pending(owner))
+            self.assertFalse(directives.outstanding(items))
+            self.assertFalse(directives.carry_over(owner, "successor"))
+            with self.assertRaises(sup.hc.Failure) as error:
+                directives.question(view(), str(number), answered=bool(q["answer"]))
+            self.assertEqual(error.exception.data["cause"], "closed")
+            if phase in ("answered", "received"):
+                self.assertEqual(q["answer"]["via"], via)
+            else:
+                self.assertIsNone(q["answer"])
+
+    def test_combined_changes(self):
+        self.prepare_merge()
+        d = sup.directives
+        self.d["task"] = "shared"
+        peer = dict(self.d, id="peer", state="accepted", questions=[])
+        items = [self.d, peer]
+        group = d.merge_group(self.d, items, registering=True)
+        self.q["merge_group"] = group
+        for change in (dict(state="failed"), dict(task="different"), dict(root="other")):
+            self.assertNotEqual(group, d.merge_group(self.d, [self.d, dict(peer, **change)]))
+        for extra in (dict(task="different"), dict(kind="direct"), dict(root="other")):
+            unrelated = dict(peer, id="other", **extra)
+            self.correct(unrelated)
+            self.assertEqual(group, d.merge_group(self.d, items + [unrelated]))
+        peer["state"] = "question"
+        with self.assertRaises(sup.hc.Failure) as error:
+            d.merge_group(self.d, items, registering=True)
+        self.assertEqual(error.exception.data["cause"], "group_not_ready")
+        peer["state"] = "accepted"
+        d.correct(peer, None, dict(text="修正", quote="直して"))
+        with self.assertRaises(sup.hc.Failure) as error:
+            d.merge_group(self.d, items, registering=True)
+        self.assertEqual(error.exception.data["cause"], "corrections_waiting")
+        self.q["answer"] = dict(choice="c")
+        d.check_merge_group(self.d, items, True)
+        self.assertTrue(d.waiting(self.q))
+        self.q["answer"] = dict(choice="a")
+        d.check_merge_group(self.d, items, True)
+        self.assertFalse(d.waiting(self.q))
+
     def test_correction_restores_comment(self):
         self.q.update(scene="other")
         self.data.update(revision=messages.revision(self.d, self.q), text="本文\n補足",

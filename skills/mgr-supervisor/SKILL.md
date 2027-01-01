@@ -105,7 +105,7 @@ CLI の確認は画面全文を示し、自己判断せずこのタブの本人�
   - Claude は質問や選択画面がなく、`input` が `empty`（空）か `suggestion`（自動提案）のときだけ送る。文面から推測しない。それ以外や判別不能、送信直前の再確認で `input_draft`・`input_unknown` ならユーザー待ちに載せる。`screen_changed` なら改めて状態と画面を確認する。
 
 - `wake` は受付再開まで1回（再停止でまた1回）。`not_sent` / `rejected` なら許可条件を再確認し read からやり直せる。送信済み・送達不明なら同じ停止中は turn が増えても再送しない。
-- `assignable: true` かつ goal が ok なら作業中も依頼できる。達成条件との差を埋める。`show <id>` の確認済みを含む依頼履歴と報告から issue・PR・進行中タスクとの重複を避ける。並行・統合・順番は manager が決める。利用率 unknown は妨げにしない。制限到達時はその CLI の新規分を回復まで控え、モデルを替えない。優先順を変えた理由は `note --file <JSON>` に project、what、why、impact、revert を埋めて残す。
+- `assignable: true` かつ goal が ok なら作業中も依頼できる。達成条件との差を埋める。`show <id>` の確認済みを含む依頼履歴と報告から issue・PR・進行中タスクとの重複を避ける。並行・統合・順番は manager が決める。利用率 unknown は妨げにしない。制限到達時はその CLI の新規分を回復まで控え、モデルを替えない。優先順の変更理由は `note --file <JSON>` に project、what、why、impact、revert を埋めて残す。
 - 依頼の選択と切り分けに判断軸を使う。本文と `--condition` に軸の名前や文面を入れない。
 - `assign <id> --kind survey|work --condition <達成条件> --file <本文>`。差が不明なら先に survey。`--condition` は必須。対応する達成条件を空でない1行、200文字以内で書く。該当しなければその旨と理由を書く。本文には目的、求める結果と確認方法、範囲外、参照先、必要なら issue 案を書く。実装方法、マージ・本番操作の許可、mode、他プロジェクトの情報は含めない。失効分は自動再送しない。
 
