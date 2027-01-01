@@ -1,4 +1,4 @@
-"""Read-only supervisor inbox. Only the two explicitly bound interfaces serve it."""
+"""Supervisor inbox. Only the two explicitly bound interfaces serve it."""
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -13,10 +13,10 @@ import selectors
 import subprocess
 import time
 
-import mgr_directives as directives
+import mgr_web_messages as messages
 import mgr_hc as hc
 import mgr_terminals as terminals
-from mgr_portfolio import STATE, Portfolio, load, require, state_lock, write
+from mgr_portfolio import STATE, FIXED, load, parse, require, state_lock, write
 
 TOOLS = Path(__file__).resolve().parent
 PUBLIC = TOOLS / "web"
@@ -79,19 +79,37 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; "
+        self.send_header("Content-Security-Policy", "default-src 'none'; connect-src 'self'; style-src 'self'; script-src 'self'; "
                          "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(body)
 
     def do_POST(self):
-        self.reply(403)
+        origins = self.headers.get_all("Origin")
+        if (self.server.owner is None or not origins or not allowed(
+                self.server, self.client_address[0], self.headers.get_all("Host"), origins)):
+            return self.reply(403)
+        match = re.fullmatch(r"/i/([1-9][0-9]{0,14})", self.path)
+        if not match or self.headers.get_content_type() != "application/json":
+            return self.reply(400)
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            require(0 < size <= 1048576)
+            data = parse(self.rfile.read(size).decode("utf-8"))
+            require(isinstance(data, dict))
+            with state_lock():
+                messages.submit(int(match[1]), data)
+        except hc.Failure as exc:
+            return self.reply(409, exc.data.get("cause", "invalid").encode())
+        except (*hc.ERRORS, RecursionError):
+            return self.reply(400)
+        self.reply(200, b"saved")
 
     def do_GET(self):
         if not allowed(self.server, self.client_address[0], self.headers.get_all("Host"),
                        self.headers.get_all("Origin")):
             return self.reply(403)
-        if self.path in ("/style.css", "/copy.js"):
+        if self.path in ("/style.css", "/copy.js", "/send.js"):
             mime = "text/css" if self.path.endswith(".css") else "text/javascript"
             return self.reply(200, (PUBLIC / self.path[1:]).read_bytes(), mime)
         match = re.fullmatch(r"/(?:i/([1-9][0-9]*))?", self.path)
@@ -99,14 +117,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404)
         try:
             with state_lock():
-                inbox = directives.Inbox(directives.include_closing(Portfolio()), read_only=True)
-                questions = inbox.user_questions()
+                questions = listing(messages.inbox(), match[1])
             try:
                 stopped = terminals.PAUSE.exists() or not terminals.supervisor()
             except hc.ERRORS:
                 # Failure to query hc is not evidence that the supervisor stopped.
                 stopped = False
-            status, page = render(questions, match[1], stopped)
+            status, page = render(questions, match[1], stopped, self.server.owner is not None)
         except hc.ERRORS:
             return self.reply(503, "読み込めませんでした。".encode())
         self.reply(status, page.encode(), "text/html")
@@ -153,6 +170,7 @@ def serve():
         require(not STOP.exists(), "stopped")
         initial = version()
         local = listen(stack, selector, "127.0.0.1", "localhost", int(os.getenv("MGR_WEB_PORT", "47361")))
+        messages.resume()
         mobile = None
         retry_at = 0
         try:
@@ -288,7 +306,59 @@ def deadline(value):
     return value
 
 
-def detail(q):
+def listing(inbox, number):
+    active = {n for n, _, _ in inbox.user_questions()}
+    threads = {r["question"]: r for r in messages.records()}
+    current, done = [], []
+    for d in inbox.items:
+        for q in d["questions"]:
+            n = q.get("number")
+            r = threads.get(q.get("id"), {})
+            answer = q.get("answer") or {}
+            if not n or (n not in active and not r and not (answer.get("by") == "user" and q.get("title"))):
+                continue
+            row = (n, d["project"], dict(q, thread=r, revision=messages.revision(d, q),
+                                        receiver=d.get("receiver_ref", ""), done=n not in active))
+            if n in active or r.get("unread") or r.get("pending") or r.get("waiting"):
+                current.append(row)
+            else:
+                done.append((answer.get("at") or q.get("at", ""), row))
+    recent = sorted(done, reverse=True)
+    return sorted(current) + [row for i, (_, row) in enumerate(recent) if i < 20 or str(row[0]) == number]
+
+
+def controls(q):
+    r = q.get("thread", {})
+    pending = r.get("pending")
+    restored = r.get("restored", {})
+    state = dict(revision=q["revision"], pending=pending, restored=restored, unread=r.get("unread"),
+                 delivered=(q.get("answer") or {}).get("web_id"),
+                 receipts=list(r.get("receipts", {})), fixed=q["scene"] in FIXED,
+                 merge=q["scene"] == "merge_approval")
+    html = f'<section id="send" data-state="{escape(json.dumps(state))}">'
+    if pending:
+        choice = pending["choice"]
+        label = choice
+        if pending["revision"] == q["revision"]:
+            label = q.get("options", {}).get(choice, "" if choice else "確認済")
+        value = "\n".join(filter(None, (label, pending["text"], pending.get("comment"))))
+        html += f'<div class="message">{escape(value)}</div>'
+        html += '<p>送信保留中</p><button id="undo">取り消す</button>'
+    elif not q["done"]:
+        if q.get("options"):
+            html += '<label class="choice"><input type="radio" name="choice" value="other">自分の言葉で答える</label>'
+            html += '<textarea id="words" placeholder="回答に添える文" aria-label="回答に添える文"></textarea>'
+        html += '<button id="answer">' + ("この答えを送る" if q.get("options") else "確認済") + '</button>'
+    html += '<p id="error" role="alert"></p><p id="draft"></p><h2>質問・コメント</h2>'
+    for m in r.get("messages", []):
+        who = "あなた" if m["by"] == "user" else "統括役"
+        html += f'<p class="meta">{who}</p><div class="message">{escape(m["text"])}</div>'
+    if r.get("waiting"):
+        html += '<p class="meta">返事を待っています</p>'
+    return html + '<textarea id="talk" aria-label="質問・コメント"></textarea><button id="comment">送る</button></section>'
+
+
+def detail(q, phone=False):
     body = markup(q["body"])
     if q.get("web_note"):
         body = markup(q["web_note"]) + f"<details><summary>元の質問</summary>{body}</details>"
@@ -296,31 +366,66 @@ def detail(q):
         if q.get(key):
             value = deadline(q[key]) if key == "due" else q[key]
             body += f'<p class="meta">{label}　{escape(value)}</p>'
+    r = q.get("thread", {})
+    writable = phone and messages.supported(q)
+    editing = writable and not q.get("done") and not r.get("pending")
     for key, label in q.get("options", {}).items():
-        body += f'<div class="choice"><b>{escape(key)}</b><span>{escape(label)}</span></div>'
+        if editing:
+            body += (f'<label class="choice"><input type="radio" name="choice" value="{escape(key)}">'
+                     f'<span><b>{escape(key)}</b>　{escape(label)}</span></label>')
+        else:
+            body += f'<div class="choice"><b>{escape(key)}</b><span>{escape(label)}</span></div>'
+    if r.get("failure"):
+        reason = "先に回答が届いたか、質問が閉じました" if r["failure"] == "closed" else "内容か対象が変わりました"
+        body += f'<p class="warn">この回答は使っていません。{reason}。</p>'
+    if q.get("done"):
+        answer = q.get("answer") or {}
+        if answer.get("via") == "web":
+            body += f'<p>担当に渡りました。担当のタブ　{escape(q["receiver"])}</p>'
+        body += f'<p class="message">{escape(answer.get("text", "終了しました"))}</p>'
+    if writable:
+        return f'<div class="point">{body}</div>' + controls(q)
+    for m in r.get("messages", []):
+        who = "あなた" if m["by"] == "user" else "統括役"
+        body += f'<p class="message">{who}　{escape(m["text"])}</p>'
     where = "統括役のタブで答える"
     if q["scene"] == "cli_prompt":
         where = "確認画面のある端末で操作する"
     elif q.get("github_only"):
         where = "GitHub で操作する"
+    if q.get("done"):
+        where = ""
     return f'<div class="point">{body}</div><p class="block">{where}</p>'
 
 
-def render(questions, number, stopped):
-    groups = {"答える": [], "作業する": []}
+def render(questions, number, stopped, phone=False):
+    groups = {"答える": [], "作業する": [], "済んだもの": []}
     selected = ""
     for n, project, q in questions:
         title = escape(q.get("title") or " ".join(q["body"].splitlines())[:40])
         meta = f'<span class="meta">{n}　{escape(project)}</span>'
+        thread = q.get("thread", {})
+        if thread.get("unread"):
+            meta += "　返事あり"
+        elif thread.get("pending"):
+            meta += "　送信保留中"
+        elif thread.get("waiting"):
+            meta += "　返事を待っています"
+        elif thread.get("failure"):
+            meta += "　回答未使用"
         current = ""
         if str(n) == number:
             current = ' aria-current="page"'
-            selected = f"{meta}<h1>{title}</h1>" + detail(q)
-        rows = groups["答える" if q.get("options") else "作業する"]
+            selected = f"{meta}<h1>{title}</h1>" + detail(q, phone)
+        group = "答える" if q.get("options") else "作業する"
+        rows = groups["済んだもの" if q.get("done") and not thread.get("unread") else group]
         rows.append(f'<li><a href="/i/{n}"{current}>{meta}<strong>{title}</strong></a></li>')
     nav = '<p class="warn">統括役が止まっています。</p>' if stopped else ""
-    nav += f"<h1>あなたの番 {len(questions)}件</h1>" if questions else "<h1>すべて済みました</h1>"
+    count = len(questions) - len(groups["済んだもの"])
+    nav += f"<h1>あなたの番 {count}件</h1>" if count else "<h1>すべて済みました</h1>"
     for label, rows in groups.items():
+        if not rows and label == "済んだもの":
+            continue
         nav += f'<section class="group"><h2>{label}<span>{len(rows)}件</span></h2>'
         nav += '<ul class="rows">' + "".join(rows) + "</ul></section>"
     status = 200
@@ -333,7 +438,7 @@ def render(questions, number, stopped):
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>あなたの番</title><link rel="stylesheet" href="/style.css">
-<script src="/copy.js" defer></script></head>
+<script src="/copy.js" defer></script><script src="/send.js" defer></script></head>
 <body data-view="{view}"><div id="app"><nav id="list" aria-label="一覧">{nav}</nav>
 <main id="item"><a class="back" href="/">‹ 一覧</a>{selected}</main></div></body></html>"""
 

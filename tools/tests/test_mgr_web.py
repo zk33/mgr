@@ -1,11 +1,16 @@
-"""Read-only inbox and phone admission, without a Tailscale listener."""
+"""Inbox, delayed answers and phone admission, without a Tailscale listener."""
+from io import BytesIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_mgr_sup import sup
 
 web = sup.web
+messages = web.messages
 
 
 class TestWeb(unittest.TestCase):
@@ -14,9 +19,9 @@ class TestWeb(unittest.TestCase):
                         web_note="補足", options={"a": "yes", "b": "no"})
         item = dict(state="question", project="example", questions=[question])
         portfolio = SimpleNamespace(closing=set(), policy={"supervisor_answers": []})
-        with patch.object(web.directives, "records", return_value=[item]), \
-                patch.object(web.directives, "save") as save:
-            inbox = web.directives.Inbox(portfolio, read_only=True)
+        with patch.object(sup.directives, "records", return_value=[item]), \
+                patch.object(sup.directives, "save") as save:
+            inbox = sup.directives.Inbox(portfolio, read_only=True)
             status, html = web.render(inbox.user_questions(), "1", True)
             save.assert_not_called()
         self.assertEqual(status, 200)
@@ -66,3 +71,165 @@ class TestWeb(unittest.TestCase):
             self.assertFalse(web.allowed(server, "100.64.0.2", [server.host], ["http://other"]))
             peer["Node"]["User"] = 2
             self.assertFalse(web.allowed(server, "100.64.0.2", [server.host], None))
+
+
+class TestMessages(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.q = dict(id="q", number=1, scene="must_stop", title="確認", options=dict(a="はい", b="いいえ"),
+                      body="質問", answer=None, answerer="user", target="対象")
+        self.d = dict(id="d", state="question", project="example", questions=[self.q], history=[dict(at="0")])
+        for module, name, value in (
+            (messages, "FILES", Path(tmp.name)), (messages, "state_lock", sup.nullcontext),
+            (messages, "schedule", Mock()), (messages, "find", lambda n: (self.d, self.q)),
+            (sup.directives, "records", lambda: [self.d]), (sup.directives, "save", lambda d: None)
+        ):
+            change = patch.object(module, name, value)
+            change.start()
+            self.addCleanup(change.stop)
+        self.data = dict(action="answer", choice="a", text="", id="first", revision=messages.revision(self.d, self.q))
+
+    def test_delivery(self):
+        messages.submit(1, self.data)
+        messages.submit(1, self.data)
+        messages.schedule.assert_called_once_with(1, "first")
+        messages.resume()
+        self.assertEqual(messages.schedule.call_count, 2)
+        messages.submit(1, dict(action="undo", id="first"))
+        messages.submit(1, dict(self.data, id="second"))
+        messages.deliver(1, "first")
+        self.assertIsNone(self.q["answer"])
+        messages.deliver(1, "second")
+        answer = self.q["answer"]
+        self.assertEqual((answer["via"], answer["by"], answer["quote"]), ("web", "user", "はい"))
+        with self.assertRaises(sup.hc.Failure):
+            messages.submit(1, dict(action="undo", id="second"))
+
+    def test_changes(self):
+        messages.submit(1, self.data)
+        self.q.update(web_note="変更")
+        messages.deliver(1, "first")
+        self.assertIsNone(self.q["answer"])
+        self.assertEqual(messages.load(messages.path(1))["restored"], self.data)
+        with self.assertRaises(sup.hc.Failure):
+            messages.submit(1, dict(self.data, id="next"))
+
+    def test_merge(self):
+        self.d.update(state="pr", root="root", pr="url", sha="a"*40)
+        self.q.update(scene="merge_approval", target="url " + self.d["sha"])
+        self.data.update(revision=messages.revision(self.d, self.q))
+        for extra in (dict(text="条件"), dict(comment="条件"), dict(choice=None)):
+            with self.assertRaises(sup.hc.Failure):
+                messages.submit(1, dict(self.data, **extra))
+        messages.submit(1, self.data)
+        with patch.object(sup.directives, "query_pr", return_value=("sha_changed", None)):
+            messages.deliver(1, "first")
+        self.assertIsNone(self.q["answer"])
+        self.assertEqual(self.q["reason"], "sha_changed")
+
+    def test_comment(self):
+        comment = dict(action="comment", text="許可", id="comment", revision=self.data["revision"])
+        messages.submit(1, comment)
+        messages.submit(1, comment)
+        self.assertEqual(messages.waiting(), [1])
+        self.assertEqual(len(list(messages.alerts(consume=True))), 1)
+        self.assertFalse(list(messages.alerts(consume=True)))
+        self.assertEqual(messages.waiting(), [1])
+        messages.command(SimpleNamespace(action=None, number=None, file=None))
+        reply = messages.FILES / "reply"
+        reply.write_text("返事")
+        messages.command(SimpleNamespace(action="reply", number=1, file=reply))
+        self.assertFalse(messages.waiting())
+        self.assertEqual(messages.load(messages.path(1))["unread"], 2)
+        self.assertIsNone(self.q["answer"])
+
+    def test_followup_during_reply(self):
+        self.q["scene"] = "other"
+        revision = messages.revision(self.d, self.q)
+        read = SimpleNamespace(action=None, number=None, file=None)
+        reply = SimpleNamespace(action="reply", number=1, file=messages.FILES / "reply")
+        reply.file.write_text("返事")
+        messages.submit(1, dict(action="comment", text="最初", id="start", revision=revision))
+        for attached in (False, True):
+            messages.command(read)
+            list(messages.alerts(consume=True))
+            if attached:
+                messages.submit(1, dict(self.data, revision=revision, comment="添付", comment_id="attached"))
+                messages.deliver(1, "first")
+            else:
+                messages.submit(1, dict(action="comment", text="追伸", id="extra", revision=revision))
+            messages.command(reply)
+            self.assertEqual(messages.waiting(), [1])
+            self.assertEqual(len(list(messages.alerts(consume=True))), 1)
+            self.assertFalse(list(messages.alerts(consume=True)))
+            thread, = messages.command(read)
+            self.assertEqual(thread["messages"][-1]["through"], len(thread["messages"]) - 2)
+        messages.command(reply)
+        self.assertFalse(messages.waiting())
+
+    def test_comment_retry_with_answer(self):
+        self.q["scene"] = "other"
+        revision = messages.revision(self.d, self.q)
+        comment = dict(action="comment", id="note", text="補足", revision=revision)
+        answer = dict(self.data, revision=revision, comment="補足", comment_id="note")
+        messages.submit(1, comment)
+        with self.assertRaises(sup.hc.Failure):
+            messages.submit(1, answer)
+        answer["comment_id"] = comment["id"] = "next"
+        messages.submit(1, answer)
+        with self.assertRaises(sup.hc.Failure):
+            messages.submit(1, comment)
+        messages.deliver(1, answer["id"])
+        messages.submit(1, comment)
+        self.assertEqual(len(messages.load(messages.path(1))["messages"]), 2)
+
+    def test_unsupported(self):
+        for change in (dict(github_only=True), dict(title=""), dict(scene="cli_prompt")):
+            q = dict(self.q, **change)
+            with patch.object(messages, "find", return_value=(self.d, q)):
+                with self.assertRaises(sup.hc.Failure):
+                    messages.submit(1, dict(self.data, revision=messages.revision(self.d, q)))
+        self.assertFalse(messages.path(1).exists())
+
+    def test_work_and_competing_answer(self):
+        self.q["options"] = {}
+        data = dict(self.data, choice=None, text="作業しました", revision=messages.revision(self.d, self.q))
+        messages.submit(1, data)
+        self.q["answer"] = dict(by="user", via="manager")
+        messages.deliver(1, data["id"])
+        self.assertEqual(self.q["answer"]["via"], "manager")
+        self.assertEqual(messages.load(messages.path(1))["restored"]["text"], data["text"])
+        self.q["answer"] = None
+        messages.submit(1, dict(data, id="again"))
+        messages.deliver(1, "again")
+        self.assertEqual(self.q["answer"]["text"], "確認済\n作業しました")
+
+    def test_post_admission(self):
+        from email.message import Message
+        server = SimpleNamespace(host="example:59572", owner=1, server_address=("100.64.0.1", 59572))
+        handler = SimpleNamespace(server=server, headers=Message(), client_address=("100.64.0.2", 1),
+                                  path="/i/1", reply=Mock())
+        handler.headers["Host"] = server.host
+        with patch.object(web, "tailscale", side_effect=OSError):
+            web.Handler.do_POST(handler)
+            handler.reply.assert_called_with(403)
+            handler.headers["Origin"] = "http://" + server.host
+            web.Handler.do_POST(handler)
+            handler.reply.assert_called_with(403)
+            server.owner = None
+            handler.client_address = ("127.0.0.1", 1)
+            web.Handler.do_POST(handler)
+            handler.reply.assert_called_with(403)
+        server.owner = 1
+        handler.client_address = ("100.64.0.2", 1)
+        raw = json.dumps(self.data).encode()
+        handler.headers["Content-Type"] = "application/json"
+        handler.headers["Content-Length"] = str(len(raw))
+        handler.rfile = BytesIO(raw)
+        peer = dict(Node=dict(User=1), UserProfile=dict(ID=1, LoginName="a"))
+        with patch.object(web, "tailscale", return_value=peer), patch.object(web, "state_lock", sup.nullcontext):
+            web.Handler.do_POST(handler)
+            handler.reply.assert_called_with(200, b"saved")
+        self.assertIsNone(self.q["answer"])
+        self.assertEqual(messages.load(messages.path(1))["pending"], self.data)
