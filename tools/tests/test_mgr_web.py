@@ -24,7 +24,7 @@ class TestWeb(unittest.TestCase):
 
     def test_read_only(self):
         question = dict(scene="other", at="1", answer=None, body="<script>\n1. one\n2. two",
-                        web_note="補足", options={"a": "yes", "b": "no"})
+                        web_note="補足", rev=2, account="<例>", options={"a": "yes", "b": "no"})
         item = dict(state="question", project="example", questions=[question])
         portfolio = SimpleNamespace(closing=set(), policy={"supervisor_answers": []})
         with TemporaryDirectory() as tmp, patch.object(sup.directives, "WEB", Path(tmp)), \
@@ -34,6 +34,8 @@ class TestWeb(unittest.TestCase):
             status, html = web.render(inbox.user_questions(), "1", True)
             save.assert_not_called()
         self.assertEqual(status, 200)
+        self.assertIn("実行するアカウント　&lt;例&gt;", html)
+        self.assertIn("第2版", html)
         self.assertIn("補足</p><details><summary>元の質問", html)
         self.assertIn("&lt;script&gt;", html)
         self.assertIn('<li value="2">two</li></ol>', html)
@@ -119,6 +121,19 @@ class TestMessages(unittest.TestCase):
             self.assertIn("担当のタブ　担当者", web.detail(q))
         with self.assertRaises(sup.hc.Failure):
             messages.submit(1, dict(action="undo", id="second"))
+
+    def test_replace(self):
+        messages.submit(1, self.data)
+        self.q.update(rev=2)
+        messages.deliver(1, "first")
+        self.assertEqual(messages.load(messages.path(1))["failure"], "changed")
+        with self.assertRaises(sup.hc.Failure) as error:
+            messages.submit(1, dict(self.data, id="stale"))
+        self.assertEqual(error.exception.data["cause"], "changed")
+        self.assertIsNone(self.q["answer"])
+        messages.submit(1, dict(self.data, id="new", revision=messages.revision(self.d, self.q)))
+        messages.deliver(1, "new")
+        self.assertEqual(self.q["answer"]["web_id"], "new")
 
     def test_changes(self):
         messages.submit(1, self.data)

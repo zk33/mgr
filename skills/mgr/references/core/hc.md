@@ -135,18 +135,19 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 - `received` なら[起票と記録](manager.md#統括役からの依頼)を済ませ、`update <ID> --state accepted --task <タスク名>` の後に登録する。受けるかどうかが問題なら尋ねずに `update <ID> --state declined --note <理由>`。
 - 直接の仕事は `direct --task <タスク名> --file <経緯>` の `id` に登録する。マージ確認は `--task '<タスク名> PR<番号>'` の別記録に置く。作業が残らない記録は、ほかが回答・PR 待ちでも `done` にする。後の質問は同名で作り直す。
-- `accepted`・`question` ではそのまま `ask` を使う。未回答が残る間は `question`、回答・取り下げ・自動終了で全件解消すると `accepted` に戻る。
+- `accepted`・`question` で `ask` を使う。未回答がなくなると `accepted` に戻る。
 - `pr` のマージ確認は登録済み。依頼の別の質問は `update <ID> --state accepted --task <タスク名>` で戻してから登録する。別の依頼が進行中で戻せない間は尋ねない。
-- ユーザーのマージ待ちは `update <ID> --state pr --title <題名> --pr <URL> --sha <head SHA> --decisions <JSON>` でマージ確認を置く。選択肢は自動で付く（`github_only` は作業）。`ask --scene merge_approval` と、旧形式の `question` にある同場面への回答は `use_pr` で拒否される。旧質問があれば `withdraw` で取り下げ、検査済みの版を上記の更新で登録する。本番 deploy が伴えば `--note` に明記する。`github_only: true` なら「マージして」と言われても回答登録やマージをせず、ユーザーに GitHub でのマージを案内する。manager が合格後そのままマージする場合は pr にしない。
+- 本人のマージ待ちは `update <ID> --state pr --title <題名> --pr <URL> --sha <head SHA> --decisions <JSON>` で登録。選択肢は自動（`github_only` は作業）。`ask --scene merge_approval` と旧 `question` の同場面への回答は `use_pr` で拒否。旧質問は `withdraw` し、検査済みの版を上記で登録。本番 deploy は `--note` に明記。`github_only: true` は依頼されても回答登録・マージ禁止。本人に GitHub でのマージを案内。合格後 manager がマージするなら pr にしない。
 - pr・done・failed は `--decisions` 必須。B の判断を JSON 配列（各件に `what`、`why`、`impact`、`revert`）かそのファイルのパスで渡す。判断がなければ `--decisions '[]'`。`missing` は補い再実行する。
 - マージ確認以外は[場面の表](autonomy.md#自動での判断)に従い `ask <ID> --scene <キー> --title <題名> [--option <文言> ...] --file <本文>`。操作承認は1件に絞り版や SHA まで指定する（`must_stop` は `--target` 必須）。
-- `cli_prompt` は確認端末ごとに1件、`--terminal <ref>` 必須。画面の文と選択肢はツールが付ける。本文に操作、対象（画面にないスクリプトの中身等も）、理由、許可の影響と復元可否、断った場合の進め方を書く。認証情報が映れば `--no-screen` を付け、値は書かない。
-- 題名は40字以内。判断は選択肢を2〜4個、作業はなし。`cli_prompt` に `--option` は付けない。`--title` と `--option` は各1行で番号や記号を付けない。
-- その件だけで分かるよう、場面、現状、各案の影響、推奨案と理由、全手順を書く。
-- 作業には時刻・期限を付けず、待機の要否を手順内で確かめられるようにし、遅れの影響は事実だけを書く。
-- 内部 ID は伏せ、登録結果の `number` を示す。内容・対象の修正は取り下げて新規採番。判断の期限は `--due <時差付きの ISO 8601 日時>` で指定し、[作業に応じた受付](manager.md#統括役からの依頼)で待つ。
-- `2a` は番号2の a（行順・内部 ID 末尾は不可）。`14 a、12 b` は空白区切りも可。`14a`・全角・大文字も同じ。先頭の Q は無視。番号なし・言葉だけでも対象と選択が一意なら受け、曖昧なら聞き直す。「全部OK」は不可。`quote_mismatch` は原文を変えず聞き直す。
-- `cli_prompt`・`github_only` を除き、このタブの回答は1件ずつ `answer <番号> --file <JSON>` で記録・受領し、先着を上書きしない。各 `quote` に同じ返答全文を原文で入れる。`choice` は選択肢の記号、`text` は補足。該当なしは `choice` を `other`、選択肢なしは `choice` を省き、両方とも `text` 必須。
+- `cli_prompt` は確認端末ごとに1件、`--terminal <ref>` 必須。画面の文と選択肢は自動。本文に操作、対象（画面にないスクリプトの中身等も）、理由、許可の影響と復元可否、断った場合の進め方を書く。認証情報が映れば `--no-screen` を付け、値は書かない。
+- `--title` は40字以内。`--option` は判断で2〜4個、作業・`cli_prompt` では省略。各1行、番号・記号なし。
+- 1件ごとに場面、現状、各案の影響、推奨案と理由、全手順を書く。
+- 作業・`cli_prompt`・`github_only` の `pr` は `--account <サービスか機器と確認済みのアカウント名>` 必須。
+- 作業は時刻・期限なし。待機の要否を手順で確かめられるようにし、遅れの影響は事実だけを書く。
+- 内部 ID は伏せ、`number` と第2版以降は版も示す。未回答の修正は全項目付きの `ask --replace <質問ID>`（同じ番号）。判断の期限は `--due <時差付きの ISO 8601 日時>` で指定し、[作業に応じた受付](manager.md#統括役からの依頼)で待つ。
+- `2a` は番号2の a（行順・内部 ID 末尾は不可）。`14 a、12 b`（空白区切り・全角・大文字・先頭の Q も可）。番号なしでも対象と選択が一意なら受け、曖昧なら聞き直す。「全部OK」は不可。`quote_mismatch` は原文を変えず聞き直す。
+- `cli_prompt`・`github_only` を除き、このタブの回答は1件ずつ `answer <番号> --file <JSON>` で記録・受領し、先着を上書きしない。`第N版` は見せた版を `--rev N` で付け、`question_changed` なら聞き直す。各 `quote` は返答原文の全文。`choice` は記号、`text` は補足。該当なし（`choice` は `other`）と選択肢なし（`choice` 省略）は `text` 必須。
 
 ### 回答の受け取り
 

@@ -88,9 +88,17 @@ def assign(project, body, condition, goal_hash, supervisor, manager, *, task=Non
 
 
 def ask(item, scene, body, target, policy, number, title, options, *, merge=False, github_only=False,
-        terminals=None, due=None, prompt=None):
+        terminals=None, due=None, prompt=None, account=None, replace=None):
     check_corrections(item)
     require(merge or scene != "merge_approval", "use_pr")
+    questions = item["questions"]
+    if replace is not None:
+        index = next((i for i, old in enumerate(questions) if matches(old, replace)), None)
+        require(index is not None and questions[index].get("scene") != "merge_approval", "transition")
+        old = questions[index]
+        require(not old.get("closed"), "closed")
+        require(not old["answer"], "answered")
+        require(item["state"] == "question", "transition")
     required = ("scene", "body", "target") if scene == "must_stop" or merge else ("scene", "body")
     fields(dict(scene=scene, body=body, target=target), required)
     require(scene in SCENES | FIXED)
@@ -102,6 +110,10 @@ def ask(item, scene, body, target, policy, number, title, options, *, merge=Fals
     q = dict(id=qid, number=number, title=title, options=dict(zip("abcd", options)),
              scene=scene, target=target, body=body, answer=None, at=stamp(), github_only=github_only,
              answerer="supervisor" if item["kind"] != "direct" and scene in policy["supervisor_answers"] else "user")
+    if not options or account is not None:
+        fields(dict(account=account), ("account",))
+        require(account.splitlines() == [account])
+        q["account"] = account
     if terminals:
         q["terminals"] = terminals
     if prompt:
@@ -114,11 +126,20 @@ def ask(item, scene, body, target, policy, number, title, options, *, merge=Fals
         except ValueError:
             require(False)
         q["due"] = due
-    item["questions"].append(q)
+    if replace is None:
+        questions.append(q)
+    else:
+        previous = old.copy()
+        history = previous.pop("previous", [])
+        q.update(id=old["id"], number=old["number"], rev=old.get("rev", 1) + 1,
+                 previous=[*history, previous])
+        if old["answerer"] == "user":
+            q.update(user_only=True, answerer="user")
+        questions[index] = q
     if not merge and item["state"] == "accepted":
         move(item, "question")
     save(item)
-    return dict(question_id=qid, answerer=q["answerer"], number=number)
+    return dict(question_id=q["id"], answerer=q["answerer"], number=q["number"], rev=q.get("rev", 1))
 
 
 def pending(item):
@@ -278,6 +299,8 @@ def check_quote(quote, number, choice, *, strict=False):
 
 
 def answer(item, q, args, policy, manager=None, *, web=None):
+    if web is None and args.rev != q.get("rev", 1):
+        raise hc.Failure("rejected", 1, cause="question_changed", rev=q.get("rev", 1))
     by = "user" if manager else args.by
     require(by == "user" or item.get("kind") != "direct", "not_allowed")
     require(not q.get("github_only"), "github_only")
@@ -313,7 +336,7 @@ def answer(item, q, args, policy, manager=None, *, web=None):
                     check_quote(quote, q["number"], choice, strict=q["scene"] in FIXED)
     if by == "supervisor":
         require(q["scene"] in SCENES and q["scene"] in policy["supervisor_answers"]
-                and not q.get("escalated") and not q.get("unattended"), "not_allowed")
+                and not (q.get("escalated") or q.get("unattended") or q.get("user_only")), "not_allowed")
         values = fields(data, ("text", "why", "impact", "revert"))
         item["decisions"].append(decision(dict(values, what=values["text"]), item["project"], by))
         values["quote"] = None
@@ -401,7 +424,8 @@ def update(item, args, inbox):
         target = item["pr"] + " " + item["sha"]
         options = [] if github_only else ["この版を取り入れる(マージする)", "直してほしい", "取りやめる"]
         ask(item, "merge_approval", f"{target} をマージしますか？\n{args.note or ''}", target,
-            inbox.portfolio.policy, inbox.next_number, args.title, options, merge=True, github_only=github_only)
+            inbox.portfolio.policy, inbox.next_number, args.title, options, merge=True, github_only=github_only,
+            account=args.account if github_only else None)
         return dict(item, number=inbox.next_number)
     save(item)
     return item
@@ -839,7 +863,7 @@ class Inbox:
                 allowed = (d.get("kind") != "direct" and d["project"] not in portfolio.closing
                            and q["scene"] in portfolio.policy["supervisor_answers"])
                 q["answerer"] = "supervisor" if allowed and not (
-                    q.get("escalated") or q.get("unattended")) else "user"
+                    q.get("escalated") or q.get("unattended") or q.get("user_only")) else "user"
         for d, q in sorted(legacy, key=lambda pair: pair[1]["at"]):
             q["number"] = self.next_number
             self.next_number += 1

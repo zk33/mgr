@@ -49,6 +49,8 @@ def arguments(argv, manager):
         ask.add_argument("--terminal", action="append", default=[])
         ask.add_argument("--no-screen", action="store_true")
         ask.add_argument("--due")
+        ask.add_argument("--account")
+        ask.add_argument("--replace")
         withdraw = commands.add_parser("withdraw")
         withdraw.add_argument("id")
         withdraw.add_argument("--answered", action="store_true")
@@ -58,7 +60,7 @@ def arguments(argv, manager):
         update = commands.add_parser("update")
         update.add_argument("id")
         update.add_argument("--state", required=True)
-        for name in ("task", "pr", "sha", "note", "decisions", "issue", "title"):
+        for name in ("task", "pr", "sha", "note", "decisions", "issue", "title", "account"):
             update.add_argument("--" + name)
     else:
         handoff = commands.add_parser("handoff").add_subparsers(dest="action", required=True)
@@ -121,6 +123,7 @@ def arguments(argv, manager):
         report.add_argument("--file", type=Path)
     answer = commands.add_parser("answer")
     answer.add_argument("id")
+    answer.add_argument("--rev", type=int, default=1)
     answer.add_argument("--file", type=Path, required=True)
     if not manager:
         answer.add_argument("--by", choices=("supervisor", "user"), required=True)
@@ -282,7 +285,10 @@ def status(portfolio, inbox, samples, count, rates, trackers, after_work):
 
 
 def question_state(q):
-    return [q["answerer"], q.get("escalated"), q.get("unattended")]
+    state = [q["answerer"], q.get("escalated"), q.get("unattended")]
+    if "rev" in q:
+        state.append(q["rev"])
+    return state
 
 
 def acknowledge(item, question=None):
@@ -369,6 +375,8 @@ def show_inbox(inbox, number):
     for n, project, q in inbox.user_questions():
         title = q.get("title") or " ".join(q["body"].splitlines())[:40]
         heading = f"{n}　{project}　{title}"
+        if "rev" in q:
+            heading += f'　第{q["rev"]}版'
         options = q.get("options", {})
         legacy = "title" not in q and q["scene"] != "cli_prompt" and not q.get("github_only")
         decision = bool(options) or legacy
@@ -378,6 +386,8 @@ def show_inbox(inbox, number):
             groups["判断" if decision else "作業"].append(f"{heading}　{elapsed}")
         elif str(n) == number:
             lines = [heading, q["body"]]
+            if q.get("account"):
+                lines.append(f'実行するアカウント　{q["account"]}')
             if q.get("prompt"):
                 lines.extend(["確認画面の文", q["prompt"]["text"]])
             lines.extend(f"{letter}　{label}" for letter, label in options.items())
@@ -717,7 +727,8 @@ def manager_command(args, space, token, portfolio, observations):
             ref, = targets
             prompt = directives.capture(space, ref, targets[ref])
         return directives.ask(item, args.scene, args.file.read_text(), args.target, policy,
-                              inbox.next_number, args.title, args.option, terminals=refs, due=args.due, prompt=prompt)
+                              inbox.next_number, args.title, args.option, terminals=refs, due=args.due, prompt=prompt,
+                              account=args.account, replace=args.replace)
     if item["state"] == "pr" and args.state == "accepted" and item["kind"] != "direct":
         require(not any(d["state"] in directives.ACTIVE and d["kind"] != "direct" for d in items), "busy")
     if args.state == "pr" and text(args.pr):
