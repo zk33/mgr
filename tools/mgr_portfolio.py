@@ -16,6 +16,8 @@ STATE = hc.BASE / "supervisor"
 REFS = Path(__file__).resolve().parents[1] / "skills/mgr-supervisor/references"
 APPROVALS = STATE / "approvals.json"
 MAIN = "refs/remotes/origin/main"
+LEARNED = "learned.md"
+LEARNED_LIMIT = 4000
 DIRECTIVE_ID = re.compile(r"D-\d{8}-\d{3,}")
 ID = re.compile(r"(?!D-\d{8}-\d{3,}$)[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 REPO = re.compile(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+")
@@ -187,7 +189,7 @@ def policy(raw):
 
 
 def allowed(name):
-    return name in ("portfolio.json", "README.md", "policy.md", "policy.json") or bool(
+    return name in ("portfolio.json", "README.md", "policy.md", "policy.json", LEARNED) or bool(
         re.fullmatch(r"goals/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.md", name))
 
 
@@ -234,7 +236,7 @@ def snapshot(config, rev):
         else:
             require(all(text(sections.get(k)) for k in ("目的", "達成条件")))
         projects[key] = dict(item, root=folder, supplement=goal)
-    return projects, values, changes, files.get("policy.md", "")
+    return projects, values, changes, files.get("policy.md", ""), files.get(LEARNED, "")
 
 
 def fetch(root, key, minutes, force=False):
@@ -288,7 +290,7 @@ class Portfolio:
         self.projects = {}
         self.policy, self.changes = policy("{}")
         self.policy["supervisor_answers"] = []
-        self.instructions = ""
+        self.instructions = self.learned = ""
         self.error = None
         self.root = self.approved = None
         self.latest = None
@@ -307,7 +309,8 @@ class Portfolio:
             self.latest = revision(self.root, MAIN)
             require(self.approved, "unapproved")
             require(revision(self.root, self.approved) == self.approved, "missing_commit")
-            self.projects, self.policy, self.changes, self.instructions = snapshot(self.config, self.approved)
+            self.projects, self.policy, self.changes, self.instructions, self.learned = snapshot(
+                self.config, self.approved)
         except hc.ERRORS as exc:
             self.error = getattr(exc, "data", {}).get("cause", "invalid")
             # Existing tasks must still be able to get user answers.
@@ -477,13 +480,13 @@ class Portfolio:
         require(not self.approved or self.approved == head, "behind")
         return head, latest
 
-    def candidate(self, head):
+    def candidate(self, head, permitted=allowed):
         root = self.root
         # Check staged, unstaged and untracked paths before touching the index.
         paths = working_changes(root)
         paths.update(git(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0"))
         paths.discard("")
-        require(all(allowed(name) for name in paths), "unexpected_file")
+        require(all(permitted(name) for name in paths), "unexpected_file")
         require(all(not (Path(root) / name).is_symlink() for name in paths), "unexpected_file")
         # Validate the exact candidate tree without staging unapproved files on failure.
         with tempfile.TemporaryDirectory(dir=STATE) as folder:
@@ -493,7 +496,7 @@ class Portfolio:
                 git(root, "add", "-A", "--", *sorted(paths), index=index)
             tree = git(root, "write-tree", index=index).strip()
         changed = git(root, "diff", "--name-only", "-z", "--no-renames", head, tree, "--")
-        require(all(allowed(n) for n in changed.split("\0") if n), "unexpected_file")
+        require(all(permitted(n) for n in changed.split("\0") if n), "unexpected_file")
         return tree, bool(changed)
 
     def draft(self):
@@ -502,8 +505,11 @@ class Portfolio:
         snapshot(self.config, tree)
         return self.home_diff(tree)
 
-    def save(self, target, quote, retry):
-        if retry:
+    def save(self, target, quote, retry, learned=False):
+        if learned:
+            require(not target and quote is None and not retry)
+            require(not self.error, self.error)
+        elif retry:
             require(not target and quote is None and self.approved and self.unpushed)
         else:
             require(text(target) and text(quote))
@@ -512,12 +518,16 @@ class Portfolio:
         if retry:
             require(head == self.approved, "changed")
             return self.publish(head, latest)
-        tree, changed = self.candidate(head)
-        require(tree == target, "changed")
+        tree, changed = self.candidate(head, LEARNED.__eq__ if learned else allowed)
+        if learned:
+            require(changed, "unchanged")
+            require(len(blob(root, tree, LEARNED) or "") <= LEARNED_LIMIT, "too_long")
+        else:
+            require(tree == target, "changed")
         projects = snapshot(self.config, tree)[0]
         if changed:
-            commit = git(root, "commit-tree", tree, "-p", head, "-m", "Update portfolio",
-                         "-m", quote).strip()
+            commit = git(root, "commit-tree", tree, "-p", head, "-m",
+                         *(("Update learnings",) if learned else ("Update portfolio", "-m", quote))).strip()
             git(root, "update-ref", "refs/heads/main", commit, head)
             head = commit
             git(root, "read-tree", head)

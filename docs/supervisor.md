@@ -1,6 +1,6 @@
 # 統括役（mgr-supervisor）
 
-統括役は、複数のリポジトリの manager に、goal から逆算した作業を順に依頼する。起票、実装、レビュー、PR は、これまでどおり各リポジトリの manager が行う。この文書は利用者向けの説明で、規範の正本は [mgr-supervisor の SKILL.md](../skills/mgr-supervisor/SKILL.md) と [mgr の core](../skills/mgr/references/core/AGENTS.md) である。
+統括役は、複数のリポジトリの manager に、goal から逆算した作業を順に依頼する。起票、実装、レビュー、PR は、これまでどおり各リポジトリの manager が行う。規範の正本は [mgr-supervisor の SKILL.md](../skills/mgr-supervisor/SKILL.md) と [mgr の core](../skills/mgr/references/core/AGENTS.md) である。
 
 **同時に進める数、1日の件数、利用率に固定の上限はない。** 統括役の判断によっては、CLI の利用枠を短時間で使い切ることがある。止め方は[一時停止と再開](#一時停止と再開)を参照する。
 
@@ -161,13 +161,14 @@ goal の変更や承認は、統括役のタブで直接伝える。別の端末
 
 ## 調整
 
-統括役のタブで「この種類の質問は毎回聞いて」「報告は週1回にして」のように伝える。変更前後を確かめて了承すると、次の判断から効く。PR や再起動は要らない。
+統括役のタブで「報告は週1回にして」のように伝える。変更前後を確かめて了承すると、次の判断から効く。
 
 | 変えるもの | 置き場所 |
 | --- | --- |
 | 統括役が答えてよい場面、報告の間隔、待ち時間 | 管理リポジトリの `policy.json` |
 | 割当ての考え方、作業の大きさ、答え方、報告の書き方 | 管理リポジトリの `policy.md` |
 | 対象、優先順位、goal | 管理リポジトリの `portfolio.json` と `goals/` |
+| 統括役が仕事で学んだこと | 管理リポジトリの `learned.md`（[了承なし](#統括役の学び)） |
 | マージ範囲 | 各リポジトリの `mgr_prompts/settings.yaml`（PR。[GitHub でマージする](#マージ範囲)） |
 | 統括役が起動する manager の CLI、モデル、effort | mgr の clone の `persona-llm-map.yaml`（[自分で編集する](#manager-の-cli-とモデル)） |
 | 統括役に任せられない場面などの固定の規則 | mgr リポジトリ（PR） |
@@ -176,11 +177,11 @@ goal の変更や承認は、統括役のタブで直接伝える。別の端末
 
 `policy.json` と `policy.md` には、初期値（[policy.json](../skills/mgr-supervisor/references/policy.json)、[policy.md](../skills/mgr-supervisor/references/policy.md)）から変えたものだけを書く。今の有効な値は `mgr-sup policy` で確かめられる。
 
-管理リポジトリを GitHub で編集した場合は、統括役が差分を示し、了承後に切り替わる。このとき手元の clone も同じ内容に更新される。手元の clone に了承していない commit があると切り替えは拒否されるので、clone では自分で commit せず、統括役のタブか GitHub で変える。
+管理リポジトリを GitHub で編集した場合は、統括役が差分を示し、了承後に手元の clone ごと切り替わる。手元の clone に了承していない commit があると切り替えは拒否されるので、clone では自分で commit せず、統括役のタブか GitHub で変える。
 
 ### 判断軸
 
-統括役が迷ったときに何を優先するかを、管理リポジトリの `policy.md` の `## 判断軸` に書ける。設定は任意で、今のファイルはそのまま使える。`policy.md` がなければ作成する。`mgr-sup init` の前に書いた内容も残る。[ひな形](../skills/mgr-supervisor/references/templates/policy.md)に沿って、短い名前、優先すること、あれば例外を1行にまとめる。
+統括役が迷ったときに何を優先するかを、管理リポジトリの `policy.md` の `## 判断軸` に書ける。設定は任意。[ひな形](../skills/mgr-supervisor/references/templates/policy.md)に沿って、短い名前、優先すること、あれば例外を1行にまとめる。
 
 | 考え方 | 記入例 |
 | --- | --- |
@@ -191,7 +192,11 @@ goal の変更や承認は、統括役のタブで直接伝える。別の端末
 
 軸がぶつかれば上の行を優先する。固定の規則、goal の達成条件と禁止事項、`policy.json` の回答範囲はどの軸よりも優先され、必要な承認や確認は省けない。
 
-初回に決めずに初期方針で始めてもよい。後から決めるときや変えるときも、統括役のタブで頼めば、統括役が会話の内容か、最大3つの短い質問への答えをもとに案を作る。統括役が `mgr-sup diff --draft` で差分を示し、了承後にだけ `mgr-sup save` で反映する。
+初回に決めなくてもよい。決めるときも変えるときも、統括役のタブで頼めば、会話か最大3つの短い質問への答えから案を作り、差分を示して了承後にだけ反映する。
+
+### 統括役の学び
+
+統括役は学んだことを出どころ付きで `learned.md` に書き、このファイルだけを了承なしで `main` に push する。次の統括役も読むが、固定の規則、goal、方針が優先する。直すには統括役に頼む。
 
 ### manager の CLI とモデル
 
