@@ -1861,13 +1861,29 @@ messages.deliver(number, "reply")
             self.assertEqual((answer["choice"], answer["text"], answer["quote"]), (letter, label, quote))
 
     def test_numbered_quote(self):
-        for quote in ("14a", "１４　Ａ", "Q14番はA", "14 a 12 b", "14a、14a", "進める", "1.2a", "12 a", "2a", "3a、14は進める"):
+        for quote in ("14a", "１４　Ａ", "Q14番はA", "14 a 12 b", "14a、14a", "進める", "1.2a"):
             with self.subTest(quote=quote):
                 sup.directives.check_quote(quote, 14, "a")
-        for quote in ("14 b", "3a、14b", "14a、14b", "Ｑ１４のＤ"):
+        for quote in ("12 a", "14 b", "2a", "3a、14b", "14a、14b", "Ｑ１４のＤ"):
             with self.subTest(quote=quote), self.assertRaises(sup.hc.Failure) as error:
                 sup.directives.check_quote(quote, 14, "a")
             self.assertEqual(error.exception.data["cause"], "quote_mismatch")
+
+    def test_mixed_quote(self):
+        for quote in ("3a、14は進める", "14は進める、3a", "３Ａ，Ｑ０１４番は進める",
+                      "3a 14 進める", "3a\n14:進める", "3a、12は戻す、14は進める。"):
+            with self.subTest(quote=quote):
+                sup.directives.check_quote(quote, 14, "a")
+                with self.assertRaises(sup.hc.Failure):
+                    sup.directives.check_quote(quote, 14, "a", strict=True)
+        for quote in ("3a", "14と15はb", "3a、もう1つは進める", "3a、14は進める、14もb",
+                      "3a、14は進める、14は戻す", "3a、14は進めるかどうか？"):
+            with self.subTest(quote=quote), self.assertRaises(sup.hc.Failure):
+                sup.directives.check_quote(quote, 14, "a")
+        for sep, reply in product(("、", ",", " ", "\n"), ("14:b", "14もb", "14はＢ", "14", "114は進める",
+                                                       "14と15はb", "14は b で進める", "1.14は進める")):
+            with self.subTest(sep=sep, reply=reply), self.assertRaises(sup.hc.Failure):
+                sup.directives.check_quote("3a" + sep + reply, 14, "a")
 
     def test_fixed_choice_quote(self):
         key = self.accepted()

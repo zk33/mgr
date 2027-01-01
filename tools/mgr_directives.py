@@ -255,12 +255,26 @@ def check_permission(quote, number):
     check_quote(reply, number, "a", strict=True)
 
 
+def has_word_answer(reply, number):
+    # Only relax matching for clearly separated, numbered answers.
+    parts = re.split(r"[,、。;\n]+|\s+(?=q?[0-9])", reply.strip(" 、,。;\n"))
+    answers = []
+    for part in parts:
+        match = re.fullmatch(r"q?\s*([0-9]+)(?:[\s番のは]*[a-d]|"
+                             r"(?:\s*(?:番\s*)?[は:]\s*|\s+)([ぁ-んァ-ヶー一-龯々]{2,}))", part.strip())
+        if not match:
+            return False
+        if match[1].lstrip("0") == str(number):
+            answers.append(match[2])
+    return len(answers) == 1 and answers[0] is not None
+
+
 def check_quote(quote, number, choice, *, strict=False):
-    pairs = re.findall(r"(?<![a-z0-9.])q?\s*([0-9]+)[\s番のは]*([a-d])(?![a-z0-9])",
-                       unicodedata.normalize("NFKC", quote).lower())
+    reply = unicodedata.normalize("NFKC", quote).lower()
+    pairs = re.findall(r"(?<![a-z0-9.])q?\s*([0-9]+)[\s番のは]*([a-d])(?![a-z0-9])", reply)
     letters = {letter for n, letter in pairs if n.lstrip("0") == str(number)}
-    if letters or (strict and pairs):
-        require(letters == {choice}, "quote_mismatch")
+    if pairs and letters != {choice}:
+        require(not strict and not letters and has_word_answer(reply, number), "quote_mismatch")
 
 
 def answer(item, q, args, policy, manager=None, *, web=None):
