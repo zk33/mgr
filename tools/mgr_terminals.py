@@ -387,6 +387,14 @@ def history_issue(screen, message, old_prompts):
     prompts = prompt_hashes(lines)
     # Scrolling may hide earlier prompts, but should never add a new one.
     new_prompt = prompts and prompts != old_prompts[-len(prompts):]
+    # A recap can wrap without indentation. Never cross a prompt or another reply.
+    for i in reversed(range(len(lines))):
+        line = lines[i].lstrip()
+        if line.startswith(("❯", "⏺", "●")):
+            break
+        if line.startswith("※ recap:"):
+            del lines[i:]
+            break
     while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("✻")):
         lines.pop()
     expected = "".join(message.split())
