@@ -86,8 +86,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         origins = self.headers.get_all("Origin")
-        if (self.server.owner is None or not origins or not allowed(
-                self.server, self.client_address[0], self.headers.get_all("Host"), origins)):
+        if not origins or not allowed(
+                self.server, self.client_address[0], self.headers.get_all("Host"), origins):
             return self.reply(403)
         match = re.fullmatch(r"/i/([1-9][0-9]{0,14})", self.path)
         if not match or self.headers.get_content_type() != "application/json":
@@ -123,7 +123,7 @@ class Handler(BaseHTTPRequestHandler):
             except hc.ERRORS:
                 # Failure to query hc is not evidence that the supervisor stopped.
                 stopped = False
-            status, page = render(questions, match[1], stopped, self.server.owner is not None)
+            status, page = render(questions, match[1], stopped)
         except hc.ERRORS:
             return self.reply(503, "読み込めませんでした。".encode())
         self.reply(status, page.encode(), "text/html")
@@ -358,7 +358,7 @@ def controls(q):
     return html + '<textarea id="talk" aria-label="質問・コメント"></textarea><button id="comment">送る</button></section>'
 
 
-def detail(q, phone=False):
+def detail(q):
     body = markup(q["body"])
     if q.get("web_note"):
         body = markup(q["web_note"]) + f"<details><summary>元の質問</summary>{body}</details>"
@@ -367,7 +367,7 @@ def detail(q, phone=False):
             value = deadline(q[key]) if key == "due" else q[key]
             body += f'<p class="meta">{label}　{escape(value)}</p>'
     r = q.get("thread", {})
-    writable = phone and messages.supported(q)
+    writable = messages.supported(q)
     editing = writable and not q.get("done") and not r.get("pending")
     for key, label in q.get("options", {}).items():
         if editing:
@@ -398,7 +398,7 @@ def detail(q, phone=False):
     return f'<div class="point">{body}</div><p class="block">{where}</p>'
 
 
-def render(questions, number, stopped, phone=False):
+def render(questions, number, stopped):
     groups = {"答える": [], "作業する": [], "済んだもの": []}
     selected = ""
     for n, project, q in questions:
@@ -416,7 +416,7 @@ def render(questions, number, stopped, phone=False):
         current = ""
         if str(n) == number:
             current = ' aria-current="page"'
-            selected = f"{meta}<h1>{title}</h1>" + detail(q, phone)
+            selected = f"{meta}<h1>{title}</h1>" + detail(q)
         group = "答える" if q.get("options") else "作業する"
         rows = groups["済んだもの" if q.get("done") and not thread.get("unread") else group]
         rows.append(f'<li><a href="/i/{n}"{current}>{meta}<strong>{title}</strong></a></li>')
