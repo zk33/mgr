@@ -1378,6 +1378,29 @@ messages.deliver(number, "reply")
         self.assertEqual(self.answer("2", "user", rc=1)["cause"], "closed")
         self.assertIsNone(self.mgr("show", key)["questions"][-1]["answer"])
 
+    def test_direct_done_while_pr_pending(self):
+        self.boot()
+        key = self.direct()["id"]
+        q = self.ask(key)
+        put(self.file, dict(text="yes", quote="yes"))
+        self.answer(str(q["number"]), "user")
+        self.mgr("receive", q["question_id"])
+        self.assertEqual(self.project()["state"], "in_progress")
+        pr = self.register_pr(self.direct("example PR1")["id"])
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
+        self.assertEqual(self.project()["state"], "in_progress")
+        self.mgr("update", key, "--state", "done", "--note", "proof", "--decisions", "[]")
+        self.assertEqual(self.project()["state"], "ready")
+        other = self.assign()["id"]
+        event = self.receive()
+        self.assertEqual((event["event"], event["id"]), ("directive", other))
+        self.mgr("update", other, "--state", "declined", "--note", "skip")
+        self.ready()
+        new = self.direct()["id"]
+        self.assertNotEqual(new, key)
+        self.ask(new)
+        self.assertEqual(self.project()["state"], "ready")
+
     def test_direct_pr_first(self):
         self.direct_pair(pr_first=True)
 
