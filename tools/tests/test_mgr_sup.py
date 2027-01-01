@@ -1845,7 +1845,7 @@ messages.deliver(number, "reply")
         for data in (dict(text="はい"), dict(choice="c"), dict(choice="other")):
             put(self.file, dict(data, quote="はい"))
             self.assertEqual(self.answer("14", "user", rc=1)["cause"], "invalid")
-        quote = "14 a、12 b"
+        quote = "14は進める、12 b"
         put(self.file, dict(choice="a", quote=quote))
         self.answer("14", "user")
         self.assertEqual(self.answer("14", "user", rc=1)["cause"], "answered")
@@ -1861,13 +1861,27 @@ messages.deliver(number, "reply")
             self.assertEqual((answer["choice"], answer["text"], answer["quote"]), (letter, label, quote))
 
     def test_numbered_quote(self):
-        for quote in ("14a", "１４　Ａ", "Q14番はA", "14 a 12 b", "14a、14a", "進める", "1.2a"):
+        for quote in ("14a", "１４　Ａ", "Q14番はA", "14 a 12 b", "14a、14a", "進める", "1.2a", "12 a", "2a", "3a、14は進める"):
             with self.subTest(quote=quote):
                 sup.directives.check_quote(quote, 14, "a")
-        for quote in ("12 a", "14 b", "2a", "14a、14b", "Ｑ１４のＤ"):
+        for quote in ("14 b", "3a、14b", "14a、14b", "Ｑ１４のＤ"):
             with self.subTest(quote=quote), self.assertRaises(sup.hc.Failure) as error:
                 sup.directives.check_quote(quote, 14, "a")
             self.assertEqual(error.exception.data["cause"], "quote_mismatch")
+
+    def test_fixed_choice_quote(self):
+        key = self.accepted()
+        for scene in sorted(portfolio.FIXED - {"merge_approval", "cli_prompt"}):
+            with self.subTest(scene=scene):
+                self.file.write_text("進めますか？")
+                q = self.mgr("ask", key, "--title", "確認", "--scene", scene, "--target", "操作",
+                             "--option", "進める", "--option", "止める", "--file", self.file)
+                number = str(q["number"])
+                put(self.file, dict(choice="a", quote=f"99b、{number}は進める"))
+                self.assertEqual(self.answer(number, "user", rc=1)["cause"], "quote_mismatch")
+                put(self.file, dict(choice="a", quote="進める"))
+                self.answer(number, "user")
+                self.mgr("receive", q["question_id"])
 
     def test_legacy_numbers(self):
         key = self.accepted()
@@ -1904,8 +1918,9 @@ messages.deliver(number, "reply")
         self.assertEqual(pr["questions"][-1]["options"],
                          dict(a="この版を取り入れる(マージする)", b="直してほしい", c="取りやめる"))
         put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
-        put(self.file, dict(choice="a", quote="12 a"))
-        self.assertEqual(self.answer("14", "user", rc=1)["cause"], "quote_mismatch")
+        for quote in ("12 a", "12a、14はマージして", "14b"):
+            put(self.file, dict(choice="a", quote=quote))
+            self.assertEqual(self.answer("14", "user", rc=1)["cause"], "quote_mismatch")
         self.assertEqual(self.mgr("show", key)["questions"], pr["questions"])
         put(self.home / "pr.json", dict(state="OPEN", headRefOid="0"*40))
         put(self.file, dict(choice="a", quote="14 a"))
@@ -3224,7 +3239,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         key = self.accepted()
         q = self.screen_question(key, self.claude)
         number = str(q["number"])
-        for quote in ("b", "これはあかん", "許可しない", "a なら考える", number + "a はだめ", "99a"):
+        for quote in ("b", "これはあかん", "許可しない", "a なら考える", number + "a はだめ", "99a", "99b、許可する"):
             put(self.file, dict(choice="a", quote=quote))
             self.assertEqual(self.answer(q["id"], "user", rc=1)["cause"], "quote_mismatch")
         put(self.file, dict(choice="a", quote="Q" + number + "番はＡ、99b"))
