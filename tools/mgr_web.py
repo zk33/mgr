@@ -13,6 +13,7 @@ import selectors
 import subprocess
 import time
 
+import mgr_directives as directives
 import mgr_web_messages as messages
 import mgr_hc as hc
 import mgr_terminals as terminals
@@ -380,6 +381,8 @@ def detail(q):
     body = markup(q["body"])
     if q.get("web_note"):
         body = markup(q["web_note"]) + f"<details><summary>元の質問</summary>{body}</details>"
+    if q.get("prompt"):
+        body += f'<p>確認画面の文</p><pre>{escape(q["prompt"]["text"])}</pre>'
     for key, label in (("target", "対象"), ("due", "期限")):
         if q.get(key):
             value = deadline(q[key]) if key == "due" else q[key]
@@ -416,7 +419,7 @@ def detail(q):
         body += f'<p class="message">{who}　{escape(m["text"])}</p>'
     where = "統括役のタブで答える"
     if q["scene"] == "cli_prompt":
-        where = "確認画面のある端末で操作する"
+        where = directives.prompt_guide(q)
     elif q.get("github_only"):
         where = "GitHub で操作する"
     if q.get("done"):
