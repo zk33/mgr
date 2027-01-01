@@ -1,5 +1,7 @@
 # hc と委譲
 
+後継を含む manager は自分の CLI の手順だけを併読する（[Claude](hc-claude.md)・[Codex](hc-codex.md)）。
+
 既定の herdr-core を共有し、manager・後継・ペルソナは開始時の space に各1タブで並ぶ。manager を移すと以後の起動先も移る。委譲直前に必要な分だけ起動する。
 
 ## 開始時の登録
@@ -13,7 +15,7 @@ hc で `/mgr`・`$mgr` を受けた manager は起票・作業前に `mgr-hc ado
 | `not_hc` | 環境判定を確認する。旧 herdr なら [旧手順](herdr.md) に従う。 |
 | `not_git` | Git リポジトリに移り、CLI を起動し直す。 |
 | `not_plain` | 担当や子の端末は使えない。新しい普通のタブで始める。 |
-| `outside` | タブ内での実行を確認できない。タブから直接 CLI を起動し直す。Codex は `codex --no-daemon` を使う。 |
+| `outside` | タブ内での実行を確認できない。タブから直接 CLI を起動し直す。 |
 | `other_repository` | この端末は返された `root` 用。別のタブで始める。 |
 | `offered` | `mgr-hc handoff status` で自分が旧（`old_ref`）と確認できたら、[転生の手順4](hc-reincarnation.md) に従う。申し出中は「決着していないとき」に進み、`cancelled` または `rejected` で自分が主体なら、作業再開前に `adopt` をやり直す。それ以外の端末（`not_manager` を含む）では受領か取り消しを待つ。 |
 | `exists` | 稼働中の `name` と `ref` を伝える。作業先で `mgr-hc` を実行すると開ける。 |
@@ -86,18 +88,9 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 ## 背景の待機
 
-manager 自身の CLI に応じて下表の待機をバックグラウンドで実行する。Claude はそのまま実行し、戻ったら処理する。Codex は各コマンドの末尾に `--wake` を付け、必要な待機を揃えてターンを終える。`[mgr-wake]` では該当行だけを回収し、その結果で処理を続ける。
+[受付](manager.md#統括役からの依頼)・送信後・転生の待機はバックグラウンドで実行する。
 
-| 待機 | Codex の回収 |
-| --- | --- |
-| `mgr-hc directive wait`（通常。確認画面・回答待ちも含む） | `mgr-hc directive wait --collect` |
-| `mgr-hc directive wait --answers`（直接の仕事かその質問が残り、未完了の依頼もあるときだけ） | `mgr-hc directive wait --collect --answers` |
-| `mgr-hc wait <ref> --after <turn_before>` | `mgr-hc read <ref>` が失敗したら `chat.md` の依頼と成果物を照合し、完了とせずユーザーに報告する。同じ担当の待機は張り直さない。成功して担当がまだ作業中なら同じ `turn_before` で張り直し、それ以外は下記の送信後の回収へ |
-| `mgr-hc handoff wait` | `mgr-hc handoff status` で [転生](hc-reincarnation.md) の手順4へ |
-
-Codex の受付は該当行を1回回収する。失敗なら原因をユーザーに伝え、解消まで受付を張り直さない。成功なら[通知の扱い](manager.md#通知とユーザー入力の分離)と下記の受付手順に従う。
-
-ターンをまたいでも待機を重ねない。`already_waiting` は正常。統括役から `mgr-hc directive list` を促す定型文が届いたら、`--collect` はせず、[受付手順](#統括役との受付と回答)で依頼を確認する。上表の回収前に中断して担当の待機がなくなったら、`chat.md` の ref と `turn_before` で未回収の待機だけを張り直す。受付の再開前には [manager の手順](manager.md#統括役からの依頼) で記録を照合する。
+ターンをまたいでも待機を重ねない。`already_waiting` は正常。回収前に中断して担当の待機がなくなったら、`chat.md` の ref と `turn_before` で未回収の待機だけを張り直す。受付再開前に記録を照合する。
 
 ## 送信と回収
 
@@ -130,7 +123,7 @@ Codex の受付は該当行を1回回収する。失敗なら原因をユーザ�
 [対象の manager](manager.md#統括役からの依頼) 本人だけが自分の root で使う。本人確認できなければ止まる。以下の略記には `mgr-hc directive` を付ける。`list` の `directives` と `show <ID>` で状態を復元する。
 
 - `wait` は [背景の待機](#背景の待機) に従い1つ。`wait --answers` は新しい依頼を受けず、`ready` にせずに回答・訂正・PR の結果・質問に関する通知を待つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`correction`、`pr`、`closed`、`recheck` は `show <ID>` で照合して処理する。`unattended` は[登録後の通知](manager.md#登録してから尋ねる)に従う。`stop` による `stopped` では受領処理をしない。
-- `event: unasked`（通常の受付で既定5分後、同じ停止につき1回、`id` は依頼 ID、`question_id` は `null`）や統括役からの定型の確認は回答でも承認でもない。`list` と `show <ID>` で依頼を確認し、ユーザーの答えや操作を待っているなら[未登録の分を登録する](manager.md#登録してから尋ねる)。それ以外は作業を続けるか、CI など待っているものを確認して受付を張り直す。Codex の `wait --collect` は保存済みの有効な `unasked` を別件の PR 通知より先に返す。PR 通知は次の受付で扱う。
+- `event: unasked`（通常の受付で既定5分後、同じ停止につき1回、`id` は依頼 ID、`question_id` は `null`）や統括役からの定型の確認（`mgr-hc directive list` の促し）は回答でも承認でもない。`list` と `show <ID>` で依頼を確認し、ユーザーの答えや操作を待っているなら[未登録の分を登録する](manager.md#登録してから尋ねる)。それ以外は作業を続けるか、CI など待っているものを確認して受付を張り直す。
 - `stop` が `stop_timeout`（終了コード3）なら受付は未停止として扱い、直接の作業も転生も始めない。通信中の `wait` は通信後に抜ける。バックグラウンドの `wait` の終了を確かめてから `stop` を再実行し、`stopped` を確認する。
 - `update <ID> --state accepted --task <タスク名>` か、受領を断るなら `declined --note <理由>`。以後は失敗時に `failed --note <理由> --decisions <JSON>`、完了時に `done --note <結果1行と証拠の場所> --decisions <JSON>`。対応する issue があれば accepted・pr・done・failed の更新に `--issue <URL>` を付ける。
 - `done`・`failed` への更新や `pr` から `accepted` への変更が `cause: answers_waiting` で拒否されたら、`question_ids` の各回答を[照合・記録して受け取る](#回答の受け取り)。実行前に前提が変わった場合は[回答後の取り下げ](#質問の見直し)もできる。保留中は解消を待つ。未受領分を解消してから更新し直し、閉じた PR や差し替え前の版への承認は使わない。
@@ -156,7 +149,7 @@ Codex の受付は該当行を1回回収する。失敗なら原因をユーザ�
 
 ### 回答の受け取り
 
-`wait` や `--collect` が `answer` を返しただけでは受け取りにならない。中断後や `answers_waiting` が出たとき（引数なしの `mgr-hc` も含む）は `list` で質問 ID を依頼に対応付ける。
+受付結果に `answer` が出ただけでは受け取りにならない。中断後や `answers_waiting` が出たとき（引数なしの `mgr-hc` も含む）は `list` で質問 ID を依頼に対応付ける。
 
 1. `show <依頼ID>` の `verified: true` を確認し、回答者、入口（`answer.via`。`web` は画面からの本人の回答）、質問、対象、版を照合する。質問に `closed` があれば実行しない。`pr_notice: unverified_close` なら[保留中の回答](#質問の見直し)として通知を待つ。
 2. 該当タスクの `chat.md` に回答者、回答の原文、対象、次の扱い（実行待ち、再確認など）を残す。
@@ -190,7 +183,7 @@ Codex の受付は該当行を1回回収する。失敗なら原因をユーザ�
 - 回答後も、実行前に前提が変わったら操作を止め、`withdraw <質問ID> --answered --reason <理由>` で原文を残して取り下げる。PR のマージ後も、依頼を `accepted` に戻した後の別の承認は取り下げられる。受け取り後に manager の `update` が成功した場合など、`transition` で拒否されたら履歴と実行結果を確認する。取り下げの理由と成否を `chat.md` に残し、成否によらず古い承認では実行しない。このタブの本人の指示が回答と食い違えば本人を優先し、実行前なら同様に取り下げ、まだ答えが要るなら[登録してから尋ねる](manager.md#登録してから尋ねる)。実行後なら結果と指示との違いを知らせる。
 - `pr`・`done`・`failed` への更新が `question_open` で拒否されたら、`questions` の各質問を確認する。まだ必要なら回答を待ち、不要なら `hint` に従って取り下げてから更新し直す。
 - `recheck` の `reason: answer_held` は、PR の close の再照会に連続で失敗し、`question_id` の回答を保留中という知らせ。保留が続けば転生後の後継にも1回届く。`receive` が `answer_held` で拒否された場合も同様に扱う。`keep` は使わず、`answers_waiting` にあっても保留中は受け取りも実行もせず、受付を維持して下記の PR の通知を待つ。統括役から再開を促されたら、止まっている受付を[今の作業に応じて再開する](manager.md#統括役からの依頼)。
-- それ以外で `question_id` のある `recheck` は、`wait` または `wait --collect`（いずれも `--answers` を含む）で受信してから `reasons` をすべて確認する。`--wake` だけでは未受信で、受信前の `keep` は `not_delivered` で拒否される。質問がまだ必要なら `keep <質問ID>`、不要なら `withdraw`。時間の経過や状態不明だけで閉じない。回答済み・終了済みの質問は通知が止まり、`keep` できない。
+- それ以外で `question_id` のある `recheck` は、受付結果（`--answers` を含む）で受信してから `reasons` をすべて確認する。受信前の `keep` は `not_delivered` で拒否される。質問がまだ必要なら `keep <質問ID>`、不要なら `withdraw`。時間の経過や状態不明だけで閉じない。回答済み・終了済みの質問は通知が止まり、`keep` できない。
   - 3つの理由は独立し、前の通知に未対応でも新しい理由を知らせる。受信までに重なった理由は1件の通知の `reasons` にまとめ、`reason` には `due`、`age`、`unknown` の順で最初に該当するものを返す。
   - `due` は同じ期限につき1回。別の理由で `keep` しても未通知の期限は残る。`age` は登録または直近の `keep` から24時間で1回（`keep` ごとに起算し直す）。
   - `unknown` は判定不能が続く間に1回。未照会は復旧に数えない。`keep` の有無や時期にかかわらず、復旧を確認した後に再発すれば再び知らせる。
