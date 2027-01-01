@@ -115,10 +115,12 @@ class TestMessages(unittest.TestCase):
         with self.assertRaises(sup.hc.Failure):
             messages.submit(1, dict(self.data, id="next"))
 
-    def test_merge(self):
+    def prepare_merge(self):
         self.d.update(state="pr", root="root", pr="url", sha="a"*40)
         self.q.update(scene="merge_approval", target="url " + self.d["sha"])
         self.data.update(revision=messages.revision(self.d, self.q))
+    def test_merge(self):
+        self.prepare_merge()
         for extra in (dict(text="条件"), dict(comment="条件"), dict(choice=None)):
             with self.assertRaises(sup.hc.Failure):
                 messages.submit(1, dict(self.data, **extra))
@@ -127,6 +129,108 @@ class TestMessages(unittest.TestCase):
             messages.deliver(1, "first")
         self.assertIsNone(self.q["answer"])
         self.assertEqual(self.q["reason"], "sha_changed")
+
+    def correct(self, item):
+        sup.directives.correct(item, None, dict(text="中止", quote="実行しないで"))
+        correction = item["corrections"][-1]
+        sup.directives.receive_correction(item, correction, "manager")
+        return correction
+
+    def assert_restored(self):
+        self.assertIsNone(self.q["answer"])
+        self.assertIn(self.q, sup.directives.pending(self.d))
+        record = messages.load(messages.path(1))
+        self.assertNotIn("pending", record)
+        self.assertEqual(record["failure"], "changed")
+        self.assertEqual(record["restored"], self.data)
+        self.assertEqual(record["messages"], [])
+        self.assertIn("内容か対象が変わったか、依頼に訂正が届きました", web.detail(dict(self.q, thread=record)))
+
+    def test_correction_before_merge_delivery(self):
+        self.prepare_merge()
+        messages.submit(1, self.data)
+        correction = self.correct(self.d)
+        with patch.object(sup.directives, "query_pr", return_value=("open", None)):
+            messages.deliver(1, "first")
+            self.assert_restored()
+            with self.assertRaises(sup.hc.Failure) as error:
+                messages.submit(1, dict(self.data, id="second"))
+            self.assertEqual(error.exception.data["cause"], "changed")
+            messages.submit(1, self.data)
+            self.assert_restored()
+            messages.submit(1, dict(self.data, id="second", revision=messages.revision(self.d, self.q)))
+            messages.deliver(1, "second")
+        answer = self.q["answer"]
+        self.assertEqual((answer["by"], answer["via"], answer["choice"]), ("user", "web", "a"))
+        self.assertGreater(answer["at"], correction["at"])
+
+    def test_correction_restores_comment(self):
+        self.q.update(scene="other")
+        self.data.update(revision=messages.revision(self.d, self.q), text="本文\n補足",
+                         comment="  添付\nコメント  ", comment_id="note")
+        messages.submit(1, self.data)
+        self.correct(self.d)
+        messages.deliver(1, "first")
+        self.assert_restored()
+
+    def test_correction_restores_work(self):
+        self.q.update(options={})
+        self.data.update(revision=messages.revision(self.d, self.q), choice=None, text="済み\n詳細")
+        messages.submit(1, self.data)
+        self.correct(self.d)
+        messages.deliver(1, "first")
+        self.assert_restored()
+
+    def test_correction_other_directive(self):
+        messages.submit(1, self.data)
+        self.correct(dict(id="other", state="accepted"))
+        messages.deliver(1, "first")
+        self.assertEqual(self.q["answer"]["web_id"], "first")
+
+    def test_correction_before_restart(self):
+        messages.submit(1, self.data)
+        self.correct(self.d)
+        messages.schedule.reset_mock()
+        messages.resume()
+        messages.schedule.assert_called_once_with(1, "first")
+        messages.deliver(1, "first")
+        self.assert_restored()
+
+    def test_correction_during_pr_query(self):
+        self.prepare_merge()
+        messages.submit(1, self.data)
+        def query(item):
+            self.correct(item)
+            return "open", None
+        with patch.object(sup.directives, "query_pr", query):
+            messages.deliver(1, "first")
+        self.assert_restored()
+
+    def test_correction_after_delivery(self):
+        self.prepare_merge()
+        messages.submit(1, self.data)
+        with patch.object(sup.directives, "query_pr", return_value=("open", None)):
+            messages.deliver(1, "first")
+        correction = self.correct(self.d)
+        self.assertEqual(self.q["answer"]["choice"], "a")
+        self.assertLess(self.q["answer"]["at"], correction["at"])
+
+    def test_revision_without_corrections(self):
+        original = "0df392fae2b1edbd1b4ad8475bd69390aef11f801bcb4ca06855cc91a0e8278e"
+        self.assertEqual(messages.revision(self.d, self.q), original)
+        self.d["corrections"] = []
+        self.assertEqual(messages.revision(self.d, self.q), original)
+
+    def test_undo_after_correction(self):
+        messages.submit(1, self.data)
+        self.correct(self.d)
+        messages.submit(1, dict(action="undo", id="first"))
+        messages.deliver(1, "first")
+        record = messages.load(messages.path(1))
+        self.assertEqual(record["restored"], self.data)
+        self.assertNotIn("pending", record)
+        self.assertNotIn("failure", record)
+        self.assertIsNone(self.q["answer"])
 
     def test_comment(self):
         comment = dict(action="comment", text="許可", id="comment", revision=self.data["revision"])

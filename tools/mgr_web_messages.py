@@ -73,6 +73,7 @@ def revision(d, q):
     values = [q.get(k) for k in ("id", "number", "at", "scene", "title", "body", "web_note",
                                  "options", "target", "due", "github_only")]
     values.extend(d.get(k) for k in ("project", "root", "repo", "pr", "sha"))
+    values.extend(c["id"] for c in d.get("corrections", []))
     return digest(json.dumps(values, sort_keys=True))
 
 
