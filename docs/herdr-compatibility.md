@@ -13,7 +13,7 @@
 
 旧版の導入・更新はユーザーが行う。mgr は稼働中の server を自動更新・再起動しない。
 
-1. [v0.9.5公式release](https://github.com/herdrdev/herdr/releases/tag/v0.9.5)からOS/CPU別の配布物を取得し、既存の方法でPATH上のHerdrを置き換える。新規導入は[公式install案内](https://herdr.dev/docs/install/)を参照し。latest でも次の版確認は必須。
+1. [v0.9.5公式release](https://github.com/herdrdev/herdr/releases/tag/v0.9.5)からOS/CPU別の配布物を取得し、既存の方法でPATH上のHerdrを置き換える。新規導入は[公式install案内](https://herdr.dev/docs/install/)を参照する。latest でも次の版確認は必須。
 2. `herdr --version`で`0.9.5`を確認する。`herdr session list --json`で各sessionを確認し、作業中のpaneがないときに再起動する。0.7.5のserverは新endpoint契約に対応しないため、一回限りの再起動が必要。server停止はpaneプロセスを終了するため、実行中の作業を先に保存・終了する（[公式再起動案内の実装](https://github.com/herdrdev/herdr/blob/v0.9.5/src/session.rs)）。
 3. 各sessionで`herdr --session NAME server stop`、続けて`herdr --session NAME`を実行する。socket overrideは維持する。
 4. `herdr --session NAME status server --json`の`running: true`、`version: "0.9.5"`、`compatible: true`、`endpoint_compatible: true`、`restart_needed: false`を確認する。
