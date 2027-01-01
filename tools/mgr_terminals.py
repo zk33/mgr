@@ -16,8 +16,9 @@ import mgr_llm as llm
 import mgr_wake as wake
 from mgr_usage import context_percent
 from mgr_portfolio import STATE, age, digest, git, load, parse, require, stamp, state_lock, write
-from mgr_directives import ACTIVE, OPEN, corrections_waiting, held, outstanding, pending
+from mgr_directives import OPEN, corrections_waiting, held, occupying, outstanding, pending
 
+CODE = digest("\0".join(p.read_text() for p in sorted(Path(__file__).parent.glob("mgr_*.py"))))
 CURRENT = STATE / "current.json"
 HANDOFF = STATE / "handoff.json"
 HANDOFF_PERCENT = 70
@@ -529,6 +530,11 @@ def waiter_alive(space, ref):
     return False
 
 
+def outdated(space):
+    lease = load(receiver(space))
+    return bool(lease and lease.get("code") != CODE and waiter_alive(space, lease["ref"]))
+
+
 def fresh(lease, ref):
     return bool(lease and ref and lease["ref"] == ref and not lease.get("stop")
                 and 0 <= age(lease["at"]) <= 90)
@@ -668,9 +674,10 @@ def classify(manager, offered, states, directives, receiving, stopped):
         return "absent"
     if {"blocked", "error"}.intersection([hc.status(manager), *states]):
         return "attention"
-    if any(d["state"] == "question" for d in directives):
+    active = occupying(directives)
+    if any(d["state"] == "question" for d in active):
         return "question"
-    if any(d["state"] in ACTIVE for d in directives):
+    if active:
         return "in_progress"
     if "working" in states:
         return "busy"
@@ -872,6 +879,12 @@ class Observation:
             lease = load(receiver(space))
             running = bool(self.reference and waiter_alive(space, self.reference))
             receiving = fresh(lease, self.reference) and running
+            on_hold = bool(outstanding(filter(held, items)))
+            answered = (bool(corrections_waiting(items)) or bool(outstanding(d for d in items if not held(d)))
+                        or (on_hold and not running))
+            unreceived = any(d["state"] == "sent" for d in items)
+            if receiving and lease.get("code") != CODE and (answered or unreceived):
+                receiving = False
             signature = [self.reference, t["turn"], t.get("status_ms")] if t else None
             if not t or hc.status(t) not in ("idle", "done") or receiving:
                 signature = None
@@ -882,11 +895,7 @@ class Observation:
             self.unasked.observe(items, t, members, offered or (receiving and lease.get("answers")), minutes)
             # A live waiter owns the only PR polling slot even when its
             # heartbeat expires. A held answer can only prompt a restart.
-            on_hold = bool(outstanding(filter(held, items)))
-            answered = (bool(corrections_waiting(items)) or bool(outstanding(d for d in items if not held(d)))
-                        or (on_hold and not running))
             lapsed = state == "lapsed" and not (on_hold and running)
-            unreceived = any(d["state"] == "sent" for d in items)
             eligible = stopped and (
                 self.unasked.remote_due() or (answered and state in ("busy", "question", "lapsed", "in_progress"))
                 or (not self.working and (lapsed or (state == "in_progress" and unreceived))))

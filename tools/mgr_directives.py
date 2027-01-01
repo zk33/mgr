@@ -21,6 +21,11 @@ DECISIONS = STATE / "decisions.json"
 FIELDS = ("what", "why", "impact", "revert")
 
 
+def occupying(items):
+    return [d for d in items if d["state"] in ACTIVE
+            and not (d.get("kind") == "direct" and d["state"] == "question")]
+
+
 def summary(item):
     keys = ("id", "project", "state", "kind", "condition", "task", "issue", "pr", "note")
     return dict({k: item.get(k) for k in keys}, since=item["history"][-1]["at"])
@@ -68,16 +73,16 @@ def move(item, state):
     item["state"] = state
 
 
-def assign(project, body, condition, goal_hash, supervisor, manager):
+def assign(project, body, condition, goal_hash, supervisor, manager, *, task=None):
     fields(dict(body=body, condition=condition), ("body", "condition"))
     require(len(condition) <= 200 and condition.splitlines() == [condition])
     prefix = datetime.now().strftime("D-%Y%m%d-")
     number = max((int(f.stem[len(prefix):]) for f in FILES.glob(prefix + "*.json")), default=0) + 1
     item = dict(id=prefix + f"{number:03d}", project=project["id"], repo=project["repo"], root=project["root"],
                 condition=condition, goal_hash=goal_hash, kind=project["kind"], body=body,
-                supervisor_ref=supervisor, receiver_ref=manager, task=None, issue=None,
+                supervisor_ref=supervisor, receiver_ref=manager, task=task, issue=None,
                 pr=None, note=None, decisions=[], questions=[], corrections=[], history=[])
-    move(item, "sent")
+    move(item, "accepted" if task else "sent")
     save(item)
     return item
 
@@ -96,7 +101,7 @@ def ask(item, scene, body, target, policy, number, title, options, *, merge=Fals
     qid = f'{item["id"]}-Q{len(item["questions"])+1}'
     q = dict(id=qid, number=number, title=title, options=dict(zip("abcd", options)),
              scene=scene, target=target, body=body, answer=None, at=stamp(), github_only=github_only,
-             answerer="supervisor" if scene in policy["supervisor_answers"] else "user")
+             answerer="supervisor" if item["kind"] != "direct" and scene in policy["supervisor_answers"] else "user")
     if terminals:
         q["terminals"] = terminals
     if prompt:
@@ -258,8 +263,9 @@ def check_quote(quote, number, choice):
 
 
 def answer(item, q, args, policy, manager=None, *, web=None):
-    require(not q.get("github_only"), "github_only")
     by = "user" if manager else args.by
+    require(by == "user" or item.get("kind") != "direct", "not_allowed")
+    require(not q.get("github_only"), "github_only")
     if q["scene"] == "cli_prompt":
         require(not manager and web is None, "local_only")
         require(by == "user", "not_allowed")
@@ -812,7 +818,8 @@ class Inbox:
                     continue
                 if d["state"] in OPEN and "number" not in q:
                     legacy.append((d, q))
-                allowed = d["project"] not in portfolio.closing and q["scene"] in portfolio.policy["supervisor_answers"]
+                allowed = (d.get("kind") != "direct" and d["project"] not in portfolio.closing
+                           and q["scene"] in portfolio.policy["supervisor_answers"])
                 q["answerer"] = "supervisor" if allowed and not (
                     q.get("escalated") or q.get("unattended")) else "user"
         for d, q in sorted(legacy, key=lambda pair: pair[1]["at"]):
@@ -903,7 +910,7 @@ class Inbox:
                     item["pr_state"] = item.pop("pr_notice")
                     save(item)
                 return dict(event="pr", id=item["id"], question_id=None, pr_state="merged")
-        active = [d for d in items if d["state"] in ACTIVE]
+        active = occupying(items)
         if ready and available and not self.portfolio.error and len(active) == 1:
             for item in items:
                 if item["state"] == "sent":

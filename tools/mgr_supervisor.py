@@ -37,6 +37,9 @@ def arguments(argv, manager):
         for name in ("list", "stop"):
             commands.add_parser(name)
         commands.add_parser("show").add_argument("id")
+        direct = commands.add_parser("direct")
+        direct.add_argument("--task", required=True)
+        direct.add_argument("--file", type=Path, required=True)
         ask = commands.add_parser("ask")
         ask.add_argument("id")
         ask.add_argument("--scene", required=True)
@@ -465,7 +468,12 @@ def locked_command(args):
             item, q = directives.question(directives.records(), args.id, answered=True)
         else:
             item, q = find(directives.records(), args.id), None
-        return directives.correct(item, q, parse(args.file.read_text()))
+        result = directives.correct(item, q, parse(args.file.read_text()))
+        try:
+            result["wait_outdated"] = terminals.outdated(hc.Space(*hc.identity(item["root"], require_git=True)))
+        except hc.ERRORS:
+            result["wait_outdated"] = None
+        return result
     if op == "resume":
         PAUSE.unlink(missing_ok=True)
         return dict(paused=False)
@@ -624,6 +632,18 @@ def manager_command(args, space, token, portfolio, observations):
                 write(path, lease)
     inbox = directives.Inbox(portfolio)
     items = inbox.for_root(space.root)
+    if args.op == "direct":
+        require(key not in portfolio.closing, "closing")
+        require((data.get("handoff") or {}).get("state") != "offered", "offered")
+        supervisor = terminals.current()
+        require(supervisor, "no_supervisor")
+        task = args.task
+        require(text(task) and len(task) <= 180 and task.splitlines() == [task])
+        for item in items:
+            if item["kind"] == "direct" and item["task"] == task and item["state"] in directives.OPEN:
+                return item
+        return directives.assign(dict(portfolio.project(key), kind="direct"), args.file.read_text(),
+                                 "直接の仕事 " + task, None, supervisor, space.me, task=task)
     if args.op == "list":
         return dict(enrolled=True, closing=key in portfolio.closing,
                     directives=[dict(directives.summary(d), pr_state=d.get("pr_state"), questions=d["questions"],
@@ -697,8 +717,8 @@ def manager_command(args, space, token, portfolio, observations):
             prompt = directives.capture(space, ref, targets[ref])
         return directives.ask(item, args.scene, args.file.read_text(), args.target, policy,
                               inbox.next_number, args.title, args.option, terminals=refs, due=args.due, prompt=prompt)
-    if item["state"] == "pr" and args.state == "accepted":
-        require(not any(d["state"] in directives.ACTIVE for d in items), "busy")
+    if item["state"] == "pr" and args.state == "accepted" and item["kind"] != "direct":
+        require(not any(d["state"] in directives.ACTIVE and d["kind"] != "direct" for d in items), "busy")
     if args.state == "pr" and text(args.pr):
         repo = portfolio.project(key)["repo"]
         require(args.pr.lower().startswith(f"https://github.com/{repo.lower()}/pull/"))
@@ -811,12 +831,16 @@ def manager_session(args, pending):
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError:
+                        if terminals.outdated(space):
+                            raise hc.Failure("rejected", 1, cause="outdated_wait",
+                                             hint="mgr-hc directive stop 後に待機を張り直してください")
                         require(False, "already_waiting")
                     wakeup.remember(space, me)
                     if args.collect:
                         args.pending = pending
                     else:
-                        write(path, dict(token=token, ref=space.me, pid=os.getpid(), at=None, answers=args.answers))
+                        write(path, dict(token=token, ref=space.me, pid=os.getpid(), at=None,
+                                         code=terminals.CODE, answers=args.answers))
                         pending.unlink()
                 break
             except wakeup.Retry:

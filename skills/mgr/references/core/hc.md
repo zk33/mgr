@@ -6,7 +6,7 @@
 
 ## 開始時の登録
 
-hc で `/mgr`・`$mgr` を受けた manager は起票・作業前に `mgr-hc adopt` を1回実行する。**転生の後継は実行せず[受領手順](hc-reincarnation.md)へ。** ペルソナも実行しない。成功時は返された `name` と `ref` を使う。普通のタブの表示名は変わらない。
+hc で `/mgr`・`$mgr` を受けた manager は起票・作業前に `mgr-hc adopt` を1回実行する。**転生の後継は実行せず[受領手順](hc-reincarnation.md)へ。** ペルソナも実行しない。成功時は返された `name` と `ref` を使う。
 
 失敗したら作業を始めず、`cause` に応じて案内する。原因不明なら結果をそのまま報告する。
 
@@ -51,7 +51,7 @@ mgr が起動した端末の名前は hc、タブ表示、manager の発言、�
 - **作業名**: タスクフォルダ名の説明からユーザーに作業が伝わる語を選ぶ。頭文字だけの略語・乱数・TASK 番号は禁止。同一タスクで統一し、並行タスクと区別する。25文字超なら manager が語単位で25文字以内に縮める。
 - **文字**: 小文字英数とハイフン、全体で32文字以内。
 - **manager**: `mgr-<リポジトリ名>`、linked worktree では `mgr-<worktree名>`。英大文字を小文字にし、残る使えない文字は `-` に置き換える。別のリポジトリと重なる場合は space id の digest 先頭4文字を後ろに付け、後継もそれを保つ。後継は末尾に `-g2`、`-g3` と世代を付ける。長い場合は、digest と世代を残して前の部分を切り詰める。
-- **mgr-hc が作った space**: `<リポジトリ名>/<main|worktree名>`。`mgr-notify` のタイトルから `mgr: ` を除いた表記と同じにする。別の machine での表示名は最初の端末のフォルダ名になる。
+- **mgr-hc が作った space**: `<リポジトリ名>/<main|worktree名>`。`mgr-notify` のタイトルから `mgr: ` を除いた表記と同じにする。
 
 - 起動の記録: `起動: <名前>（<役割>、<CLI> / <モデル> / <effort>、<ref>）` を `chat.md` に1行残す。文章では名前、コマンドでは ref を使う。
 - ユーザーの番号だけの指示は稼働中の該当ペルソナを指す。該当がなく手元のタスク記録でも特定できなければ聞き直す。manager は名前全体を書く。
@@ -74,7 +74,7 @@ mgr が起動した端末の名前は hc、タブ表示、manager の発言、�
 
 `agy` は起動前に `agy models` で `<concreteModel>-<effort>` の有無を確認し、起動後に画面冒頭のモデル名と effort を照合する。`idle` でもモデル名が出なければ数秒待って `mgr-hc read <ref>` で読み直す。一覧にない、表示が違う、または確認できない場合は送信せずユーザーに知らせる。信頼画面で止まれば[担当タブを案内](#対応依頼と通知)し本人にそこで判断してもらう。代理応答や `--settings` による信頼の指定はしない。
 
-Codex のペルソナと後継 manager では、更新の選択画面で起動が止まるのを防ぐため、起動ごとに `-c check_for_update_on_startup=false` を付ける。永続設定は変えない。0.180.0 の[設定定義](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/config.schema.json)と[更新判定](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/updates.rs#L150-L158)に基づく。公式の無効化推奨は更新を集中管理する場合に限られ、実 CLI での抑止は未検証。時間切れなら選択を代行せずユーザーへ報告する。
+Codex のペルソナと後継 manager では、更新の選択画面で起動が止まるのを防ぐため、起動ごとに `-c check_for_update_on_startup=false` を付ける。永続設定は変えない。0.180.0 の[設定定義](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/config.schema.json)と[更新判定](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/updates.rs#L150-L158)に基づく。実 CLI での抑止は未検証。時間切れなら選択を代行せずユーザーへ報告する。
 
 Codex の `-c` は非推奨。effort は引用符付きの TOML 文字列で渡す。廃止時は代替をユーザーに確認する。
 
@@ -134,6 +134,7 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 [登録してから尋ねる](manager.md#登録してから尋ねる)手順で使う。
 
 - `received` なら[起票と記録](manager.md#統括役からの依頼)を済ませ、`update <ID> --state accepted --task <タスク名>` の後に登録する。受けるかどうかが問題なら尋ねずに `update <ID> --state declined --note <理由>`。
+- 直接の仕事は `direct --task <タスク名> --file <経緯>` の `id` に登録し、済んだら `done` にする。
 - `accepted`・`question` ではそのまま `ask` を使う。未回答が残る間は `question`、回答・取り下げ・自動終了で全件解消すると `accepted` に戻る。
 - `pr` のマージ確認は登録済み。別の質問は `update <ID> --state accepted --task <タスク名>` で戻してから登録する。別の依頼が進行中で戻せない間は尋ねない。
 - ユーザーのマージ待ちは `update <ID> --state pr --title <題名> --pr <URL> --sha <head SHA> --decisions <JSON>` でマージ確認を置く。選択肢は自動で付く（`github_only` は作業）。`ask --scene merge_approval` と、旧形式の `question` にある同場面への回答は `use_pr` で拒否される。旧質問があれば `withdraw` で取り下げ、検査済みの版を上記の更新で登録する。本番 deploy が伴えば `--note` に明記する。`github_only: true` なら「マージして」と言われても回答登録やマージをせず、ユーザーに GitHub でのマージを案内する。manager が合格後そのままマージする場合は pr にしない。

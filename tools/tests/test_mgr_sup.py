@@ -1314,6 +1314,116 @@ class TestDirectives(Sandbox):
         return self.mgr("update", key, "--state", "pr", "--title", "変更", "--pr", "https://github.com/example/project/pull/1",
                         "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
 
+    def direct(self, **kwargs):
+        return self.mgr("direct", "--task", "example", "--file", self.file, **kwargs)
+
+    def test_direct_questions(self):
+        self.boot()
+        key = self.direct()["id"]
+        first = self.ask(key)
+        self.assertEqual(self.direct()["id"], key)
+        self.assertEqual(first["answerer"], "user")
+        put(self.file, dict(CHOICE, text="yes", quote="yes"))
+        self.assertEqual(self.answer("1", rc=1)["cause"], "not_allowed")
+        self.assertEqual(self.invoke("status")["waiting_user"][0]["question"]["id"], first["question_id"])
+        second = self.ask(key)
+        self.lease.unlink()
+        waiter = self.waiting()
+        deadline = time.monotonic() + 8
+        while self.project()["state"] != "ready":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.1)
+        other = self.assign()["id"]
+        event = json.loads(waiter.communicate(timeout=12)[0])
+        self.assertEqual((event["event"], event["id"]), ("directive", other))
+        self.mgr("update", other, "--state", "declined", "--note", "skip")
+        self.answer("1", "user")
+        event = self.receive()
+        self.assertEqual((event["event"], event["question_id"]), ("answer", first["question_id"]))
+        self.mgr("receive", first["question_id"])
+        web = """
+import mgr_web as web
+messages = web.messages
+number, _, q = web.listing(messages.inbox(), None)[0]
+assert number == 2 and not q["done"]
+messages.schedule = lambda *args: None
+messages.submit(number, dict(action="answer", id="reply", choice=None, text="ok", revision=q["revision"]))
+messages.deliver(number, "reply")
+"""
+        subprocess.run([sys.executable, "-c", web], cwd=TOOLS, env=self.env, check=True)
+        event = self.receive()
+        self.assertEqual((event["event"], event["question_id"]), ("answer", second["question_id"]))
+        self.mgr("receive", second["question_id"])
+        item = self.mgr("show", key)
+        self.assertTrue(item["verified"])
+        self.assertEqual([q["answer"]["via"] for q in item["questions"]], ["supervisor", "web"])
+        self.assertEqual(item["state"], "accepted")
+        self.ready()
+        self.assertEqual(self.assign(rc=1)["cause"], "not_ready")
+
+    def test_direct_merge(self):
+        self.boot()
+        key = self.direct()["id"]
+        q = self.ask(key)
+        put(self.file, dict(text="yes", quote="yes"))
+        self.answer("1", "user")
+        self.mgr("receive", q["question_id"])
+        pr = self.register_pr(key)
+        self.assertIsNone(pr["questions"][-1]["answer"])
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
+        put(self.file, dict(choice="a", quote="1 a"))
+        self.assertEqual(self.answer("2", "user", rc=1)["cause"], "quote_mismatch")
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid="0"*40))
+        put(self.file, dict(choice="a", quote="2 a"))
+        self.assertEqual(self.answer("2", "user", rc=1)["cause"], "closed")
+        self.assertIsNone(self.mgr("show", key)["questions"][-1]["answer"])
+
+    def test_direct_rejections(self):
+        self.boot()
+        current = self.state / "current.json"
+        registry = read(current)
+        current.unlink()
+        self.assertEqual(self.direct(rc=1)["cause"], "no_supervisor")
+        put(current, registry)
+        record = read(self.record)
+        handoff = dict(old_ref="t2@2", successor_ref="t3@3", state="offered")
+        put(self.record, dict(record, handoff=handoff))
+        self.assertEqual(self.direct(rc=1)["cause"], "offered")
+        put(self.record, record)
+        self.direct()
+        put(self.portfolio, dict(projects=[]))
+        self.save()
+        self.assertEqual(self.direct(rc=1)["cause"], "closing")
+
+    def test_outdated_wait(self):
+        self.boot()
+        key = self.direct()["id"]
+        self.ask(key)
+        self.lease.unlink()
+        self.edit("t2", status=dict(app="claude", state="done"))
+        # Simulate a waiter predating corrections.
+        (self.home / "sitecustomize.py").write_text(
+            "import mgr_directives as d\nd.corrections_waiting = lambda items: []\n")
+        with patch.dict(self.env, PYTHONPATH=os.pathsep.join(map(str, (self.home, TOOLS)))):
+            waiter = self.waiting()
+        deadline = time.monotonic() + 8
+        while not self.lease.exists() or not read(self.lease)["at"]:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.1)
+        lease = read(self.lease)
+        lease.pop("code")
+        portfolio.write(self.lease, lease)
+        self.assertEqual(self.project()["state"], "ready")
+        correction = self.correct(key)
+        self.assertIs(correction["wait_outdated"], True)
+        self.assertFalse(self.project()["wake_allowed"])
+        put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time()-121)))
+        self.assertTrue(self.project()["wake_allowed"])
+        self.assertEqual(self.mgr("wait", rc=1)["cause"], "outdated_wait")
+        self.mgr("stop")
+        self.assertEqual(json.loads(waiter.communicate(timeout=4)[0])["event"], "stopped")
+        self.assertEqual(self.receive()["correction_id"], correction["correction_id"])
+
     def with_history(self, number):
         key = self.accepted()
         path = self.state / "directives" / (key + ".json")
