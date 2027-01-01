@@ -6,7 +6,7 @@
 
 ## 開始時の登録
 
-hc で `/mgr`・`$mgr` を受けた manager は起票・作業前に `mgr-hc adopt` を1回実行する。**転生の後継は実行せず[受領手順](hc-reincarnation.md)へ。** ペルソナも実行しない。成功時は返された `name` と `ref` を使う。普通のタブの表示名は変わらない。
+hc で `/mgr`・`$mgr` を受けた manager は起票・作業前に `mgr-hc adopt` を1回実行する。**転生の後継は実行せず[受領手順](hc-reincarnation.md)へ。** ペルソナも実行しない。成功時は返された `name` と `ref` を使う。
 
 失敗したら作業を始めず、`cause` に応じて案内する。原因不明なら結果をそのまま報告する。
 
@@ -51,7 +51,7 @@ mgr が起動した端末の名前は hc、タブ表示、manager の発言、�
 - **作業名**: タスクフォルダ名の説明からユーザーに作業が伝わる語を選ぶ。頭文字だけの略語・乱数・TASK 番号は禁止。同一タスクで統一し、並行タスクと区別する。25文字超なら manager が語単位で25文字以内に縮める。
 - **文字**: 小文字英数とハイフン、全体で32文字以内。
 - **manager**: `mgr-<リポジトリ名>`、linked worktree では `mgr-<worktree名>`。英大文字を小文字にし、残る使えない文字は `-` に置き換える。別のリポジトリと重なる場合は space id の digest 先頭4文字を後ろに付け、後継もそれを保つ。後継は末尾に `-g2`、`-g3` と世代を付ける。長い場合は、digest と世代を残して前の部分を切り詰める。
-- **mgr-hc が作った space**: `<リポジトリ名>/<main|worktree名>`。`mgr-notify` のタイトルから `mgr: ` を除いた表記と同じにする。別の machine での表示名は最初の端末のフォルダ名になる。
+- **mgr-hc が作った space**: `<リポジトリ名>/<main|worktree名>`。`mgr-notify` のタイトルから `mgr: ` を除いた表記と同じにする。
 
 - 起動の記録: `起動: <名前>（<役割>、<CLI> / <モデル> / <effort>、<ref>）` を `chat.md` に1行残す。文章では名前、コマンドでは ref を使う。
 - ユーザーの番号だけの指示は稼働中の該当ペルソナを指す。該当がなく手元のタスク記録でも特定できなければ聞き直す。manager は名前全体を書く。
@@ -74,7 +74,7 @@ mgr が起動した端末の名前は hc、タブ表示、manager の発言、�
 
 `agy` は起動前に `agy models` で `<concreteModel>-<effort>` の有無を確認し、起動後に画面冒頭のモデル名と effort を照合する。`idle` でもモデル名が出なければ数秒待って `mgr-hc read <ref>` で読み直す。一覧にない、表示が違う、または確認できない場合は送信せずユーザーに知らせる。信頼画面で止まれば[担当タブを案内](#対応依頼と通知)し本人にそこで判断してもらう。代理応答や `--settings` による信頼の指定はしない。
 
-Codex のペルソナと後継 manager では、更新の選択画面で起動が止まるのを防ぐため、起動ごとに `-c check_for_update_on_startup=false` を付ける。永続設定は変えない。0.180.0 の[設定定義](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/config.schema.json)と[更新判定](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/updates.rs#L150-L158)に基づく。公式の無効化推奨は更新を集中管理する場合に限られ、実 CLI での抑止は未検証。時間切れなら選択を代行せずユーザーへ報告する。
+Codex のペルソナと後継 manager では、更新の選択画面で起動が止まるのを防ぐため、起動ごとに `-c check_for_update_on_startup=false` を付ける。永続設定は変えない。0.180.0 の[設定定義](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/config.schema.json)と[更新判定](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/updates.rs#L150-L158)に基づく。実 CLI での抑止は未検証。時間切れなら選択を代行せずユーザーへ報告する。
 
 Codex の `-c` は非推奨。effort は引用符付きの TOML 文字列で渡す。廃止時は代替をユーザーに確認する。
 
@@ -134,14 +134,15 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 [登録してから尋ねる](manager.md#登録してから尋ねる)手順で使う。
 
 - `received` なら[起票と記録](manager.md#統括役からの依頼)を済ませ、`update <ID> --state accepted --task <タスク名>` の後に登録する。受けるかどうかが問題なら尋ねずに `update <ID> --state declined --note <理由>`。
+- 直接の仕事は `direct --task <タスク名> --file <経緯>` の `id` に登録する。マージ確認は `--task '<タスク名> PR<番号>'` の別記録に置く。作業が残らない記録は、ほかが回答・PR 待ちでも `done` にする。後の質問は同名で作り直す。
 - `accepted`・`question` ではそのまま `ask` を使う。未回答が残る間は `question`、回答・取り下げ・自動終了で全件解消すると `accepted` に戻る。
-- `pr` のマージ確認は登録済み。別の質問は `update <ID> --state accepted --task <タスク名>` で戻してから登録する。別の依頼が進行中で戻せない間は尋ねない。
+- `pr` のマージ確認は登録済み。依頼の別の質問は `update <ID> --state accepted --task <タスク名>` で戻してから登録する。別の依頼が進行中で戻せない間は尋ねない。
 - ユーザーのマージ待ちは `update <ID> --state pr --title <題名> --pr <URL> --sha <head SHA> --decisions <JSON>` でマージ確認を置く。選択肢は自動で付く（`github_only` は作業）。`ask --scene merge_approval` と、旧形式の `question` にある同場面への回答は `use_pr` で拒否される。旧質問があれば `withdraw` で取り下げ、検査済みの版を上記の更新で登録する。本番 deploy が伴えば `--note` に明記する。`github_only: true` なら「マージして」と言われても回答登録やマージをせず、ユーザーに GitHub でのマージを案内する。manager が合格後そのままマージする場合は pr にしない。
-- pr・done・failed は `--decisions` 必須。B の判断を JSON 配列（各件に `what`、`why`、`impact`、`revert`）かそのファイルのパスで渡す。判断がなければ `--decisions '[]'` を明示する。`cause: invalid` で `missing` があれば、列挙された不足項目をすべて補って再実行する。
+- pr・done・failed は `--decisions` 必須。B の判断を JSON 配列（各件に `what`、`why`、`impact`、`revert`）かそのファイルのパスで渡す。判断がなければ `--decisions '[]'`。`missing` は補い再実行する。
 - マージ確認以外は[場面の表](autonomy.md#自動での判断)に従い `ask <ID> --scene <キー> --title <題名> [--option <文言> ...] --file <本文>`。操作承認は1件に絞り版や SHA まで指定する（`must_stop` は `--target` 必須）。
-- `cli_prompt` は確認端末ごとに1件、`--terminal <ref>` 必須。画面の文と選択肢はツールが付ける。本文に操作、対象（画面にないスクリプトの中身等も）、理由、許可の影響と復元可否、断った場合の進め方を書く。画面に認証情報があれば `--no-screen` を付け、値は書かない。
+- `cli_prompt` は確認端末ごとに1件、`--terminal <ref>` 必須。画面の文と選択肢はツールが付ける。本文に操作、対象（画面にないスクリプトの中身等も）、理由、許可の影響と復元可否、断った場合の進め方を書く。認証情報が映れば `--no-screen` を付け、値は書かない。
 - 題名は40字以内。判断は選択肢を2〜4個、作業はなし。`cli_prompt` に `--option` は付けない。`--title` と `--option` は各1行で番号や記号を付けない。
-- 前のメッセージを参照させず、実際の場面、現状、各案の影響、推奨案と理由、全手順をその件に書く。
+- その件だけで分かるよう、場面、現状、各案の影響、推奨案と理由、全手順を書く。
 - 作業には時刻・期限を付けず、待機の要否を手順内で確かめられるようにし、遅れの影響は事実だけを書く。
 - 内部 ID は伏せ、登録結果の `number` を示す。内容・対象の修正は取り下げて新規採番。判断の期限は `--due <時差付きの ISO 8601 日時>` で指定し、[作業に応じた受付](manager.md#統括役からの依頼)で待つ。
 - `2a` は番号2の a（行順・内部 ID 末尾は不可）。`14 a、12 b` は空白区切りも可。`14a`・全角・大文字も同じ。先頭の Q は無視。番号なし・言葉だけでも対象と選択が一意なら受け、曖昧なら聞き直す。「全部OK」は不可。`quote_mismatch` は原文を変えず聞き直す。
@@ -179,9 +180,9 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 ### 質問の見直し
 
-- 自分の依頼で未回答の質問が不要になったら `withdraw <質問ID> --reason <理由>` で取り下げる。依頼が `pr` なら `pr` のまま。回答と取り下げが競合したら先に成立した方を確認する。閉じた質問への回答は `closed` で拒否される。履歴を残し、閉じた理由を `chat.md` に記録する。
+- 自分の依頼で未回答の質問が不要になったら `withdraw <質問ID> --reason <理由>` で取り下げる。依頼が `pr` なら `pr` のまま。回答と取り下げが競合したら先に成立した方を確認する。閉じた質問への回答は `closed` で拒否される。閉じた理由を `chat.md` に残す。
 - 回答後も、実行前に前提が変わったら操作を止め、`withdraw <質問ID> --answered --reason <理由>` で原文を残して取り下げる。PR のマージ後も、依頼を `accepted` に戻した後の別の承認は取り下げられる。受け取り後に manager の `update` が成功した場合など、`transition` で拒否されたら履歴と実行結果を確認する。取り下げの理由と成否を `chat.md` に残し、成否によらず古い承認では実行しない。このタブの本人の指示が回答と食い違えば本人を優先し、実行前なら同様に取り下げ、まだ答えが要るなら[登録してから尋ねる](manager.md#登録してから尋ねる)。実行後なら結果と指示との違いを知らせる。
-- `pr`・`done`・`failed` への更新が `question_open` で拒否されたら、`questions` の各質問を確認する。まだ必要なら回答を待ち、不要なら `hint` に従って取り下げてから更新し直す。
+- `pr`・`done`・`failed` への更新が `question_open` で拒否されたら、`questions` を見て必要なら回答を待ち（直接の `pr` は別記録へ）、不要なら取り下げて更新し直す。
 - `recheck` の `reason: answer_held` は、PR の close の再照会に連続で失敗し、`question_id` の回答を保留中という知らせ。保留が続けば転生後の後継にも1回届く。`receive` が `answer_held` で拒否された場合も同様に扱う。`keep` は使わず、`answers_waiting` にあっても保留中は受け取りも実行もせず、受付を維持して下記の PR の通知を待つ。統括役から再開を促されたら、止まっている受付を[今の作業に応じて再開する](manager.md#統括役からの依頼)。
 - それ以外で `question_id` のある `recheck` は、受付結果（`--answers` を含む）で受信してから `reasons` をすべて確認する。受信前の `keep` は `not_delivered` で拒否される。質問がまだ必要なら `keep <質問ID>`、不要なら `withdraw`。時間の経過や状態不明だけで閉じない。回答済み・終了済みの質問は通知が止まり、`keep` できない。
   - 3つの理由は独立し、前の通知に未対応でも新しい理由を知らせる。受信までに重なった理由は1件の通知の `reasons` にまとめ、`reason` には `due`、`age`、`unknown` の順で最初に該当するものを返す。
@@ -191,7 +192,7 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
   - ツールは端末の終了（明示的な `not_found` を含む）か登録時からの `turn` の増加で、その端末の画面が終わったと判定する。登録時の状態なし・`blocked`・`error` から `idle`・`working`・`done` のいずれかに変わり、同じ状態が2回続いた場合も同じ。ref のない旧記録は自動で閉じない。
   - 同じ端末で読み取りに2回続けて失敗すると `unknown` を知らせる。未照会は失敗回数に含めず、読み取り成功で回数をリセットする。初回の失敗でも画面終了の判定に使う同一状態の連続は途切れる。ref の不一致は初回から判定不能とする。
 - PR の照会でマージ・未マージの close・head SHA の変更が分かると、未回答のマージ確認は閉じる。PR の照会失敗は連続2回で `unknown` を知らせる。このタブの回答は照会失敗時に `pr_unknown` で拒否される。統括役経由か画面からの本人のマージ確認への回答は、照会に失敗しても `answer.pr_error` 付きで届く。マージ直前に同じ URL、OPEN、同じ head SHA を確認できるまでマージしない。
-  - `pr`（`pr_state: merged` または `closed`）は[報告と終了](autonomy.md#報告と終了)に従う。別の質問を置く前に `update <ID> --state accepted --task <タスク名>` に戻す。
-  - 未マージの close を再照会で確認できない間は、その通知と同じ依頼の未受領の回答を保留する。close が確定した場合も再開した場合も、その通知が回答より先に届く。後から届く `answer` や `show <ID>` の質問に `pr_closed_at` があれば、未マージで閉じる前の回答として扱う。旧記録に close の事実だけが残り時刻が不明なら、`pr_closed_time_unknown: true` が同じ意味を持つ。
+  - `pr`（`pr_state: merged` または `closed`）は[報告と終了](autonomy.md#報告と終了)に従う。依頼の別の質問を置く前に `update <ID> --state accepted --task <タスク名>` に戻す。
+  - 未マージの close を再照会で確認できない間は、その通知と同じ依頼の未受領の回答を保留する。close が確定した場合も再開した場合も、その通知が回答より先に届く。後から届く `answer` や `show <ID>` の質問に `pr_closed_at` があれば、未マージで閉じる前の回答として扱う。close 時刻不明の旧記録では `pr_closed_time_unknown: true` が同じ意味を持つ。
   - 未マージで閉じても依頼が `pr` の間は監視が続く。再び開くたびに `recheck`（`reason: reopened`、`question_id: null`）が1回届く。`keep` は使わず、`show <ID>` と GitHub を照合する。同じ SHA でも旧質問には答えず、旧承認も使わない。マージ確認が必要なら `accepted` に戻し、現 head の検査後に `pr` に登録し直す。
   - SHA が変わったら（`closed` の `reason: sha_changed` を含む）、旧承認は使わない。`accepted` に戻し、新しい SHA の検査後にその SHA で `pr` に更新して聞き直す。別の依頼が進行中で戻せなければ、それを終えてから `show <ID>` と実際の PR を照合して再開する。
