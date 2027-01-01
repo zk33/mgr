@@ -933,11 +933,18 @@ class Observation:
             stopped = signature is not None and age(self.data["idle_at"]) >= 120
             state = classify(t, offered, states, items, receiving and not lease.get("answers"), stopped)
             self.unasked.observe(items, t, members, offered or (receiving and lease.get("answers")), minutes)
+            first_stall_poll = "stall" not in self.data
             self.data["stall"] = observe_stall(self.data.get("stall"), items, t, members, offered, minutes)
             stall = self.data["stall"]
             remote = self.unasked.data.get("remote")
-            # A pre-update watch can consume unasked between our polls.
-            if (stall and remote and remote >= stall["since"] and self.unasked.data["key"] in stall["key"][1]
+            # The stall clock spans manager turns. Only suppress unasked for
+            # the finished reply covered by a stalled notification.
+            if stall and not finished_reply(t):
+                stall.pop("covered_turn", None)
+            # An older watch may have consumed unasked before our first poll
+            # or between polls.
+            if (stall and remote and (first_stall_poll or remote >= stall["since"])
+                    and self.unasked.data["key"] in stall["key"][1]
                     and self.unasked.data.get("manager") == self.reference
                     and self.unasked.data.get("workers") == stall["key"][2]):
                 stall["notified"] = True
@@ -979,7 +986,8 @@ class Observation:
 
     def supervisor_event(self, project, *, consume):
         stall = self.data.get("stall")
-        if stall and stall.get("notified"):
+        if (stall and self.manager and stall.get("covered_turn") == self.manager["turn"]
+                and self.unasked.data.get("key") in stall["key"][1]):
             return
         event = self.unasked.supervisor_event(project, consume=consume)
         if event:
@@ -994,6 +1002,8 @@ class Observation:
         if found and not self.data["stall"].get("notified"):
             if consume:
                 self.data["stall"]["notified"] = True
+                if finished_reply(self.manager):
+                    self.data["stall"]["covered_turn"] = self.manager["turn"]
                 write(self.path, self.data)
             return {"kind": "stalled", "project": project, "from": None, "to": found["ids"]}
 

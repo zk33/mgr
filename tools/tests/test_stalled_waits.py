@@ -1,5 +1,6 @@
 """Stalled directives and replacement of a live pre-update receiver."""
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from pathlib import Path
 import tempfile
 import time
@@ -55,6 +56,40 @@ class TestStall(Sandbox):
         self.assertEqual(self.kinds(), [("stalled", [key])])
         self.mgr("update", key, "--state", "done", "--note", "ok", "--decisions", "[]")
         self.assertIsNone(self.project()["stalled"])
+
+    def test_question_note_and_other_alerts(self):
+        key = self.accepted()
+        approval = self.mgr("ask", key, "--title", "確認", "--scene", "must_stop", "--target", "change",
+                            "--account", "例", "--file", self.file)["question_id"]
+        waiting = self.ask(key, "other")["question_id"]
+        pending = self.ask(key, "other")["question_id"]
+        put(self.file, dict(text="yes", quote="original"))
+        self.answer(approval, "user")
+        receipt = self.mgr("receive", approval)
+        self.answer(waiting, "user")
+        path = self.state / "directives" / (key + ".json")
+        item = read(path)
+        item["questions"][1]["answer"]["at"] = portfolio.stamp(time.time()-301)
+        put(path, item)
+        before = self.invoke("status")
+        self.assertEqual([q["question"]["id"] for q in before["waiting_user"]], [pending])
+        self.assertEqual(before["projects"][0]["answers_waiting"], [waiting])
+        self.mgr("update", key, "--state", "accepted", "--note", "resume at 09:00")
+        self.assertEqual(read(path), dict(item, note="resume at 09:00", note_unseen=True))
+        after = self.invoke("status")
+        self.assertEqual(after["waiting_user"], before["waiting_user"])
+        for field in ("answers_waiting", "unasked", "stalled", "since", "state"):
+            self.assertEqual(after["projects"][0][field], before["projects"][0][field])
+        self.assertEqual(after["projects"][0]["state"], "question")
+        self.edit("t2", status=dict(app="claude-code", state="blocked"))
+        for count in (1, 0):
+            changes = self.invoke("watch", "--collect")["changes"]
+            alerts = [(c["kind"], c["to"]) for c in changes
+                      if c["kind"] in ("note", "answer_waiting", "state", "stalled", "unasked")]
+            self.assertCountEqual(alerts, [("note", key), ("answer_waiting", waiting), ("state", "attention")]*count)
+        self.assertEqual(self.mgr("receive", approval), dict(receipt, answers_waiting=[waiting]))
+        self.mgr("withdraw", approval, "--answered", "--reason", "changed")
+        self.assertEqual(self.mgr("show", key)["state"], "question")
 
     def test_codex_wake(self):
         key = self.accepted()
@@ -205,6 +240,70 @@ class TestObservation(unittest.TestCase):
         self.assertEqual(self.observe(760).supervisor_event("p", consume=True)["kind"], "stalled")
         self.observe(820)
         self.assertIsNone(self.observe(880).supervisor_event("p", consume=True))
+
+    def test_new_reply_after_stalled(self):
+        for mode in ("new_turn", "long_turn", "resume"):
+            with self.subTest(mode=mode):
+                self.item["history"].append({})
+                self.manager["status"] = dict(state="working") if mode == "long_turn" else SHELL
+                self.observe(0)
+                self.assertEqual(self.observe(360).supervisor_event("p", consume=True)["kind"], "stalled")
+                if mode == "new_turn":
+                    self.manager["turn"] += 1
+                elif mode == "resume":
+                    self.manager["status"] = dict(state="working")
+                    self.observe(370)
+                self.manager["status"] = SHELL
+                self.observe(380)
+                self.observe(440)
+                for second, consume in ((500, False), (520, True)):
+                    obs = self.observe(second)
+                    self.assertEqual(obs.supervisor_event("p", consume=consume)["kind"], "unasked")
+                    self.assertEqual(obs.stalled()["since"], portfolio.stamp(0))
+                self.assertIsNone(self.observe(540).supervisor_event("p", consume=True))
+
+    def test_stop_boundaries(self):
+        worker = dict(self.manager, address="t2", labels={"mgr.kind": "persona"}, status=dict(state="done"))
+        self.members.append(worker)
+        for stalled_first, manager, persona, progress in product((False, True), repeat=4):
+            with self.subTest(stalled_first=stalled_first, manager=manager, persona=persona, progress=progress):
+                self.item["history"].append({})
+                self.observe(0)
+                if stalled_first:
+                    first = self.observe(360)
+                else:
+                    self.observe(60)
+                    first = self.observe(120)
+                event = first.supervisor_event("p", consume=True)
+                self.assertEqual(event["kind"], "stalled" if stalled_first else "unasked")
+                self.manager["turn"] += int(manager)
+                worker["turn"] += int(persona)
+                if progress:
+                    self.item["history"].append({})
+                self.observe(400)
+                self.observe(460)
+                obs = self.observe(520)
+                event = obs.supervisor_event("p", consume=True)
+                # A manager turn alone does not reissue an already delivered unasked.
+                if persona or progress or (manager and stalled_first):
+                    self.assertEqual(event["kind"], "unasked")
+                else:
+                    self.assertIsNone(event)
+                self.assertEqual(obs.data["stall"]["since"], portfolio.stamp(400 if persona or progress else 0))
+                self.assertIsNone(self.observe(760).supervisor_event("p", consume=True))
+
+    def test_unasked_before_upgrade(self):
+        for second in (0, 60, 120):
+            obs = self.observe(second)
+        with patch.object(portfolio.time, "time", return_value=120):
+            self.assertEqual(obs.unasked.supervisor_event("p", consume=True)["kind"], "unasked")
+        obs.data.pop("stall")
+        put(obs.path, obs.data)
+        self.observe(140)
+        self.assertIsNone(self.observe(500).supervisor_event("p", consume=True))
+        self.item["history"].append({})
+        self.observe(520)
+        self.assertEqual(self.observe(880).supervisor_event("p", consume=True)["kind"], "stalled")
 
     def test_same_task_and_active_worker(self):
         other = dict(self.item, id="b", state="pr", questions=[dict(answer=None, scene="merge_approval")])

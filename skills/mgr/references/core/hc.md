@@ -120,12 +120,12 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 ## 統括役との受付と回答
 
-[対象の manager](manager.md#統括役からの依頼) 本人だけが自分の root で使う。本人確認できなければ止まる。以下の略記には `mgr-hc directive` を付ける。`list` の `directives` と `show <ID>` で状態を復元する。
+[対象の manager](manager.md#統括役からの依頼) 本人のみ自分の root で使う。本人確認不可なら停止。以下の略記に `mgr-hc directive` を付ける。`list` の `directives` と `show <ID>` で状態を復元する。
 
-- `wait` は [背景の待機](#背景の待機) に従い1つ。`wait --answers` は新しい依頼を受けず、`ready` にせずに回答・訂正・PR の結果・質問に関する通知を待つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`correction`、`pr`、`closed`、`recheck` は `show <ID>` で照合して処理する。`unattended` は[登録後の通知](manager.md#登録してから尋ねる)に従う。`stop` による `stopped` では受領処理をしない。
-- `event: unasked`（通常の受付で既定5分後、同じ停止につき1回、`id` は依頼 ID、`question_id` は `null`）や統括役の定型確認（`mgr-hc directive list` の促し）は回答でも承認でもない。`list` と `show <ID>` で進行中の全依頼を確認し、本人の答えや操作待ちなら[未登録の分を登録する](manager.md#登録してから尋ねる)。他は作業続行か、CI 等の待ちを確認し、残りを `--note` に記録して受付を張り直す。
-- `stop` が `stop_timeout`（終了コード3）なら受付は未停止として扱い、直接の作業も転生も始めない。背景の `wait` の終了（通信中なら通信後）を確かめて `stop` を再実行し、`stopped` を確認する。
-- `update <ID> --state accepted --task <タスク名>` か、受領を断るなら `declined --note <理由>`。以後は失敗時に `failed --note <理由> --decisions <JSON>`、完了時に `done --note <結果1行と証拠の場所> --decisions <JSON>`。対応する issue があれば accepted・pr・done・failed への遷移に `--issue <URL>` を付ける。
+- `wait` は [背景の待機](#背景の待機) に従い1つ。`wait --answers` は新しい依頼を受けず、`ready` にせずに回答・訂正・PR の結果・質問に関する通知を待つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`correction`、`pr`、`closed`、`recheck` は `show <ID>` で照合して処理する。`unattended` は[登録後の通知](manager.md#登録してから尋ねる)に従う。`stop` による `stopped` では受領処理なし。
+- `event: unasked`（通常受付で既定5分後、同じ停止に1回、`id` は依頼 ID、`question_id` は `null`）や統括役の定型確認（`mgr-hc directive list` の促し）は回答でも承認でもない。`list` と `show <ID>` で進行中の全依頼を確認。本人の回答・操作待ちなら[未登録の分を登録する](manager.md#登録してから尋ねる)。他は続行か、CI 等の待ちを確認し、直接作業を除く accepted・question のみ残りを `--note` に記録し受付再開。
+- `stop` が `stop_timeout`（終了コード3）なら受付は未停止とし、直接作業も転生も始めない。背景の `wait` の終了（通信中なら通信後）を確かめて `stop` を再実行し、`stopped` を確認する。
+- `update <ID> --state accepted --task <タスク名>` か、断るなら `declined --note <理由>`。以後は失敗時 `failed --note <理由> --decisions <JSON>`、完了時 `done --note <結果1行と証拠の場所> --decisions <JSON>`。関連 issue があれば accepted・pr・done・failed への遷移に `--issue <URL>` を付ける。
 - `done`・`failed` への更新や `pr` → `accepted` で `cause: answers_waiting` なら、`question_ids` の各回答を[照合・記録して受け取る](#回答の受け取り)。実行前に前提が変われば[回答後の取り下げ](#質問の見直し)もできる。保留中は解除を待ち、未受領分を解消後に再更新。閉じた PR や差し替え前の版への承認は使わない。
 - `wait` の `cause: receiver_changed` は受付の入替え。`list` で照合し張り直す。
 - `cause: corrections_waiting` なら `correction_ids` を[受け取って](#訂正の受け取り)からやり直す。

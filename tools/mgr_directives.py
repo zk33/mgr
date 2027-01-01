@@ -428,7 +428,7 @@ def check_merge_group(item, items, read_only):
 
 
 def update(item, args, inbox):
-    if item["state"] == "accepted" and args.state == "accepted":
+    if item["state"] in ("accepted", "question") and args.state == "accepted":
         # Recording the remainder is not progress: it must not end an
         # approval's execution interval or restart the stall clock.
         require(item.get("kind") != "direct", "transition")
