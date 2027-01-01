@@ -534,11 +534,17 @@ class Space:
                 for tab in space["tabs"] for p in tab["terminals"]
                 if p["terminal"] == address or (pane is not None and p["pane"] == pane)]
 
-    def close(self, t):
+    def check_close(self, t, discard_error):
         if "mgr.name" in t["labels"]:
             raise Failure("rejected", 1, cause="user_tab")
-        if status(t) not in ("idle", "done"):
+        if discard_error is not None and t["labels"]["mgr.kind"] != "persona":
+            raise Failure("rejected", 1, cause="identity")
+        allowed = ("error",) if discard_error is not None else ("idle", "done")
+        if status(t) not in allowed:
             raise Failure("rejected", 1, cause="status")
+
+    def close(self, t, discard_error=None):
+        self.check_close(t, discard_error)
         address = t["address"]
         try:
             panes = self.panes(address)
@@ -548,8 +554,10 @@ class Space:
             panes = None
         if panes is not None and (len(panes) != 1 or not panes[0]):
             raise Failure("rejected", 1, cause="pane_count")
-        if status(self.target(ref(t))) not in ("idle", "done"):
-            raise Failure("rejected", 1, cause="status")
+        current = self.target(ref(t))
+        self.check_close(current, discard_error)
+        if current["turn"] != t["turn"] or current["labels"]["mgr.kind"] != t["labels"]["mgr.kind"]:
+            raise Failure("rejected", 1, cause="identity")
         checks = dict(finished=False, pane_gone=None if panes is None else False, removed=False)
         end = time.monotonic() + UI
         try:
@@ -738,11 +746,16 @@ def wait(space, args):
         state = status(t)
         if t["state"] == "finished":
             raise Failure("exited", 1)
+        hint = {}
+        if args.after is not None and t["labels"]["mgr.kind"] == "persona":
+            hint["cleanup_hint"] = "担当の終了条件を確認し、閉じた結果か残す理由を chat.md に記録してください。"
         if state in ("idle", "done"):
             if args.after is not None and t["turn"] <= args.after:
                 raise Failure("no_progress", 1, turn=t["turn"])
-            return dict(result="stopped", turn=t["turn"], status=state)
-        if state in ("blocked", "error", None):
+            return dict(result="stopped", turn=t["turn"], status=state, **hint)
+        if state == "error":
+            raise Failure("error", 1, **hint)
+        if state in ("blocked", None):
             raise Failure(state or "lost", 1)
         if state != "working":
             raise Failure()
@@ -890,6 +903,8 @@ def parse(argv):
         if op == "send":
             p.add_argument("--file", type=Path)
             p.add_argument("text", nargs="?")
+        if op == "close":
+            p.add_argument("--discard-error", metavar="REASON")
         if op == "read":
             p.add_argument("--lines", type=int)
         if op == "wait":
@@ -925,6 +940,8 @@ def parse(argv):
             parser.error("invalid cwd")
         args.cwd = os.path.abspath(args.cwd)
         args.argv = command
+    if args.op == "close" and args.discard_error is not None and not args.discard_error.strip():
+        parser.error("missing reason")
     if args.op == "send":
         if (args.file is None) == (args.text is None):
             parser.error("provide TEXT or --file PATH")
@@ -960,7 +977,7 @@ def dispatch(args, space):
             return space.sync(space.members())[:2]
         if args.op == "close":
             try:
-                return 0, space.close(space.target(args.ref))
+                return 0, space.close(space.target(args.ref), args.discard_error)
             except ERRORS as e:
                 if isinstance(e, Failure) and e.data["result"] in ("rejected", "unverified"):
                     raise

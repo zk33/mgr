@@ -278,6 +278,8 @@ def wait_for_target(args, space, waiter):
     if not isinstance(cause, str) or not re.fullmatch("[a-z_]+", cause):
         cause = "unknown"
     message = f"{action} を実行してください。ref={ref} result={outcome} cause={cause}"
+    if "cleanup_hint" in result:
+        message += " " + result["cleanup_hint"]
     failed = rc == 3 or (args.op == "wait" and outcome in ("rejected", "lost", "no_progress", "timeout"))
     while True:
         while waiter.delay() > 0:

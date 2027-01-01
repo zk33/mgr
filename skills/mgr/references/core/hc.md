@@ -119,15 +119,9 @@ Codex の受付は、該当する行の回収を1回実行する。失敗なら�
 
 ## 終了と入替え
 
-閉じる機会は次の3つに限る。未回収のペルソナと `delivery-unknown` は閉じない。
+[担当の終了確認](manager.md#担当の終了確認)に従う。送信後の `wait --after` で `stopped` / `error` が返ると `cleanup_hint` が確認を促す。タスク切替時と作業完了から60分後の入替えでも同じ確認を行う。manager の端末は[転生の手順](hc-reincarnation.md)でのみ扱う。
 
-| 機会 | 条件 |
-| --- | --- |
-| タスク終了時 | `auto` は [報告と終了](autonomy.md#報告と終了) に従う。介入時は `[mgr-push]` と成果物を回収済み。PR マージとローカル main 同期の後、ユーザーが完了を OK した。PR のない調査などでは、ユーザーの完了 OK だけでよい |
-| 作業の途中での入替え | `[mgr-push]` と成果物を回収済みで、タスクが切り替わったか、作業完了から60分経過した。完了 OK は待たない |
-| 転生時の旧 manager | [転生の終了条件](hc-reincarnation.md#旧-manager-の終了) |
-
-`mgr-hc close <ref>` を実行する。ツールは停止中の対象について端末の終了と、画面がある場合は pane の消失を確認してから端末記録を削除する。対象、結果、確認項目を `chat.md` に残し、`closed` だけを成功とする。
+`mgr-hc read <ref>` で作業が停止し、返事や許可を待っていないことを確認する。`idle` / `done` は `mgr-hc close <ref>`、`error` の担当は `mgr-hc close <ref> --discard-error "<記録した不要理由>"` を使う。ツールは停止中の対象について端末の終了と、画面がある場合は pane の消失を確認してから端末記録を削除する。対象、結果、確認項目を `chat.md` に残し、`closed` だけを成功とする。
 
 - `rejected` の場合は `cause` を見る。`user_tab` なら閉じずにユーザーに任せる。`status` なら停止を待ち、条件を再確認してやり直す。`offered` なら [転生](hc-reincarnation.md) の決着まで閉じない。`identity`、`pane_count`、`check_failed` は操作を止めてユーザーに報告する。
 - `unverified` は再実行や強制終了をせずユーザーに報告する。

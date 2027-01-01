@@ -56,7 +56,7 @@ core の安全規則が最優先。自動では[必ず止まる操作](#必ず�
 | pr | 合格した PR の報告直後 | ユーザーのマージを OK とみなし、確認・main 同期後 |
 | PR なしの調査 | 報告直後 | 同時 |
 
-環境別の終了確認と記録を行う。`[mgr-push]` または成果物が未回収の相手、`blocked`、`delivery-unknown` は閉じない。途中の入替え条件は変えない。
+上表と介入の完了時の cleanup は[担当の終了確認](manager.md#担当の終了確認)の最終点検とする。依頼ごとの終了確認は先に行う。
 
 pr では `PR中` とし、URL を `chat.md` と報告に入れ、確認とマージを頼む。統括役の依頼では先に[マージ確認を登録し、通知の分担に従う](manager.md#登録してから尋ねる)。通常は manager が `mgr-notify --type completion` を1回送る。
 
@@ -115,7 +115,7 @@ pr では `PR中` とし、URL を `chat.md` と報告に入れ、確認とマ�
 #13 で止まる場合は次のとおり。
 
 - 送信前の画面を判別できないなど状態が不明、manager ラベル欠落、本人確認拒否、起動失敗、Codex の `-c` 廃止に伴う代替の選択。
-- 送信拒否、`delivery-unknown`、`lost`、停止後の `[mgr-push]` または成果物の欠落。hc の `not_sent` は[送信手順](hc.md#送信と回収)でユーザー報告となる場合（再試行後も続く `check_failed` または `starting`、規定外の原因）。herdr の stalled は規定の Enter 1回でも進まなければ直ちに止まる。
+- 送信拒否、`delivery-unknown`、`lost`、停止後の `[mgr-push]` または成果物の欠落（この欠落に限り、結果が不要な理由を `chat.md` に記録した担当は除く）。hc の `not_sent` は[送信手順](hc.md#送信と回収)でユーザー報告となる場合（再試行後も続く `check_failed` または `starting`、規定外の原因）。herdr の stalled は規定の Enter 1回でも進まなければ直ちに止まる。
 
 hc の close 実行前の拒否（`identity`、`pane_count`、`check_failed`）は C。close 実行後に閉じたと確かめられない場合（herdr の pane 消失未確認、hc の `unverified`）は B。不採用・格下げの指摘（各理由付き）、範囲外の失敗、制約衝突は B。レビュー・QA・CI の合格を示せなくなる場合や衝突を安全側に解釈できない場合は C。
 
