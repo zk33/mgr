@@ -203,7 +203,7 @@ def check_quote(quote, number, choice):
         require({letter for n, letter in pairs if n.lstrip("0") == str(number)} == {choice}, "quote_mismatch")
 
 
-def answer(item, q, args, policy, manager=None):
+def answer(item, q, args, policy, manager=None, *, web=None):
     require(not q.get("github_only"), "github_only")
     by = "user" if manager else args.by
     require(q["scene"] != "cli_prompt", "local_only")
@@ -222,13 +222,13 @@ def answer(item, q, args, policy, manager=None):
         elif status != "open":
             observe_pr(item, status)
             require(False, "closed")
-    data = parse(args.file.read_text())
+    data = parse(args.file.read_text()) if web is None else web
     if q.get("options"):
         choice = fields(data, ("choice",))["choice"]
         require(choice in q["options"] or choice == "other")
         if choice != "other":
             data.setdefault("text", q["options"][choice])
-            if by == "user":
+            if by == "user" and web is None:
                 check_quote(fields(data, ("quote",))["quote"], q["number"], choice)
     if by == "supervisor":
         require(q["scene"] in SCENES and q["scene"] in policy["supervisor_answers"]
@@ -243,6 +243,8 @@ def answer(item, q, args, policy, manager=None):
     if pr_error:
         values["pr_error"] = pr_error
     q["answer"] = dict(values, by=by, at=stamp(), direct=bool(manager), via="manager" if manager else "supervisor")
+    if web is not None:
+        q["answer"].update(via="web", web_id=web["id"])
     q["received_at"] = None
     if item["state"] == "question" and not pending(item):
         move(item, "accepted")
