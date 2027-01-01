@@ -240,7 +240,7 @@ def status(portfolio, inbox, samples, count, rates, trackers, after_work):
         items = [d for d in inbox.for_root(root) if d["state"] in directives.OPEN]
         state, since, manager, working = "unknown", None, None, None
         app = "unknown"
-        can_wake = wake_failed = False
+        can_wake = wake_failed = assignable = False
         try:
             space, marker, sample = samples[key]
             with space.space_lock():
@@ -253,12 +253,13 @@ def status(portfolio, inbox, samples, count, rates, trackers, after_work):
                 trackers[key] = obs.unasked
             state, since, manager, working = obs.state, obs.data["since"], obs.reference, obs.working
             app = wakeup.cli(obs.manager)
-            can_wake, wake_failed = obs.can_wake, obs.wake_failed
+            can_wake, wake_failed, assignable = obs.can_wake, obs.wake_failed, obs.assignable
         except hc.ERRORS:
             pass
         fetch = load(STATE / "fetch" / (key + ".json"), {})
         goal, goal_hash, _ = inbox.goal(key)
-        projects.append(dict(id=key, cli=app, root=root, state=state, since=since, manager=manager, wake_allowed=can_wake,
+        projects.append(dict(id=key, cli=app, root=root, state=state, assignable=assignable, since=since,
+                             manager=manager, wake_allowed=can_wake,
                              wake_failed=wake_failed, working_terminals=working,
                              task_counts=task_counts(root), goal=goal, goal_hash=goal_hash,
                              goal_fetched_at=fetch.get("at"), goal_error=fetch.get("error"),
@@ -299,7 +300,8 @@ def acknowledge(item, question=None):
         project.pop(item["id"], None)
     else:
         project[item["id"]] = item["state"]
-    if item["state"] == "cancelled" and project.get("state") == "in_progress":
+    if (item["state"] == "cancelled" and project.get("state") == "in_progress"
+            and not directives.occupying(d for d in directives.records() if d["root"] == item["root"])):
         # Cancellation may expose the same waiting receiver again.
         space = hc.Space(*hc.identity(item["root"]))
         lease = load(terminals.receiver(space))
@@ -576,7 +578,7 @@ def locked_command(args):
             require(not PAUSE.exists(), "paused")
             return terminals.start(space, llm.manager(wakeup.cli(terminals.caller())))
         require(args.id not in portfolio.closing, "closing")
-        require(obs.state == "ready", "not_ready")
+        require(obs.assignable, "not_ready")
         goal, fingerprint, _ = inbox.goal(args.id)
         require(goal == "ok", goal)
         require(not PAUSE.exists(), "paused")
@@ -662,9 +664,10 @@ def manager_command(args, space, token, portfolio, observations):
                                 for d in items if d["state"] in directives.OPEN])
     if args.op == "wait":
         available, members, pr_states, readings = observations
+        parallel = any(d["state"] != "sent" for d in directives.occupying(items))
         busy = members is None or any(hc.status(t) in ("blocked", "error") or
-                                      (t["labels"]["mgr.kind"] == "persona" and hc.status(t) == "working")
-                                      for t in members)
+                                      (not parallel and t["labels"]["mgr.kind"] == "persona"
+                                       and hc.status(t) == "working") for t in members)
         offered = (data.get("handoff") or {}).get("state") == "offered"
         if pr_states and not args.collect:
             lease["polled"] = stamp()
@@ -729,8 +732,6 @@ def manager_command(args, space, token, portfolio, observations):
         return directives.ask(item, args.scene, args.file.read_text(), args.target, policy,
                               inbox.next_number, args.title, args.option, terminals=refs, due=args.due, prompt=prompt,
                               account=args.account, replace=args.replace)
-    if item["state"] == "pr" and args.state == "accepted" and item["kind"] != "direct":
-        require(not any(d["state"] in directives.ACTIVE and d["kind"] != "direct" for d in items), "busy")
     if args.state == "pr" and text(args.pr):
         repo = portfolio.project(key)["repo"]
         require(args.pr.lower().startswith(f"https://github.com/{repo.lower()}/pull/"))

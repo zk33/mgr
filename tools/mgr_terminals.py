@@ -16,7 +16,7 @@ import mgr_llm as llm
 import mgr_wake as wake
 from mgr_usage import context_percent
 from mgr_portfolio import STATE, age, digest, git, load, parse, require, stamp, state_lock, write
-from mgr_directives import OPEN, corrections_waiting, held, occupying, outstanding, pending
+from mgr_directives import OPEN, accepting, corrections_waiting, held, occupying, outstanding, pending
 
 CODE = digest("\0".join(p.read_text() for p in sorted(Path(__file__).parent.glob("mgr_*.py"))))
 CURRENT = STATE / "current.json"
@@ -875,6 +875,7 @@ class Observation:
         self.working = None
         self.reference = None
         self.can_wake = False
+        self.assignable = False
         self.wake_failed = False
         self.unasked = Unasked(space)
         try:
@@ -906,9 +907,12 @@ class Observation:
             lapsed = state == "lapsed" and not (on_hold and running)
             eligible = stopped and (
                 self.unasked.remote_due() or (answered and state in ("busy", "question", "lapsed", "in_progress"))
-                or (not self.working and (lapsed or (state == "in_progress" and unreceived))))
+                or (not self.working and (lapsed or (state in ("in_progress", "question") and unreceived))))
             self.wake_failed = eligible and self.data.get("sent") == self.reference
             self.can_wake = eligible and not self.wake_failed
+            self.assignable = state == "ready" or (
+                state in ("in_progress", "question") and accepting(items)
+                and (not running or (bool(lease) and lease.get("code") == CODE and not lease.get("answers"))))
         except hc.ERRORS:
             state = "unknown"
             self.unasked.interrupt(unknown=True)

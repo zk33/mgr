@@ -26,6 +26,11 @@ def occupying(items):
             and not (d.get("kind") == "direct" and d["state"] == "question")]
 
 
+def accepting(items):
+    # Direct work and an unfinished receipt still hold new directives back.
+    return all(d.get("kind") != "direct" and d["state"] in ("accepted", "question") for d in occupying(items))
+
+
 def summary(item):
     keys = ("id", "project", "state", "kind", "condition", "task", "issue", "pr", "note")
     return dict({k: item.get(k) for k in keys}, since=item["history"][-1]["at"])
@@ -952,16 +957,18 @@ class Inbox:
                     item["pr_state"] = item.pop("pr_notice")
                     save(item)
                 return dict(event="pr", id=item["id"], question_id=None, pr_state="merged")
-        active = occupying(items)
-        if ready and available and not self.portfolio.error and len(active) == 1:
-            for item in items:
-                if item["state"] == "sent":
-                    if age(item["history"][-1]["at"]) >= self.portfolio.policy["expire_minutes"] * 60:
-                        move(item, "expired")
-                        save(item)
-                        continue
-                    if consume:
-                        item["receiver_ref"] = space.me
-                        move(item, "received")
-                        save(item)
-                    return dict(event="directive", id=item["id"], question_id=None)
+        if not ready or not available or self.portfolio.error:
+            return None
+        sent = [d for d in items if d["state"] == "sent"]
+        if len(sent) != 1 or not accepting(d for d in items if d["state"] != "sent"):
+            return None
+        item = sent[0]
+        if age(item["history"][-1]["at"]) >= self.portfolio.policy["expire_minutes"] * 60:
+            move(item, "expired")
+            save(item)
+            return None
+        if consume:
+            item["receiver_ref"] = space.me
+            move(item, "received")
+            save(item)
+        return dict(event="directive", id=item["id"], question_id=None)

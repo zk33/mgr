@@ -1492,6 +1492,139 @@ class TestDirectives(Sandbox):
     def direct(self, task="example", **kwargs):
         return self.mgr("direct", "--task", task, "--file", self.file, **kwargs)
 
+    def persona(self, state):
+        labels = dict(self.term("t2")["labels"], **{"mgr.kind": "persona"})
+        self.plain("t3")
+        self.edit("t3", labels=labels, status={"state": state, "app": "claude-code"})
+
+    def test_parallel_directives(self):
+        a = self.accepted()
+        self.persona("working")
+        self.assertTrue(self.project()["assignable"])
+        b = self.assign()["id"]
+        self.assertFalse(self.project()["assignable"])
+        self.assertEqual(self.assign(rc=1)["cause"], "not_ready")
+        self.assertEqual(self.mgr("wait", "--answers", "--collect")["event"], "none")
+        ev = self.receive()
+        self.assertEqual((ev["event"], ev["id"]), ("directive", b))
+        self.assertEqual(self.assign(rc=1)["cause"], "not_ready")
+        self.mgr("update", b, "--state", "accepted", "--task", "other")
+        self.file.write_text("question")
+        qa, qb = self.ask(a), self.ask(b)
+        self.assertEqual(self.project()["state"], "question")
+        self.assertTrue(self.project()["assignable"])
+        self.assertNotEqual(qa["number"], qb["number"])
+        replace = ("--scene", "spec_choice", "--title", "確認", "--file", self.file,
+                   "--account", "例", "--replace", str(qb["number"]))
+        self.assertEqual(self.mgr("ask", a, *replace, rc=1)["cause"], "transition")
+        revised = self.mgr("ask", b, *replace)
+        self.assertEqual((revised["number"], revised["rev"]), (qb["number"], 2))
+        c = self.correct(b)["correction_id"]
+        self.assertEqual(self.receive()["correction_id"], c)
+        put(self.file, dict(CHOICE, text="B"))
+        self.assertEqual(self.answer(str(qb["number"]), rc=1)["cause"], "question_changed")
+        self.invoke("answer", str(qb["number"]), "--by", "supervisor", "--file", self.file, "--rev", "2")
+        self.assertEqual(self.mgr("show", a)["state"], "question")
+        ev = self.receive()
+        self.assertEqual((ev["event"], ev["id"], ev["question_id"]), ("answer", b, qb["question_id"]))
+        self.mgr("receive", c)
+        self.mgr("receive", qb["question_id"])
+        self.mgr("update", b, "--state", "done", "--note", "B", "--decisions", "[]")
+        finish = ("update", a, "--state", "done", "--note", "A", "--decisions", "[]")
+        self.assertEqual(self.mgr(*finish, rc=1)["cause"], "question_open")
+        put(self.file, dict(CHOICE, text="A"))
+        self.answer(str(qa["number"]))
+        self.mgr("receive", qa["question_id"])
+        self.mgr(*finish)
+        f = {d["id"]: d["note"] for d in self.invoke("status")["finished"]}
+        self.assertEqual(f, {a: "A", b: "B"})
+
+    def test_reopen_before_receipt(self):
+        a = self.accepted()
+        self.register_pr(a)
+        self.ready()
+        b = self.assign()["id"]
+        self.mgr("update", a, "--state", "accepted", "--task", "example")
+        self.assertEqual(self.receive()["id"], b)
+
+    def test_incomplete_receipt_blocks_poll(self):
+        inbox = object.__new__(sup.directives.Inbox)
+        inbox.portfolio = SimpleNamespace(error=None)
+        sent = dict(state="sent", questions=[])
+        for other in (dict(state="sent"), dict(state="received"), dict(state="accepted", kind="direct")):
+            self.assertIsNone(inbox.poll([sent, dict(other, questions=[])], None, True, True, {}))
+
+    def test_parallel_guards(self):
+        self.accepted()
+
+        def update_lease(**changes):
+            put(self.lease, dict(read(self.lease), **changes))
+
+        self.ready()
+        self.assertFalse(self.project()["assignable"])   # old waiter
+        update_lease(code=terms.CODE)
+        self.assertTrue(self.project()["assignable"])
+        update_lease(answers=True)
+        self.assertFalse(self.project()["assignable"])
+        update_lease(answers=False)
+        d = self.direct("solo")["id"]
+        self.assertFalse(self.project()["assignable"])
+        self.file.write_text("q")
+        self.ask(d)
+        self.assertTrue(self.project()["assignable"])
+
+    def test_cancel_second(self):
+        self.accepted()
+        b = self.assign()["id"]
+        self.ready()
+        self.invoke("watch")
+        self.invoke("cancel", b)
+        w = read(self.state / "watch.json")
+        self.assertEqual(w["a"]["state"], "in_progress")
+        self.assertNotIn(b, w["a"])
+
+    def test_wake_question(self):
+        a = self.accepted()
+        self.file.write_text("q")
+        self.ask(a)
+        self.assign()
+        self.edit("t2", status={"state": "done", "app": "claude-code"})
+        self.assertEqual(self.project()["state"], "question")
+        put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time() - 121)))
+        self.assertTrue(self.project()["wake_allowed"])
+
+    def combined_pair(self):
+        a = self.accepted()
+        b = self.assign()["id"]
+        self.assertEqual(self.receive()["id"], b)
+        self.mgr("update", b, "--state", "accepted", "--task", "example")
+        pr = self.register_pr(a)
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
+        return a, b
+
+    def test_combined_merge(self):
+        a, b = self.combined_pair()
+        s = self.invoke("status")
+        self.assertEqual(len(s["waiting_user"]), 1)
+        self.assertEqual({d["task"] for d in s["projects"][0]["directives"]}, {"example"})
+        put(self.home / "pr.json", dict(state="MERGED"))
+        ev = self.receive()
+        self.assertEqual((ev["event"], ev["id"], ev["pr_state"]), ("pr", a, "merged"))
+        for key in (a, b):
+            self.mgr("update", key, "--state", "done", "--note", "result " + key, "--decisions", "[]")
+        f = {d["id"]: d["note"] for d in self.invoke("status")["finished"]}
+        self.assertEqual(f, {a: "result " + a, b: "result " + b})
+
+    def test_combined_correction(self):
+        a, b = self.combined_pair()
+        c = self.correct(b)["correction_id"]
+        self.assertIsNone(self.mgr("show", a)["questions"][-1]["answer"])
+        self.assertEqual(self.mgr("list")["answers_waiting"], [c])
+        self.assertEqual(self.receive()["correction_id"], c)
+        self.mgr("receive", c)
+        self.mgr("update", a, "--state", "accepted", "--task", "example")
+        self.assertTrue(self.register_pr(a)["questions"][0]["closed"])
+
     def test_direct_questions(self):
         self.boot()
         key = self.direct()["id"]
@@ -1680,7 +1813,7 @@ messages.deliver(number, "reply")
         legacy = read(path)
         legacy.pop("corrections")
         put(path, legacy)
-        self.assertEqual(self.assign(rc=1)["cause"], "not_ready")
+        self.assertTrue(self.project()["assignable"])
         cid = self.correct(key, quote="原文\n続き")["correction_id"]
         self.assertEqual(cid, key + "-C1")
         self.assertEqual(self.mgr("list")["answers_waiting"], [cid])
@@ -2081,9 +2214,8 @@ messages.deliver(number, "reply")
         self.assertEqual(self.mgr("answer", qid, "--file", self.file, rc=1)["cause"], "closed")
         self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
         self.assertEqual(self.receive()["reason"], "sha_changed")
-        self.assertEqual(self.mgr("update", key, "--state", "accepted", "--task", "example", rc=1)["cause"], "busy")
-        self.invoke("cancel", other["id"])
         self.mgr("update", key, "--state", "accepted", "--task", "example")
+        self.assertEqual(self.mgr("show", other["id"])["state"], "sent")
         self.assertNotEqual(self.register_pr(key)["questions"][-1]["id"], qid)
 
     def test_gh_error_categories(self):
@@ -2711,18 +2843,15 @@ for arg in "$@"; do'''.replace("COMMAND", command)))
         key = self.accepted()
         self.mgr("update", key, "--state", "pr", "--title", "変更", "--pr", "https://github.com/example/project/pull/5",
                  "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=self.git(self.root, "rev-parse", "HEAD")))
         self.ready()
         other = self.assign()
-        self.mgr("update", key, "--state", "accepted", "--task", "example", rc=1)
-        self.assertEqual(self.mgr("show", key)["state"], "pr")
-        self.invoke("cancel", other["id"])
+        event = self.receive()
+        self.assertEqual((event["event"], event["id"]), ("directive", other["id"]))
         self.mgr("update", key, "--state", "accepted", "--task", "example")
-        # A pre-existing inconsistent inbox must not start another task.
-        from mgr_directives import Inbox
-        inbox = object.__new__(Inbox)
-        inbox.portfolio = portfolio.Portfolio.__new__(portfolio.Portfolio)
-        inbox.portfolio.error = None
-        self.assertIsNone(inbox.poll([dict(state="accepted", questions=[]), other], None, True, True, {}))
+        self.assertEqual(self.mgr("show", key)["state"], "accepted")
+        self.assertEqual(self.mgr("show", other["id"])["state"], "received")
+        self.assertEqual(self.assign(rc=1)["cause"], "not_ready")
 
     def test_unused_link(self):
         self.setup_home()

@@ -1,6 +1,6 @@
 # 統括役（mgr-supervisor）
 
-統括役は、複数のリポジトリの manager に、goal から逆算した作業を順に依頼する。起票、実装、レビュー、PR は、これまでどおり各リポジトリの manager が行う。規範の正本は [mgr-supervisor の SKILL.md](../skills/mgr-supervisor/SKILL.md) と [mgr の core](../skills/mgr/references/core/AGENTS.md) である。
+統括役は、複数のリポジトリの manager に、goal から逆算した作業を依頼する。前の依頼の途中でも頼める。起票、実装、レビュー、PR は各リポジトリの manager が行う。規範の正本は [mgr-supervisor の SKILL.md](../skills/mgr-supervisor/SKILL.md) と [mgr の core](../skills/mgr/references/core/AGENTS.md) である。
 
 **同時に進める数、1日の件数、利用率に固定の上限はない。** 統括役の判断によっては、CLI の利用枠を短時間で使い切ることがある。止め方は[一時停止と再開](#一時停止と再開)を参照する。
 
@@ -120,7 +120,7 @@ manager が質問を登録し忘れて止まると、5分で manager 自身に�
 この知らせは、止まっているように見えることを示すだけで、質問の内容は伝えない。次の場合は気付けない。
 
 - 担当がまだ作業中である。
-- その manager に、未回答の質問かマージ確認、または受け取っていない回答がほかにある。
+- その manager に、未回答の質問かマージ確認、または受け取っていない回答がある。
 - manager が直接頼まれた作業を進めている。
 - Claude Code の更新などで、待機中の表示が変わった。
 
