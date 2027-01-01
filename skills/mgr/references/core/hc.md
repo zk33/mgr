@@ -134,11 +134,11 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 [登録してから尋ねる](manager.md#登録してから尋ねる)手順で使う。
 
 - `received` なら[起票と記録](manager.md#統括役からの依頼)を済ませ、`update <ID> --state accepted --task <タスク名>` の後に登録する。受けるかどうかが問題なら尋ねずに `update <ID> --state declined --note <理由>`。
-- 直接の仕事は `direct --task <タスク名> --file <経緯>` の `id` に登録し、済んだら `done` にする。
+- 直接の仕事は `direct --task <タスク名> --file <経緯>` の `id` に登録し、済んだら `done` にする。マージ確認は `--task '<タスク名> PR<番号>'` の別記録に置く。
 - `accepted`・`question` ではそのまま `ask` を使う。未回答が残る間は `question`、回答・取り下げ・自動終了で全件解消すると `accepted` に戻る。
-- `pr` のマージ確認は登録済み。別の質問は `update <ID> --state accepted --task <タスク名>` で戻してから登録する。別の依頼が進行中で戻せない間は尋ねない。
+- `pr` のマージ確認は登録済み。依頼の別の質問は `update <ID> --state accepted --task <タスク名>` で戻してから登録する。別の依頼が進行中で戻せない間は尋ねない。
 - ユーザーのマージ待ちは `update <ID> --state pr --title <題名> --pr <URL> --sha <head SHA> --decisions <JSON>` でマージ確認を置く。選択肢は自動で付く（`github_only` は作業）。`ask --scene merge_approval` と、旧形式の `question` にある同場面への回答は `use_pr` で拒否される。旧質問があれば `withdraw` で取り下げ、検査済みの版を上記の更新で登録する。本番 deploy が伴えば `--note` に明記する。`github_only: true` なら「マージして」と言われても回答登録やマージをせず、ユーザーに GitHub でのマージを案内する。manager が合格後そのままマージする場合は pr にしない。
-- pr・done・failed は `--decisions` 必須。B の判断を JSON 配列（各件に `what`、`why`、`impact`、`revert`）かそのファイルのパスで渡す。判断がなければ `--decisions '[]'` を明示する。`cause: invalid` で `missing` があれば、列挙された不足項目をすべて補って再実行する。
+- pr・done・failed は `--decisions` 必須。B の判断を JSON 配列（各件に `what`、`why`、`impact`、`revert`）かそのファイルのパスで渡す。判断がなければ `--decisions '[]'`。`missing` は補い再実行する。
 - マージ確認以外は[場面の表](autonomy.md#自動での判断)に従い `ask <ID> --scene <キー> --title <題名> [--option <文言> ...] --file <本文>`。操作承認は1件に絞り版や SHA まで指定する（`must_stop` は `--target` 必須）。
 - `cli_prompt` は確認端末ごとに1件、`--terminal <ref>` 必須。画面の文と選択肢はツールが付ける。本文に操作、対象（画面にないスクリプトの中身等も）、理由、許可の影響と復元可否、断った場合の進め方を書く。画面に認証情報があれば `--no-screen` を付け、値は書かない。
 - 題名は40字以内。判断は選択肢を2〜4個、作業はなし。`cli_prompt` に `--option` は付けない。`--title` と `--option` は各1行で番号や記号を付けない。

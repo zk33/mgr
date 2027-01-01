@@ -1314,8 +1314,8 @@ class TestDirectives(Sandbox):
         return self.mgr("update", key, "--state", "pr", "--title", "変更", "--pr", "https://github.com/example/project/pull/1",
                         "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
 
-    def direct(self, **kwargs):
-        return self.mgr("direct", "--task", "example", "--file", self.file, **kwargs)
+    def direct(self, task="example", **kwargs):
+        return self.mgr("direct", "--task", task, "--file", self.file, **kwargs)
 
     def test_direct_questions(self):
         self.boot()
@@ -1377,6 +1377,49 @@ messages.deliver(number, "reply")
         put(self.file, dict(choice="a", quote="2 a"))
         self.assertEqual(self.answer("2", "user", rc=1)["cause"], "closed")
         self.assertIsNone(self.mgr("show", key)["questions"][-1]["answer"])
+
+    def test_direct_pr_first(self):
+        self.direct_pair(pr_first=True)
+
+    def test_direct_proposal_first(self):
+        self.direct_pair(pr_first=False)
+
+    def direct_pair(self, *, pr_first):
+        self.boot()
+        name = "example PR1"
+        if pr_first:
+            key = self.direct(name)["id"]
+            pr = self.register_pr(key)
+        proposal = self.direct()["id"]
+        q = self.ask(proposal)
+        if not pr_first:
+            key = self.direct(name)["id"]
+            pr = self.register_pr(key)
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
+        status = self.invoke("status")
+        self.assertEqual(status["projects"][0]["state"], "ready")
+        self.assertCountEqual([row["question"]["number"] for row in status["waiting_user"]],
+                              [q["number"], pr["number"]])
+        error = self.mgr("update", proposal, "--state", "pr", rc=1)
+        self.assertEqual(error["cause"], "question_open")
+        self.assertIn("directive direct", error["hint"])
+        reopened = self.mgr("update", key, "--state", "accepted", "--task", "example")
+        self.assertEqual(reopened["task"], name)
+        self.assertEqual(self.direct(name)["id"], key)
+        self.assertEqual(self.direct()["id"], proposal)
+        self.assertIsNone(self.mgr("show", proposal)["questions"][0]["answer"])
+        pr = self.register_pr(key)
+        put(self.file, dict(text="yes", quote="yes"))
+        self.answer(str(q["number"]), "user")
+        self.mgr("receive", q["question_id"])
+        self.assertIsNone(self.mgr("show", key)["questions"][-1]["answer"])
+        number = str(pr["number"])
+        put(self.file, dict(choice="a", quote=number + " a"))
+        answer = self.answer(number, "user")
+        self.mgr("receive", answer["question_id"])
+        for item in (proposal, key):
+            done = self.mgr("update", item, "--state", "done", "--note", "proof", "--decisions", "[]")
+            self.assertEqual(done["state"], "done")
 
     def test_direct_rejections(self):
         self.boot()

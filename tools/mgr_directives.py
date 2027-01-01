@@ -330,8 +330,10 @@ def update(item, args, inbox):
     if state != "accepted":
         check_corrections(item)
     if state in ("pr", "done", "failed") and pending(item):
-        raise hc.Failure("rejected", 1, cause="question_open", questions=pending(item),
-                         hint="mgr-hc directive withdraw <質問ID> --reason <理由>")
+        hint = "mgr-hc directive withdraw <質問ID> --reason <理由>"
+        if state == "pr" and item.get("kind") == "direct":
+            hint = "質問は残し、mgr-hc directive direct --task '<タスク名> PR<番号>' の記録で pr に更新してください"
+        raise hc.Failure("rejected", 1, cause="question_open", questions=pending(item), hint=hint)
     require(state in transitions.get(item["state"], set()), "transition")
     if state in ("done", "failed") or (item["state"] == "pr" and state == "accepted"):
         ids = [q["id"] for q in outstanding([item])]
@@ -356,7 +358,8 @@ def update(item, args, inbox):
             re.escape("https://github.com/" + item["repo"]) + r"/issues/[1-9][0-9]*", args.issue, re.I))
         item["issue"] = args.issue
     if state == "accepted":
-        item["task"] = args.task
+        if item.get("kind") != "direct":  # The name identifies a direct record.
+            item["task"] = args.task
         if item["state"] == "pr":
             item.pop("pr_notice", None)
             item.pop("answer_held", None)

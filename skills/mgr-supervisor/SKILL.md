@@ -58,7 +58,7 @@ policy.md の「判断軸」が競合したら上の軸を優先する。固定�
 
 ## 質問
 
-`kind: direct`（直接受けた仕事）は本人の回答の中継と終了後の `seen` だけ。ほかは最新の回答範囲で許され、goal に基づき確信があるときだけ `answer <番号> --by supervisor --file <JSON>` に `why`（goal に基づく理由）、impact、revert と下記の回答（quote 不要）を書く。選択には判断軸を使い、`text`・`why` に軸の名前や文面を入れない。
+`kind: direct`（直接受けた仕事）は自分で答えず通知・中継し、終了後 `seen`。ほかは最新の回答範囲で許され、goal に基づき確信があるときだけ `answer <番号> --by supervisor --file <JSON>` に `why`（goal に基づく理由）、impact、revert と下記の回答（quote 不要）を書く。選択には判断軸を使い、`text`・`why` に軸の名前や文面を入れない。
 
 本人の判断が要る場合（PR 報告・完了確認を含む）、未通知なら `mgr-notify --type confirmation`（PR 報告は `completion`）で1回通知後、`escalate <番号>` を記録する。`inbox <番号>` の全文と回答先（Mac・スマホの画面、このタブか該当 manager のタブ）を示す。`github_only` は PR の URL を示し本人に GitHub でのマージを頼む。両タブとも中継禁止。
 
