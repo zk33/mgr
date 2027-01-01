@@ -668,7 +668,9 @@ def manager_command(args, space, token, portfolio, observations):
     if args.op == "apply":
         require((data.get("handoff") or {}).get("state") != "offered", "offered")
         item = find(items, args.id.rsplit("-Q", 1)[0])
-        return directives.apply_prompt(item, find(item["questions"], args.id), space)
+        q = find(item["questions"], args.id)
+        directives.check_prompt(item, q, space)
+        return item, q
     if args.op == "receive" and "-C" in args.id:
         item = find(items, args.id.rsplit("-C", 1)[0])
         return directives.receive_correction(item, find(item.get("corrections", []), args.id), space.me)
@@ -1012,6 +1014,8 @@ def manager_loop(args, space, token=None, release=None):
                 retry_at = time.monotonic() + delay if delay else float("inf")
                 baseline = signals(space)
                 heartbeat = load(path)["at"]
+        if args.op == "apply":
+            return directives.apply_prompt(*result, space)
         if args.op == "stop":
             return confirm_stop(space, *result)
         if args.collect and result and result.get("event") == "none":

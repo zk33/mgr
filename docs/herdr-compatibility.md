@@ -55,7 +55,7 @@ hc 0.1.23 での実行許可の観測。どちらも `status.state` は `blocked
 
 | 項目 | Claude Code 2.1.358 | codex-cli 0.180.0 |
 | --- | --- | --- |
-| 先頭 | 最後の行頭の `─` から | 最初の `Would you like to run the following command?` から |
+| 先頭 | 行頭が `─` の行が1本だけで、罫線だけの行ならそこから | 最初の `Would you like to run the following command?` から |
 | 1回だけ許可（Enter 不要） | `❯ 1. Yes` に `1` | `› 1. Yes, proceed (y)` に `y` |
 | 恒久的な許可の候補 | 2、3 | 2 |
 | 最終行 | `tab to amend · esc to cancel` | `Press enter to confirm or esc to cancel` |

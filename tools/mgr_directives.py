@@ -4,12 +4,13 @@ from datetime import datetime
 from pathlib import Path
 import json
 import re
+import subprocess
 import time
 import unicodedata
 
 import mgr_hc as hc
 from mgr_wake import cli
-from mgr_portfolio import MAIN, STATE, SCENES, FIXED, age, git, load, parse, require, revision, stamp, text, write
+from mgr_portfolio import MAIN, STATE, SCENES, FIXED, age, git, load, parse, require, revision, stamp, state_lock, text, write
 
 FILES = STATE / "directives"
 WEB = STATE / "web"
@@ -239,6 +240,16 @@ def decision(data, project, by, pr=None):
     return dict(**fields(data, FIELDS), project=project, by=by, pr=pr, at=stamp())
 
 
+def check_permission(quote, number):
+    reply = unicodedata.normalize("NFKC", quote).strip().lower()
+    if reply in ("a", "許可", "許可する", "この1回だけ許可する"):
+        return
+    # A numbered answer must consist entirely of selections, without qualifications.
+    pair = r"q?\s*[0-9]+[\s番のは]*[a-d]"
+    require(re.fullmatch(rf"{pair}(?:(?:\s+|\s*[,、]\s*){pair})*", reply), "quote_mismatch")
+    check_quote(reply, number, "a")
+
+
 def check_quote(quote, number, choice):
     pairs = re.findall(r"(?<![a-z0-9.])q?\s*([0-9]+)[\s番のは]*([a-d])(?![a-z0-9])",
                        unicodedata.normalize("NFKC", quote).lower())
@@ -274,7 +285,11 @@ def answer(item, q, args, policy, manager=None, *, web=None):
         if choice != "other":
             data.setdefault("text", q["options"][choice])
             if by == "user" and web is None:
-                check_quote(fields(data, ("quote",))["quote"], q["number"], choice)
+                quote = fields(data, ("quote",))["quote"]
+                if q.get("prompt", {}).get("actions", {}).get(choice) == "allow":
+                    check_permission(quote, q["number"])
+                else:
+                    check_quote(quote, q["number"], choice)
     if by == "supervisor":
         require(q["scene"] in SCENES and q["scene"] in policy["supervisor_answers"]
                 and not q.get("escalated") and not q.get("unattended"), "not_allowed")
@@ -546,7 +561,10 @@ def capture(space, ref, t):
     matches = list(re.finditer(start, screen, re.M))
     if not matches:
         return prompt
-    prompt["text"] = screen[matches[-1 if prompt["cli"] == "claude" else 0].start():]
+    prompt["text"] = screen[matches[0].start():]
+    if prompt["cli"] == "claude" and (len(matches) != 1 or not re.fullmatch(
+            r"─{2,}\s*", prompt["text"].splitlines()[0])):
+        return prompt
     lines = [line.strip() for line in prompt["text"].splitlines() if line.strip()]
     if (prompt["state"] != "blocked" or prompt["kind"] != "permission"
             or type(prompt["status_ms"]) is not int or lines[-1] != end):
@@ -572,7 +590,7 @@ def verify_prompt(space, ref, prompt):
     require(comparable(current) == comparable(prompt), "screen_changed")
 
 
-def apply_prompt(item, q, space):
+def check_prompt(item, q, space):
     require(item["state"] in OPEN, "transition")
     require(not q.get("closed"), "closed")
     require(q["scene"] == "cli_prompt" and q.get("prompt"), "local_only")
@@ -585,26 +603,63 @@ def apply_prompt(item, q, space):
     action = prompt["actions"].get(answer.get("choice"))
     require(action in ("allow", "deny") and len(q["terminals"]) == 1, "local_only")
     ref, = q["terminals"]
-    key = PROMPTS[prompt["cli"]][-1] if action == "allow" else "esc"
+    if action == "allow":
+        check_permission(answer["quote"], q["number"])
     verify_prompt(space, ref, prompt)
+    return ref, action
+
+
+def apply_prompt(original, question, space):
+    # Reopen the record after each unlocked wait so concurrent edits survive.
+    def reload_question():
+        item = load(FILES / (original["id"] + ".json"))
+        require(item and item["id"] == original["id"] and item["root"] == space.root, "identity")
+        q = next((q for q in item["questions"] if q["id"] == question["id"]), None)
+        require(q, "not_found")
+        return item, q
+
     time.sleep(3.5)
-    verify_prompt(space, ref, prompt)
-    # The caller holds both locks. Never retry a possibly delivered key.
-    q["applied"] = dict(at=stamp(), action=action, result="unknown")
-    save(item)
+    with state_lock(), space.space_lock():
+        data = space.authorize()
+        require((data.get("handoff") or {}).get("state") != "offered", "offered")
+        me = hc.get(space.me.split("@")[0])
+        require(hc.ref(me) == space.me and me["state"] == "live" and space.owns(me)
+                and me["labels"]["mgr.kind"] == "manager" and hc.inside(me.get("pid")), "not_manager")
+        item, q = reload_question()
+        ref, action = check_prompt(item, q, space)
+        require(item.get("corrections") == original.get("corrections"), "corrections_waiting")
+        require(all(q[k] == question[k] for k in ("answer", "prompt", "terminals")), "screen_changed")
+        prompt = q["prompt"]
+        key = PROMPTS[prompt["cli"]][-1] if action == "allow" else "esc"
+        applied = q["applied"] = dict(at=stamp(), action=action, result="unknown")
+        save(item)
+        try:
+            proc = subprocess.Popen(["hc", "keys", ref.split("@")[0], key],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            raise hc.Failure("unknown", 3, question_id=q["id"]) from None
+
     try:
-        result = hc.execute("hc", "keys", ref.split("@")[0], key, timeout=5)
+        with proc:
+            try:
+                rc = proc.wait(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
         deadline = time.monotonic() + 5
-        while result.returncode == 0 and (remaining := deadline - time.monotonic()) > 0:
+        while rc == 0 and (remaining := deadline - time.monotonic()) > 0:
             now = prompt_identity(space.target(ref, timeout=remaining))
             if any(now[k] != prompt[k] for k in ("turn", "status_ms", "state")):
-                q["applied"]["result"] = "pressed"
-                save(item)
-                return q["applied"]
+                with state_lock():
+                    item, q = reload_question()
+                    require(q.get("applied") == applied)
+                    q["applied"]["result"] = "pressed"
+                    save(item)
+                    return q["applied"]
             time.sleep(min(.1, remaining))
-    except hc.ERRORS:
+    except (subprocess.TimeoutExpired, *hc.ERRORS):
         pass
-    raise hc.Failure("unknown", 3, question_id=q["id"])
+    raise hc.Failure("unknown", 3, question_id=question["id"])
 
 
 def prompt_state(q, readings):

@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -2792,24 +2793,71 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
     def apply_screen(self, qid, rc=0, during=None):
         def delay(seconds):
             self.assertEqual(seconds, 3.5)
-            if during:
+            with (self.state / "state.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if callable(during):
+                during()
+            elif during:
                 self.put(screen=during)
 
         files = self.state / "directives"
-        item = read(files / (qid.split("-Q")[0] + ".json"))
-        _, q = sup.directives.question([item], qid, answered=True)
-        with patch.dict(os.environ, self.env, clear=True), patch.object(sup.directives, "FILES", files), \
+        config = SimpleNamespace(projects={"a": dict(root=str(self.root))}, closing=set(),
+                                 policy=dict(supervisor_answers=[]))
+        with patch.dict(os.environ, dict(self.env, HC_TERMINAL_ID="t2"), clear=True), \
+                patch.object(sup.hc, "BASE", self.state.parent), patch.object(sup.hc, "inside", return_value=True), \
+                patch.object(portfolio, "STATE", self.state), patch.object(terms, "STATE", self.state), \
+                patch.object(sup.directives, "FILES", files), patch.object(sup.directives, "WEB", self.state / "web"), \
+                patch.object(sup, "prepare_manager", return_value=(config, None)), patch.object(sup, "version"), \
                 patch.object(sup.directives, "time", wraps=time) as clock:
             clock.sleep.side_effect = delay
-            manager = self.term("t2")
-            space = sup.hc.Space(item["root"], sup.hc.space_id(manager["labels"]), None, sup.hc.ref(manager))
+            space = sup.hc.Space.current(with_title=False)
             try:
-                result = sup.directives.apply_prompt(item, q, space)
+                result = sup.manager_loop(sup.arguments(["apply", qid], True), space)
             except sup.hc.Failure as error:
                 self.assertEqual(error.rc, rc, error.data)
                 return error.data
             self.assertEqual(rc, 0)
             return result
+
+    def test_prompt_quote(self):
+        key = self.accepted()
+        q = self.screen_question(key, self.claude)
+        number = str(q["number"])
+        for quote in ("b", "これはあかん", "許可しない", "a なら考える", number + "a はだめ", "99a"):
+            put(self.file, dict(choice="a", quote=quote))
+            self.assertEqual(self.answer(q["id"], "user", rc=1)["cause"], "quote_mismatch")
+        put(self.file, dict(choice="a", quote="Q" + number + "番はＡ、99b"))
+        self.answer(q["id"], "user")
+        self.mgr("receive", q["id"])
+        self.assertEqual(self.apply_screen(q["id"])["result"], "pressed")
+
+    def test_prompt_boundary(self):
+        key = self.accepted()
+        for line in ("─ detail", "────", "─"):
+            screen = self.claude.replace("echo ok", "echo ok … 56 more lines\n" + line + "\n tail")
+            q = self.screen_question(key, screen)
+            self.assertIn("echo ok", q["prompt"]["text"])
+            self.assertNotIn("allow", q["prompt"]["actions"].values())
+
+    def test_prompt_concurrent(self):
+        key = self.accepted()
+        qid = self.screen_question(key, self.claude)["id"]
+        put(self.file, dict(choice="a", quote="a"))
+        self.answer(qid, "user")
+        self.mgr("receive", qid)
+        before = read(self.record)
+        def replace_manager():
+            put(self.record, dict(manager_ref="t3@3"))
+
+        self.assertEqual(self.apply_screen(qid, 1, replace_manager)["result"], "not_manager")
+        put(self.record, before)
+        self.assertEqual(self.apply_screen(qid, 1, lambda: self.correct(key))["cause"], "corrections_waiting")
+        self.mgr("receive", self.mgr("show", key)["corrections"][0]["id"])
+        def withdraw():
+            self.mgr("withdraw", qid, "--answered", "--reason", "変更")
+
+        self.assertEqual(self.apply_screen(qid, 1, withdraw)["cause"], "closed")
+        self.assertFalse(self.calls("hc", "keys"))
 
     def test_prompt_keys(self):
         key = self.accepted()
@@ -2822,7 +2870,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
             detail = self.invoke("inbox", str(q["number"]))
             self.assertIn("確認画面の文\n" + screen.removeprefix("busy\n"), detail)
             self.assertIn(q["options"]["a"], detail)
-            put(self.file, dict(choice=choice, quote="原文"))
+            put(self.file, dict(choice=choice, quote=choice))
             if choice == "other":
                 self.answer(qid, "user", rc=1)
                 put(self.file, dict(choice=choice, quote="別の方法で", text="変更"))
@@ -2876,19 +2924,19 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
 
     def test_prompt_interrupted(self):
         key = self.accepted()
-        execute = sup.hc.execute
-        for failure in (KeyboardInterrupt, sup.hc.Failure("timeout")):
+        launch = subprocess.Popen
+        for failure in (KeyboardInterrupt, OSError):
             qid = self.screen_question(key, self.claude)["id"]
             put(self.file, dict(choice="a", quote="許可"))
             self.answer(qid, "user")
             self.mgr("receive", qid)
 
-            def interrupt(*args, **kwargs):
-                if args[:2] == ("hc", "keys"):
+            def interrupt(args, **kwargs):
+                if list(args[:2]) == ["hc", "keys"]:
                     raise failure
-                return execute(*args, **kwargs)
+                return launch(args, **kwargs)
 
-            with patch.object(sup.hc, "execute", side_effect=interrupt):
+            with patch.object(subprocess, "Popen", side_effect=interrupt):
                 if failure is KeyboardInterrupt:
                     with self.assertRaises(KeyboardInterrupt):
                         self.apply_screen(qid)
