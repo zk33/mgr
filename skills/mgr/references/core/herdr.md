@@ -111,19 +111,15 @@ managerが各ペルソナへメッセージ送信する際、送信先入力欄�
 
 ## 終了と入替え
 
-タスクが切り替わったとき、または前回の作業完了から60分経過したときは、元のタスクで回収済みのペルソナを下の対象確認と終了手順に従って閉じ、次の依頼には新しいペルソナを使う。入替えでは完了 OK は待たない。
+[担当の終了確認](manager.md#担当の終了確認)に従う。タスク切替時と作業完了から60分後の入替えでも同じ確認を行い、次の依頼には新しいペルソナを使う。
 
-### 完了時のcleanup
-
-`auto` は [報告と終了](autonomy.md#報告と終了) に従う。介入では PR があればマージとローカル main 同期を済ませ、ユーザーの完了 OK 後に閉じる。
-
-対象は、managerが当該タスクで起動し、`mgr-push`と成果物を回収済みで、`done`または`idle`であるLLM agent paneだけである。manager pane、ユーザー作成pane、非agent pane、他タスクのagent paneは対象外とする。ただし、転生時は引き継ぎを受けた後継managerが[4条件](manager-reincarnation.md#旧-manager-の終了)をすべて満たした前世代manager paneに対してのみcloseできる。この例外は対象とタイミングの双方の例外であり、通常cleanupの前提を広げない。
+対象は当該タスクの担当の LLM agent pane に限る。manager pane、ユーザー作成pane、非agent pane、他タスクのagent paneは対象外とする。ただし、転生時は引き継ぎを受けた後継managerが[4条件](manager-reincarnation.md#旧-manager-の終了)をすべて満たした前世代manager paneに対してのみcloseできる。この例外は対象とタイミングの双方の例外であり、通常cleanupの前提を広げない。
 
 `blocked`、`working`、`delivery-unknown`はcloseしない。agent単体を停止するコマンドは使わない。
 
 task記録に残した当該タスクの固定 instance 名とpane IDを特定し、task chatで確認した実値を変数へ代入して次の順に実施する。以下の代入値はBash構文の例であり、実行時は当該タスクの記録済み値を使う。
 
-`agy` は`herdr agent get` の後、`herdr pane close` の直前に `herdr agent read "$instance" --source visible` を実行し、[送信時と同じ基準](#各ペルソナへのメッセージ送信)で画面でも停止を確認できた場合だけ閉じる。
+全担当で `herdr agent get` の後、`herdr pane close` の直前に `herdr agent read "$instance" --source visible` を実行し、[送信時と同じ基準](#各ペルソナへのメッセージ送信)で画面でも停止を確認できた場合だけ閉じる。
 
 ```bash
 instance="<task chatに記録した固定instance名>"
@@ -133,7 +129,7 @@ herdr pane close "$pane_id"
 herdr pane list
 ```
 
-`herdr agent get`で固定対象が当該タスクのLLM agentであり、stateが`done`または`idle`であることを確認する。確認済みのpane IDに対して`herdr pane close "$pane_id"`を一度だけ実行し、そのpaneで起動したLLMを終了してpaneを閉じる。最後の`herdr pane list`で対象pane IDの消失を確認し、対象、state、close結果、消失確認をtask chatへ記録する。
+`herdr agent get`で固定対象が当該タスクのLLM agentであり、state が `done` / `idle`（不要理由を記録したエラー停止なら `error` も可）であることを確認する。確認済みのpane IDに対して`herdr pane close "$pane_id"`を一度だけ実行し、そのpaneで起動したLLMを終了してpaneを閉じる。最後の`herdr pane list`で対象pane IDの消失を確認し、対象、state、close結果、消失確認をtask chatへ記録する。
 
 ## モデル起動
 

@@ -58,6 +58,8 @@
 - 旧 herdr は [pane での委譲](../skills/mgr/references/core/herdr.md)と[同じ session での転生](../skills/mgr/references/core/manager-reincarnation.md)。
 - hc は [タブでの委譲](../skills/mgr/references/core/hc.md)と[同じ space での転生](../skills/mgr/references/core/hc-reincarnation.md)。
 
+担当への依頼が完了したとき、取りやめたとき、転生前には、manager が[担当の終了確認](../skills/mgr/references/core/manager.md#担当の終了確認)を行う。回収済みか結果が不要な担当を閉じ、判断できない端末は残して理由を知らせる。
+
 自動復旧なし。manager は停止や報告欠落を検知したら画面を確認し、判別できた原因を報告する。
 
 標準は仕様策定（必要に応じてデザイン）→実装→独立した reviewer のレビュー→独立した qa の検証→PR→マージである。手順の選択、合否と差し戻し、PR の記載事項は [workflows.md](../skills/mgr/references/core/workflows.md) を参照する。実装担当が自身のレビュー・QA を兼任しない。

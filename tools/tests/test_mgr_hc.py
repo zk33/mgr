@@ -743,7 +743,9 @@ class Commands(unittest.TestCase):
         notice.chmod(0o755)
         for state, result in (("done", "stopped"), ("blocked", "blocked"), ("finished", "exited")):
             self.edit(status=dict(state=state), state="finished" if state == "finished" else "live")
-            data = self.invoke("wait", ref, "--wake", rc=int(state != "done"))
+            data = self.invoke("wait", ref, "--wake", "--after", "0", rc=int(state != "done"))
+            if state == "done":
+                self.assertIn(data["cleanup_hint"], self.calls("codex")[-1][-1])
             self.assertEqual(data["result"], result)
             self.assertIn("mgr-hc read " + ref, self.calls("codex")[-1][-1])
         self.put(queue_error=True)
@@ -913,6 +915,24 @@ class Commands(unittest.TestCase):
         self.assertEqual(self.invoke("close",ref),
                          dict(result="closed",finished=True,pane_gone=None,removed=True))
         self.assertEqual([c[1] for c in self.calls("hc")[-4:]], ["kill","get","rm","get"])
+
+    def test_discard_error(self):
+        self.boot()
+        ref = self.spawn()["ref"]
+        args = ("close", ref, "--discard-error", "調査を取りやめた")
+        for state in ("working", "blocked", "idle", "done"):
+            self.edit(status=dict(state=state))
+            self.assertEqual(self.invoke(*args, rc=1)["cause"], "status")
+        self.edit(status=dict(state="error"))
+        self.assertIn("cleanup_hint", self.invoke("wait", ref, "--after", "0", rc=1))
+        labels = self.term()["labels"]
+        self.edit(labels={**labels, "mgr.kind": "manager"})
+        self.assertEqual(self.invoke(*args, rc=1)["cause"], "identity")
+        self.edit(labels={**labels, "mgr.name": "user"})
+        self.assertEqual(self.invoke(*args, rc=1)["cause"], "user_tab")
+        self.assertFalse(self.calls("hc", "kill"))
+        self.edit(labels=labels)
+        self.assertEqual(self.invoke(*args)["result"], "closed")
 
     def test_10_close(self):
         self.boot()
