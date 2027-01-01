@@ -11,6 +11,7 @@ import uuid
 import mgr_hc as hc
 import mgr_llm as llm
 import mgr_wake as wakeup
+import mgr_web as web
 import mgr_directives as directives
 import mgr_terminals as terminals
 from mgr_portfolio import (APPROVALS, CONFIG, DIRECTIVE_ID, MAIN, STATE, Portfolio, age, home_check,
@@ -86,7 +87,11 @@ def arguments(argv, manager):
         approval.add_argument("--quote", required=True)
         approval.add_argument("--next", action="store_true")
         approval.add_argument("--file", type=Path)
-        for name in ("read", "start", "show", "escalate"):
+        commands.add_parser("web").add_argument("action", choices=("start", "stop", "serve"))
+        escalate = commands.add_parser("escalate")
+        escalate.add_argument("id")
+        escalate.add_argument("--file", type=Path)
+        for name in ("read", "start", "show"):
             commands.add_parser(name).add_argument("id")
         wake = commands.add_parser("wake")
         wake.add_argument("id")
@@ -136,6 +141,7 @@ def task_counts(root):
 def observe_all(watch, *, waiter=None, collect=False, after_work=False):
     if watch:
         terminals.authorize()
+        web.ensure_running()
     while True:
         before = version(CONFIG), version(APPROVALS), version(terminals.CURRENT)
         portfolio = directives.include_closing(Portfolio())
@@ -343,9 +349,7 @@ def changes(summary, *, consume=True):
 
 def show_inbox(inbox, number):
     groups = {"判断": [], "作業": []}
-    waiting = [(q["number"], d["project"], q) for d in inbox.items if d["state"] in directives.OPEN
-               for q in directives.pending(d) if q["answerer"] == "user"]
-    for n, project, q in sorted(waiting):
+    for n, project, q in inbox.user_questions():
         title = q.get("title") or " ".join(q["body"].splitlines())[:40]
         heading = f"{n}　{project}　{title}"
         options = q.get("options", {})
@@ -377,6 +381,8 @@ def command(args):
     op = args.op
     if op == "handoff" and args.action == "close":
         return terminals.close_handoff()
+    if op == "web":
+        return web.command(args.action)
     if op == "inbox":
         with state_lock():
             return show_inbox(directives.Inbox(directives.include_closing(Portfolio())), args.number)
@@ -413,6 +419,8 @@ def command(args):
                 # Remote Codex wake shares its destination with local waits.
                 # Revalidate the read and pause state after releasing both locks.
                 time.sleep(.5)
+    if op == "adopt":
+        web.ensure_running()
     return result() if callable(result) else result
 
 
@@ -484,6 +492,10 @@ def locked_command(args):
         item, q = directives.question(inbox.items, args.id)
         if op == "escalate":
             require(not q.get("escalated") and not q.get("unattended"), "already_notified")
+            if args.file:
+                note = args.file.read_text(encoding="utf-8")
+                require(text(note))
+                q["web_note"] = note
             q.update(escalated=stamp(), answerer="user")
             directives.save(item)
             acknowledge(item, q)
