@@ -10,6 +10,7 @@ import mgr_hc as hc
 from mgr_portfolio import MAIN, STATE, SCENES, FIXED, age, git, load, parse, require, revision, stamp, text, write
 
 FILES = STATE / "directives"
+WEB = STATE / "web"
 ACTIVE = {"sent", "received", "accepted", "question"}
 OPEN = ACTIVE | {"pr"}
 FINISHED = {"done", "failed", "declined", "expired"}
@@ -559,7 +560,10 @@ class Inbox:
         self.portfolio = portfolio
         self.items = list(records())
         self.goals = {}
-        self.next_number = 1 + max((q.get("number", 0) for d in self.items for q in d["questions"]), default=0)
+        # Daily reports and questions share the numeric /i/ URLs.
+        last_web = max((int(p.stem) for p in WEB.glob("*.json") if p.stem.isdecimal()), default=0)
+        last_question = max((q.get("number", 0) for d in self.items for q in d["questions"]), default=0)
+        self.next_number = max(last_question, last_web) + 1
         legacy = []
         for d in self.items:
             if not read_only and d["state"] == "sent":

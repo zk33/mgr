@@ -1,3 +1,8 @@
+function draftText(entry, options = {}) {
+  const label = entry.choice === "other" ? "自分の言葉で答える" : entry.label || options[entry.choice];
+  return [label, entry.words, entry.talk].filter(Boolean).join("\n");
+}
+
 const screenState = document.getElementById("send");
 if (screenState) setup(screenState);
 else if (document.body.dataset.view === "item") {
@@ -6,7 +11,7 @@ else if (document.body.dataset.view === "item") {
     for (const key of Object.keys(localStorage)) {
       if (!key.startsWith("web:" + location.pathname + ":")) continue;
       const entry = JSON.parse(localStorage.getItem(key));
-      const content = [entry.choice, entry.words, entry.talk].filter(Boolean).join("\n");
+      const content = draftText(entry);
       if (content) {
         const p = document.createElement("p");
         p.className = "message";
@@ -32,7 +37,7 @@ function setup(section) {
   const receipt = key => state.receipts.includes(key);
 
   function showDraft(entry) {
-    const content = [entry.choice, entry.words, entry.talk].filter(Boolean).join("\n");
+    const content = draftText(entry, entry.revision === state.revision ? state.options : {});
     if (content) byId("draft").textContent += "未送信\n" + content + "\n";
   }
 
@@ -45,7 +50,7 @@ function setup(section) {
   // parts locally until the directive itself records that submission.
   function remember(data, entries) {
     const parts = [];
-    if (data.choice) parts.push({ kind: "answer", words: data.text, choice: data.choice });
+    if (data.choice) parts.push({ kind: "answer", words: data.text, choice: data.choice, label: state.label });
     const comment = data.choice ? data.comment : data.text;
     if (comment) parts.push({ kind: "comment", talk: comment, token: data.comment_id });
     for (const part of parts) {
@@ -89,7 +94,7 @@ function setup(section) {
     }
   } catch {
     warn(storageError);
-    return;
+    if (!state.pending) return;
   }
 
   if (drafts.answer?.revision === state.revision) {
@@ -103,6 +108,7 @@ function setup(section) {
     const previous = drafts[kind];
     const fields = kind === "answer" ? { choice: selected(), words: words.value } : { talk: talk.value };
     const entry = { ...fields, kind, revision: state.revision, at: Date.now(), sent, via, attached };
+    if (entry.choice) entry.label = state.options?.[entry.choice];
     if (kind === "comment") {
       entry.token = previous?.talk === talk.value && previous.token ? previous.token : id();
     }
@@ -124,6 +130,7 @@ function setup(section) {
 
   function update() {
     if (words) words.placeholder = selected() === "other" ? "自分の言葉で答える" : "回答に添える文";
+    if (byId("check")) byId("check").textContent = talk.value.trim() ? "コメントも送って確認済にする" : "確認済";
     if (answer && choices.length) {
       answer.disabled = !selected();
       answer.textContent = !state.fixed && talk.value.trim() ? "コメントも添えて答えを送る" : "この答えを送る";
@@ -167,7 +174,15 @@ function setup(section) {
       payload.text = words ? words.value : talk.value;
       if (words && !state.fixed && talk.value.trim()) payload.comment = talk.value;
     }
-    if (action !== "undo") {
+    if (action === "check" || action === "reopen") {
+      payload.id = id();
+      payload.base = state.checkId;
+      if (action === "check" && talk.value.trim()) {
+        if (!save("comment")) return;
+        payload.comment = talk.value;
+        payload.comment_id = drafts.comment.token;
+      }
+    } else if (action !== "undo") {
       const parts = [];
       if (action === "answer" && words) parts.push("answer");
       if (action === "comment" || !words || payload.comment) parts.push("comment");
@@ -196,8 +211,11 @@ function setup(section) {
       else warn("送れませんでした。");
     }
   }
-  for (const action of ["answer", "comment", "undo"]) {
-    byId(action)?.addEventListener("click", () => send(action));
+  for (const action of ["answer", "comment", "undo", "check", "reopen"]) {
+    const button = byId(action);
+    if (!button) continue;
+    button.addEventListener("click", () => send(action));
+    if (action !== "answer") button.disabled = false;
   }
   if (state.unread) post({ action: "seen", count: state.unread }).catch(() => {});
   if (state.pending) {

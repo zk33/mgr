@@ -18,7 +18,8 @@ function open(storage, state, lost = false) {
   field("send").dataset = { state: JSON.stringify({ revision: "v1", receipts: [], restored: {}, ...state }) };
   for (const name of ["talk", "error", "draft", "comment"]) field(name);
   const choices = [];
-  if (state.pending) field("undo");
+  if (state.daily) field(state.checkId ? "reopen" : "check").disabled = true;
+  else if (state.pending) field("undo").disabled = true;
   else if (!state.delivered) {
     field("answer");
     if (!state.work) {
@@ -90,6 +91,7 @@ async function otherPhone() {
   const first = await page.send("answer");
   const receipts = [first.id];
   page = open(storage, { pending: first, receipts });
+  assert.equal(page.undo.disabled, false);
   await page.send("undo");
   page = open(storage, { restored: first, receipts });
   assert.equal(page.words.value, first.text);
@@ -100,6 +102,7 @@ async function otherPhone() {
   const other = await second.send("answer");
   receipts.push(other.id);
   page = open(storage, { pending: other, receipts });
+  assert.match(page.draft.textContent, /自分の言葉で答える/);
   assert.match(page.draft.textContent, /自分の答え/);
   page = open(storage, { delivered: other.id, receipts });
   assert.match(page.draft.textContent, /自分の答え/);
@@ -156,7 +159,23 @@ async function work() {
   assert.equal(page.talk.value, "");
 }
 
+async function daily() {
+  const storage = phone();
+  let page = open(storage, { daily: true }, true);
+  page.type("talk", "次の依頼");
+  const check = await page.send("check");
+  assert.equal(check.comment, "次の依頼");
+  page = open(storage, { daily: true });
+  assert.equal(page.talk.value, check.comment);
+  page = open(storage, { daily: true, checkId: check.id, receipts: [check.id, check.comment_id] });
+  assert.equal(page.talk.value, "");
+  page.type("talk", "書きかけ");
+  assert.equal((await page.send("reopen")).base, check.id);
+  assert.equal(open(storage, { daily: true }).talk.value, "書きかけ");
+}
+
 (async () => {
+  await daily();
   for (const changed of [false, true]) {
     for (const reopen of [false, true]) await restore(changed, reopen);
   }

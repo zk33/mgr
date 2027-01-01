@@ -19,7 +19,8 @@ class TestWeb(unittest.TestCase):
                         web_note="補足", options={"a": "yes", "b": "no"})
         item = dict(state="question", project="example", questions=[question])
         portfolio = SimpleNamespace(closing=set(), policy={"supervisor_answers": []})
-        with patch.object(sup.directives, "records", return_value=[item]), \
+        with TemporaryDirectory() as tmp, patch.object(sup.directives, "WEB", Path(tmp)), \
+                patch.object(sup.directives, "records", return_value=[item]), \
                 patch.object(sup.directives, "save") as save:
             inbox = sup.directives.Inbox(portfolio, read_only=True)
             status, html = web.render(inbox.user_questions(), "1", True)
@@ -94,6 +95,8 @@ class TestMessages(unittest.TestCase):
         messages.submit(1, self.data)
         messages.submit(1, self.data)
         messages.schedule.assert_called_once_with(1, "first")
+        q = dict(self.q, thread=messages.load(messages.path(1)), revision=self.data["revision"], done=False)
+        self.assertIn('id="undo" disabled', web.detail(q))
         messages.resume()
         self.assertEqual(messages.schedule.call_count, 2)
         messages.submit(1, dict(action="undo", id="first"))
@@ -103,6 +106,9 @@ class TestMessages(unittest.TestCase):
         messages.deliver(1, "second")
         answer = self.q["answer"]
         self.assertEqual((answer["via"], answer["by"], answer["quote"]), ("web", "user", "はい"))
+        with patch.object(web.terminals, "live", return_value={"name": "担当者"}):
+            q = dict(self.q, receiver="ref", done=True, revision=self.data["revision"])
+            self.assertIn("担当のタブ　担当者", web.detail(q))
         with self.assertRaises(sup.hc.Failure):
             messages.submit(1, dict(action="undo", id="second"))
 
@@ -127,6 +133,8 @@ class TestMessages(unittest.TestCase):
             messages.deliver(1, "first")
         self.assertIsNone(self.q["answer"])
         self.assertEqual(self.q["reason"], "sha_changed")
+        q = dict(self.q, thread=messages.load(messages.path(1)), revision=self.data["revision"], done=True)
+        self.assertIn("PR の版が変わりました", web.detail(q))
 
     def test_comment(self):
         comment = dict(action="comment", text="許可", id="comment", revision=self.data["revision"])
@@ -251,3 +259,79 @@ class TestMessages(unittest.TestCase):
                 self.assertEqual(messages.path(1).exists(), code == 200)
         self.assertEqual(messages.load(messages.path(1))["pending"], self.data)
         self.assertFalse(web.allowed(server, "100.64.0.2", [host], [origin]))
+
+
+class TestDaily(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for module, name, value in (
+            (messages, "FILES", root / "web"), (sup.directives, "WEB", root / "web"),
+            (sup.directives, "DECISIONS", root / "decisions.json"), (sup.directives, "records", lambda: [])
+        ):
+            change = patch.object(module, name, value)
+            change.start()
+            self.addCleanup(change.stop)
+        self.inbox = sup.directives.Inbox(None)
+        self.body = "## 決めたこと\n方針\n## 終わったこと\n作業\n## 次にやること\n次の作業"
+        self.note = dict(project="example", what="判断", why="理由", impact="影響", revert="戻し方")
+
+    def test_publish(self):
+        self.assertFalse(messages.publish(self.inbox, 24, self.body)["pending"])
+        self.assertFalse(list(messages.records()))
+        sup.directives.report([], 24, note=self.note)
+        with self.assertRaises(sup.hc.Failure):
+            messages.publish(self.inbox, 24, self.body)
+        sup.directives.show_report([], 24)
+        sup.directives.report([], 24, note=self.note)
+        for body in (" ", "あ"*1001):
+            with self.assertRaises(sup.hc.Failure):
+                messages.publish(self.inbox, 24, body)
+        with patch.object(messages, "write", side_effect=OSError), self.assertRaises(OSError):
+            messages.publish(self.inbox, 24, self.body)
+        self.assertEqual(sup.directives.report([], 24)["pending"], 2)
+        with patch.object(sup.directives, "write", side_effect=OSError), self.assertRaises(OSError):
+            messages.publish(self.inbox, 24, self.body)
+        inbox = sup.directives.Inbox(None)
+        self.assertEqual(inbox.next_number, 2)
+        result = messages.publish(inbox, 24, self.body)
+        self.assertEqual((result["number"], result["pending"]), (1, 1))
+        self.assertEqual(len(list(messages.records())), 1)
+        self.assertEqual(result["decisions"][0]["id"], "note/1")
+
+    def test_check_and_reply(self):
+        sup.directives.report([], 24, note=self.note)
+        sup.directives.show_report([], 24)
+        messages.publish(self.inbox, 24, self.body)
+        def page():
+            rows = web.listing(self.inbox, "1")
+            return web.render(rows, "1", False)[1]
+        self.assertIn("日報を読む", page())
+        self.assertIn('id="check"', page())
+        self.assertNotIn('id="answer"', page())
+        rev = messages.revision({}, messages.load(messages.path(1))["daily"])
+        with self.assertRaises(sup.hc.Failure):
+            messages.submit(1, dict(action="answer", id="bad", revision=rev, choice="a", text=""))
+        data = dict(action="check", id="check", revision=rev, comment="質問", comment_id="note")
+        messages.submit(1, data)
+        messages.submit(1, data)
+        self.assertIn("一覧に戻す", page())
+        self.assertEqual([e["checked"] for e in messages.alerts(consume=True)], [True])
+        self.assertFalse(list(messages.alerts(consume=True)))
+        entry, = messages.command(SimpleNamespace(action=None, number=None, file=None))
+        self.assertEqual(entry["daily"]["body"], self.body)
+        self.assertEqual(len(entry["messages"]), 1)
+        reply = messages.FILES / "reply"
+        reply.write_text("返事の文")
+        messages.command(SimpleNamespace(action="reply", number=1, file=reply))
+        self.assertIn("返事の文", page())
+        messages.submit(1, dict(action="reopen", revision=rev, id="again", base="check"))
+        messages.submit(1, data)
+        self.assertIn('id="check"', page())
+        self.assertFalse(messages.waiting())
+        with self.assertRaises(sup.hc.Failure):
+            messages.submit(1, dict(data, id="stale"))
+        messages.submit(1, dict(action="comment", id="new", revision=rev, text="次の依頼"))
+        self.assertIn('id="check"', page())
+        self.assertEqual(messages.waiting(), [1])

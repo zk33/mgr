@@ -308,8 +308,19 @@ def deadline(value):
 
 def listing(inbox, number):
     active = {n for n, _, _ in inbox.user_questions()}
-    threads = {r["question"]: r for r in messages.records()}
+    threads = {}
     current, done = [], []
+    for r in messages.records():
+        if "daily" not in r:
+            threads[r["question"]] = r
+            continue
+        report = r["daily"]
+        checked = r.get("checked")
+        row = (r["number"], "", dict(report, thread=r, revision=messages.revision({}, report), done=bool(checked)))
+        if not checked or r.get("unread") or r.get("waiting"):
+            current.append(row)
+        else:
+            done.append((checked, row))
     for d in inbox.items:
         for q in d["questions"]:
             n = q.get("number")
@@ -332,30 +343,37 @@ def controls(q):
     pending = r.get("pending")
     restored = r.get("restored", {})
     state = dict(revision=q["revision"], pending=pending, restored=restored, unread=r.get("unread"),
-                 delivered=(q.get("answer") or {}).get("web_id"),
+                 delivered=(q.get("answer") or {}).get("web_id"), options=q.get("options", {}),
+                 checkId=r.get("check_id"), label=r.get("label"),
                  receipts=list(r.get("receipts", {})), fixed=q["scene"] in FIXED,
                  merge=q["scene"] == "merge_approval")
     html = f'<section id="send" data-state="{escape(json.dumps(state))}">'
-    if pending:
+    if q["scene"] == "daily":
+        if q["done"]:
+            html += '<p>確認済</p><button id="reopen" disabled>一覧に戻す</button>'
+        else:
+            html += '<button id="check" disabled>確認済</button>'
+    elif pending:
         choice = pending["choice"]
-        label = choice
+        label = "自分の言葉で答える" if choice == "other" else r.get("label")
         if pending["revision"] == q["revision"]:
-            label = q.get("options", {}).get(choice, "" if choice else "確認済")
+            label = q.get("options", {}).get(choice, label if choice else "確認済")
         value = "\n".join(filter(None, (label, pending["text"], pending.get("comment"))))
         html += f'<div class="message">{escape(value)}</div>'
-        html += '<p>送信保留中</p><button id="undo">取り消す</button>'
+        html += '<p>送信保留中</p><button id="undo" disabled>取り消す</button>'
     elif not q["done"]:
         if q.get("options"):
             html += '<label class="choice"><input type="radio" name="choice" value="other">自分の言葉で答える</label>'
             html += '<textarea id="words" placeholder="回答に添える文" aria-label="回答に添える文"></textarea>'
         html += '<button id="answer">' + ("この答えを送る" if q.get("options") else "確認済") + '</button>'
-    html += '<p id="error" role="alert"></p><p id="draft"></p><h2>質問・コメント</h2>'
+    heading = "感想・次にしてほしいこと" if q["scene"] == "daily" else "質問・コメント"
+    html += f'<p id="error" role="alert"></p><p id="draft"></p><h2>{heading}</h2>'
     for m in r.get("messages", []):
         who = "あなた" if m["by"] == "user" else "統括役"
         html += f'<p class="meta">{who}</p><div class="message">{escape(m["text"])}</div>'
     if r.get("waiting"):
         html += '<p class="meta">返事を待っています</p>'
-    return html + '<textarea id="talk" aria-label="質問・コメント"></textarea><button id="comment">送る</button></section>'
+    return html + f'<textarea id="talk" aria-label="{heading}"></textarea><button id="comment">送る</button></section>'
 
 
 def detail(q):
@@ -377,11 +395,19 @@ def detail(q):
             body += f'<div class="choice"><b>{escape(key)}</b><span>{escape(label)}</span></div>'
     if r.get("failure"):
         reason = "先に回答が届いたか、質問が閉じました" if r["failure"] == "closed" else "内容か対象が変わりました"
+        if q.get("reason") == "sha_changed":
+            reason = "PR の版が変わりました"
         body += f'<p class="warn">この回答は使っていません。{reason}。</p>'
-    if q.get("done"):
+    if q.get("done") and q["scene"] != "daily":
         answer = q.get("answer") or {}
         if answer.get("via") == "web":
-            body += f'<p>担当に渡りました。担当のタブ　{escape(q["receiver"])}</p>'
+            try:
+                terminal = terminals.live(q["receiver"], reused_is_absent=True, timeout=3)
+            except hc.ERRORS:
+                terminal = None
+            name = (terminal or {}).get("name")
+            tab = "担当のタブ　" + escape(name) if name else "担当のタブ名を確認できません。"
+            body += f'<p>担当に渡りました。{tab}</p>'
         body += f'<p class="message">{escape(answer.get("text", "終了しました"))}</p>'
     if writable:
         return f'<div class="point">{body}</div>' + controls(q)
@@ -399,7 +425,7 @@ def detail(q):
 
 
 def render(questions, number, stopped):
-    groups = {"答える": [], "作業する": [], "済んだもの": []}
+    groups = {"答える": [], "作業する": [], "日報を読む": [], "済んだもの": []}
     selected = ""
     for n, project, q in questions:
         title = escape(q.get("title") or " ".join(q["body"].splitlines())[:40])
@@ -418,6 +444,8 @@ def render(questions, number, stopped):
             current = ' aria-current="page"'
             selected = f"{meta}<h1>{title}</h1>" + detail(q)
         group = "答える" if q.get("options") else "作業する"
+        if q["scene"] == "daily":
+            group = "日報を読む"
         rows = groups["済んだもの" if q.get("done") and not thread.get("unread") else group]
         rows.append(f'<li><a href="/i/{n}"{current}>{meta}<strong>{title}</strong></a></li>')
     nav = '<p class="warn">統括役が止まっています。</p>' if stopped else ""
