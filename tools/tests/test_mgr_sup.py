@@ -1871,12 +1871,13 @@ messages.deliver(number, "reply")
 
     def test_mixed_quote(self):
         for quote in ("3a、14は進める", "14は進める、3a", "３Ａ，Ｑ０１４番は進める",
-                      "3a 14 進める", "3a\n14:進める", "3a、12は戻す、14は進める。"):
+                      "3a 14 は進める", "3a\n14:進める", "3a、12は戻す、14は進める。"):
             with self.subTest(quote=quote):
                 sup.directives.check_quote(quote, 14, "a")
                 with self.assertRaises(sup.hc.Failure):
                     sup.directives.check_quote(quote, 14, "a", strict=True)
         for quote in ("3a", "14と15はb", "3a、もう1つは進める", "3a、14は進める、14もb",
+                      "3a、14 番は", "3a、14 番の", "3a、14 および、15はb", "3a 14 進める",
                       "3a、14は進める、14は戻す", "3a、14は進めるかどうか？"):
             with self.subTest(quote=quote), self.assertRaises(sup.hc.Failure):
                 sup.directives.check_quote(quote, 14, "a")

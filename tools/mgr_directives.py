@@ -261,7 +261,7 @@ def has_word_answer(reply, number):
     answers = []
     for part in parts:
         match = re.fullmatch(r"q?\s*([0-9]+)(?:[\s番のは]*[a-d]|"
-                             r"(?:\s*(?:番\s*)?[は:]\s*|\s+)([ぁ-んァ-ヶー一-龯々]{2,}))", part.strip())
+                             r"\s*(?:番\s*)?[は:]\s*([ぁ-んァ-ヶー一-龯々]{2,}))", part.strip())
         if not match:
             return False
         if match[1].lstrip("0") == str(number):
