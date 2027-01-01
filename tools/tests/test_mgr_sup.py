@@ -618,6 +618,10 @@ class TestSupervisorHandoff(Sandbox):
         for tail, reason in [(recap, None), (recap + "\ncontinued", None),
                              ("❯ new\n" + recap, "new_prompt"), (recap + "\n  ❯ new", "new_prompt"),
                              (recap + "\n❯ previous", "last_message"),
+                             ("! pwd\n  ⎿ output\n" + recap, "last_message"),
+                             (recap + "\n! pwd\n  ⎿ output", "last_message"),
+                             (recap + "\n  continued\n  ! true", "last_message"),
+                             (recap + "\n  ⎿ output", "last_message"),
                              (recap + "\n⏺ other", "last_message"), ("※ other", "last_message")]:
             with self.subTest(tail=tail):
                 screen = SCREEN.format("").replace("body", "⏺ done\n" + tail)
