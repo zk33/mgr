@@ -504,6 +504,37 @@ class TestPortfolio(Sandbox):
         self.assertEqual(self.project()["goal"], "ok")
 
 
+class TestHandoffDeadline(unittest.TestCase):
+    def test_last_read(self):
+        for operation in ("get", "read"):
+            for expired in (True, False):
+                with self.subTest(operation=operation, expired=expired):
+                    self.check_last_read(operation, expired)
+
+    def check_last_read(self, operation, expired):
+        old = terms.OldSupervisor("t2@2", "t1@1", 1)
+        terminal = dict(address="t1", created_ms=1, state="live", turn=1, status_ms=1,
+                        labels={"mgr.kind": "supervisor"}, status={"app": "claude-code", "state": "done"})
+        screen = SCREEN.format("").replace("body", "⏺ other")
+
+        def execute(cmd, action, *args, **kwargs):
+            if clock.return_value >= 1 and action == operation:
+                if expired:
+                    clock.return_value = terms.hc.DEADLINE
+                raise terms.hc.Failure()
+            output = json.dumps(terminal) if action == "get" else screen
+            return subprocess.CompletedProcess(args, 0, output.encode())
+
+        def sleep(seconds):
+            clock.return_value += seconds
+
+        with patch.object(terms, "CLOSE_WAIT", 3), patch.object(terms.hc, "DEADLINE", 0), \
+                patch.object(time, "monotonic", return_value=0) as clock, patch.object(time, "sleep", sleep), \
+                patch.object(terms.hc, "execute", execute), self.assertRaises(terms.hc.Failure) as error:
+            old.wait_close("expected", [])
+        self.assertEqual(error.exception.data, dict(result="timeout", cause="last_message" if expired else "read_failed"))
+
+
 class TestSupervisorHandoff(Sandbox):
     def launch_start(self, *, timeout=None, me="t1"):
         self.registry = self.state / "current.json"
@@ -543,6 +574,12 @@ class TestSupervisorHandoff(Sandbox):
         return result
 
     def test_close(self):
+        self.check_handoff_close("")
+
+    def test_close_with_suggestion(self):
+        self.check_handoff_close("check the status")
+
+    def check_handoff_close(self, suggestion):
         self.setup_home()
         self.put(screen=SCREEN.format("").replace("body", "❯ previous"))
         proc = self.start_offer()
@@ -553,8 +590,11 @@ class TestSupervisorHandoff(Sandbox):
         successor = self.term(self.new)
         self.edit("t1", turn=2)
         history = "❯ previous\n  Ran 2 shell commands\n"
-        screen = SCREEN.format("").replace("body", history + "⏺ " + message.replace("以後", "\n  以後") + "\n✻ 1s")
-        self.put(screen=screen, frame=paint(screen).replace("3;3H", "7;3H"))
+        screen = SCREEN.format(suggestion).replace("body", history + "⏺ " + message.replace("以後", "\n  以後") + "\n✻ 1s")
+        frame = paint(screen).replace("3;3H", "7;3H")
+        if suggestion:
+            frame = frame.replace(suggestion, "\033[90m" + suggestion + "\033[0m")
+        self.put(screen=screen, frame=frame)
         self.assertEqual(self.invoke("handoff", "close", me=self.new)["result"], "closed")
         self.assertEqual(self.invoke("handoff", "close", me=self.new)["result"], "gone")
         self.assertNotIn("t1", self.world()["terms"])
@@ -572,8 +612,11 @@ class TestSupervisorHandoff(Sandbox):
         old = self.term("t1")
         script = ("import sys, mgr_supervisor as s; s.terminals.CLOSE_WAIT = 2; "
                   "sys.exit(s.cli(['handoff', 'close']))")
+        causes = {"draft": "input_draft", "unknown": "input_unknown", "sent": "new_prompt",
+                  "message": "last_message", "shell": "identity", "notice": "unrecorded_input",
+                  "sent_notice": "unrecorded_input"}
         for case in ("offered", "rejected", "cancelled", "other", "draft", "unknown", "turn",
-                     "message", "prefix", "paragraph", "sent", "blocked", "shell", "identity"):
+                     "message", "prefix", "paragraph", "sent", "notice", "sent_notice", "blocked", "shell", "identity"):
             with self.subTest(case=case):
                 offer = registry["handoff"].copy()
                 if case in ("offered", "rejected", "cancelled"):
@@ -589,7 +632,11 @@ class TestSupervisorHandoff(Sandbox):
                 self.edit("t1", **t)
                 prefix = {"prefix": "⏺ extra\n  ", "paragraph": "⏺ extra\n\n  ",
                           "sent": "❯ previous\n  Ran 2 shell commands\n❯ new\n⏺ "}.get(case, "⏺ ")
+                if case == "sent_notice":
+                    prefix = "❯ new\n⏺ "
                 output = prefix + message + (" extra" if case == "message" else "")
+                if case in ("notice", "sent_notice"):
+                    output += "待っている間の入力は記録していません。\n  新しいタブに同じ内容を書いてください。"
                 screen = SCREEN.format("draft" if case == "draft" else "").replace("body", output)
                 row = 3 + output.count("\n")
                 frame = paint(screen).replace("3;3H", f"{row};3H")
@@ -598,7 +645,10 @@ class TestSupervisorHandoff(Sandbox):
                 result = subprocess.run([sys.executable, "-c", script], cwd=self.control, env=env,
                                         capture_output=True, text=True, timeout=10)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertEqual(json.loads(result.stdout)["location"], "hc の端末 t1")
+                data = json.loads(result.stdout)
+                self.assertEqual(data["location"], "hc の端末 t1")
+                if case in causes:
+                    self.assertEqual((result.returncode, data["result"], data["cause"]), (3, "timeout", causes[case]))
                 self.assertFalse(self.calls("hc", "kill"))
 
     def test_transfer(self):

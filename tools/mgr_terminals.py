@@ -381,12 +381,11 @@ def prompt_hashes(lines):
     return [digest(line.strip()) for line in lines if line.lstrip().startswith("❯")]
 
 
-def last_message(screen, message, old_prompts):
+def history_issue(screen, message, old_prompts):
     lines = history_lines(screen)
     prompts = prompt_hashes(lines)
     # Scrolling may hide earlier prompts, but should never add a new one.
-    if prompts and prompts != old_prompts[-len(prompts):]:
-        return False
+    new_prompt = prompts and prompts != old_prompts[-len(prompts):]
     while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("✻")):
         lines.pop()
     expected = "".join(message.split())
@@ -395,8 +394,13 @@ def last_message(screen, message, old_prompts):
         line = lines.pop()
         output = "".join(line.split()) + output
         if line.lstrip().startswith(("⏺", "●")):
-            return output[1:] == expected
-    return False
+            notice = "待っている間の入力は記録していません。新しいタブに同じ内容を書いてください。"
+            if output[1:] == expected + notice:
+                return "unrecorded_input"
+            if output[1:] == expected:
+                return "new_prompt" if new_prompt else None
+            break
+    return "new_prompt" if new_prompt else "last_message"
 
 
 class OldSupervisor(hc.Space):
@@ -411,37 +415,53 @@ class OldSupervisor(hc.Space):
             wake.cli(t) == "claude" and not hc.at_shell(t) and t["turn"] == self.turn
             and t["status_ms"] == self.stable)
 
+    def wait_reason(self, t, message, old_prompts):
+        status = hc.status(t)
+        require(status not in ("blocked", "error"), status)
+        require(type(t["turn"]) is int, "read_failed")
+        require(t["turn"] <= self.turn, "turn")
+        if status not in ("idle", "done"):
+            return "status"
+        if t["turn"] < self.turn:
+            return "turn_pending"
+        self.stable = t.get("status_ms")
+        if type(self.stable) is not int or not self.owns(t):
+            return "identity"
+        result = hc.execute("hc", "read", t["address"])
+        if result.returncode:
+            return "read_failed"
+        screen = result.stdout.decode()
+        issue = history_issue(screen, message, old_prompts)
+        if issue:
+            return issue
+        state = input_state(screen, t["address"])
+        return None if state in ("empty", "suggestion") else "input_" + state
+
     def wait_close(self, message, old_prompts):
         hc.DEADLINE = time.monotonic() + CLOSE_WAIT
+        reason = "read_failed"
         while hc.remaining():
+            previous = self.stable
             try:
                 t = live(self.old)
                 if not t:
                     return dict(result="gone")
-                status = hc.status(t)
-                require(status not in ("blocked", "error"), status)
-                require(type(t["turn"]) is int, "read_failed")
-                require(t["turn"] <= self.turn, "turn")
-                previous = self.stable
-                self.stable = t.get("status_ms")
-                ready = status in ("idle", "done") and type(self.stable) is int and self.owns(t)
-                if ready:
-                    result = hc.execute("hc", "read", t["address"])
-                    screen = result.stdout.decode()
-                    ready = (not result.returncode and last_message(screen, message, old_prompts)
-                             and input_state(screen, t["address"]) in ("empty", "suggestion"))
+                reason = self.wait_reason(t, message, old_prompts)
             except hc.Failure as e:
                 if e.data.get("cause") in ("blocked", "error", "turn", "identity"):
                     raise
-                ready = False
+                # A deadline-limited get/read may not finish the last observation.
+                if not hc.remaining():
+                    break
+                reason = "read_failed"
             except hc.ERRORS:
-                ready = False
-            if not ready:
+                reason = "read_failed"
+            if reason:
                 self.stable = None
             elif self.stable == previous and hc.remaining():
                 return self.close(t)
             time.sleep(min(1, hc.remaining()))
-        raise hc.Failure("timeout")
+        raise hc.Failure("timeout", cause=reason or "stability")
 
 
 def handoff(args, root=None):
