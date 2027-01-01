@@ -450,6 +450,9 @@ class OldSupervisor(hc.Space):
             except hc.Failure as e:
                 if e.data.get("cause") in ("blocked", "error", "turn", "identity"):
                     raise
+                # A deadline-limited get/read may not finish the last observation.
+                if not hc.remaining():
+                    break
                 reason = "read_failed"
             except hc.ERRORS:
                 reason = "read_failed"

@@ -504,6 +504,37 @@ class TestPortfolio(Sandbox):
         self.assertEqual(self.project()["goal"], "ok")
 
 
+class TestHandoffDeadline(unittest.TestCase):
+    def test_last_read(self):
+        for operation in ("get", "read"):
+            for expired in (True, False):
+                with self.subTest(operation=operation, expired=expired):
+                    self.check_last_read(operation, expired)
+
+    def check_last_read(self, operation, expired):
+        old = terms.OldSupervisor("t2@2", "t1@1", 1)
+        terminal = dict(address="t1", created_ms=1, state="live", turn=1, status_ms=1,
+                        labels={"mgr.kind": "supervisor"}, status={"app": "claude-code", "state": "done"})
+        screen = SCREEN.format("").replace("body", "⏺ other")
+
+        def execute(cmd, action, *args, **kwargs):
+            if clock.return_value >= 1 and action == operation:
+                if expired:
+                    clock.return_value = terms.hc.DEADLINE
+                raise terms.hc.Failure()
+            output = json.dumps(terminal) if action == "get" else screen
+            return subprocess.CompletedProcess(args, 0, output.encode())
+
+        def sleep(seconds):
+            clock.return_value += seconds
+
+        with patch.object(terms, "CLOSE_WAIT", 3), patch.object(terms.hc, "DEADLINE", 0), \
+                patch.object(time, "monotonic", return_value=0) as clock, patch.object(time, "sleep", sleep), \
+                patch.object(terms.hc, "execute", execute), self.assertRaises(terms.hc.Failure) as error:
+            old.wait_close("expected", [])
+        self.assertEqual(error.exception.data, dict(result="timeout", cause="last_message" if expired else "read_failed"))
+
+
 class TestSupervisorHandoff(Sandbox):
     def launch_start(self, *, timeout=None, me="t1"):
         self.registry = self.state / "current.json"
