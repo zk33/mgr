@@ -543,7 +543,7 @@ class Space:
         if status(t) not in allowed:
             raise Failure("rejected", 1, cause="status")
 
-    def close(self, t, discard_error):
+    def close(self, t, discard_error=None):
         self.check_close(t, discard_error)
         address = t["address"]
         try:

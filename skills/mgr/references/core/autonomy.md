@@ -115,7 +115,7 @@ pr では `PR中` とし、URL を `chat.md` と報告に入れ、確認とマ�
 #13 で止まる場合は次のとおり。
 
 - 送信前の画面を判別できないなど状態が不明、manager ラベル欠落、本人確認拒否、起動失敗、Codex の `-c` 廃止に伴う代替の選択。
-- 送信拒否、`delivery-unknown`、`lost`、停止後の `[mgr-push]` または成果物の欠落。hc の `not_sent` は[送信手順](hc.md#送信と回収)でユーザー報告となる場合（再試行後も続く `check_failed` または `starting`、規定外の原因）。herdr の stalled は規定の Enter 1回でも進まなければ直ちに止まる。
+- 送信拒否、`delivery-unknown`、`lost`、停止後の `[mgr-push]` または成果物の欠落（この欠落に限り、結果が不要な理由を `chat.md` に記録した担当は除く）。hc の `not_sent` は[送信手順](hc.md#送信と回収)でユーザー報告となる場合（再試行後も続く `check_failed` または `starting`、規定外の原因）。herdr の stalled は規定の Enter 1回でも進まなければ直ちに止まる。
 
 hc の close 実行前の拒否（`identity`、`pane_count`、`check_failed`）は C。close 実行後に閉じたと確かめられない場合（herdr の pane 消失未確認、hc の `unverified`）は B。不採用・格下げの指摘（各理由付き）、範囲外の失敗、制約衝突は B。レビュー・QA・CI の合格を示せなくなる場合や衝突を安全側に解釈できない場合は C。
 
