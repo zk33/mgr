@@ -739,7 +739,10 @@ class TestSupervisorHandoff(Sandbox):
     def test_close_with_suggestion(self):
         self.check_handoff_close("check the status")
 
-    def check_handoff_close(self, suggestion):
+    def test_close_with_recap(self):
+        self.check_handoff_close("", "\n\n※ recap: First line\n  second line\n  third line")
+
+    def check_handoff_close(self, suggestion, tail=""):
         self.setup_home()
         self.put(screen=SCREEN.format("").replace("body", "❯ previous"))
         proc = self.start_offer()
@@ -750,8 +753,10 @@ class TestSupervisorHandoff(Sandbox):
         successor = self.term(self.new)
         self.edit("t1", turn=2)
         history = "❯ previous\n  Ran 2 shell commands\n"
-        screen = SCREEN.format(suggestion).replace("body", history + "⏺ " + message.replace("以後", "\n  以後") + "\n✻ 1s")
-        frame = paint(screen).replace("3;3H", "7;3H")
+        output = history + "⏺ " + message.replace("以後", "\n  以後") + "\n✻ 1s" + tail
+        screen = SCREEN.format(suggestion).replace("body", output)
+        row = 3 + output.count("\n")
+        frame = paint(screen).replace("3;3H", f"{row};3H")
         if suggestion:
             frame = frame.replace(suggestion, "\033[90m" + suggestion + "\033[0m")
         self.put(screen=screen, frame=frame)
@@ -761,6 +766,20 @@ class TestSupervisorHandoff(Sandbox):
         self.assertEqual(self.term(self.new), successor)
         self.assertEqual(self.registry.read_bytes(), registry)
         self.assertEqual(len(self.calls("hc", "kill")), 1)
+
+    def test_recap_history(self):
+        recap = "  ※ recap: Summary"
+        for tail, reason in [(recap, None), (recap + "\ncontinued", None),
+                             ("❯ new\n" + recap, "new_prompt"), (recap + "\n  ❯ new", "new_prompt"),
+                             (recap + "\n❯ previous", "last_message"),
+                             ("! pwd\n  ⎿ output\n" + recap, "last_message"),
+                             (recap + "\n! pwd\n  ⎿ output", "last_message"),
+                             (recap + "\n  continued\n  ! true", "last_message"),
+                             (recap + "\n  ⎿ output", "last_message"),
+                             (recap + "\n⏺ other", "last_message"), ("※ other", "last_message")]:
+            with self.subTest(tail=tail):
+                screen = SCREEN.format("").replace("body", "⏺ done\n" + tail)
+                self.assertEqual(terms.history_issue(screen, "done", terms.prompt_hashes(["❯ previous"])), reason)
 
     def test_keep_old(self):
         self.setup_home()
@@ -774,17 +793,17 @@ class TestSupervisorHandoff(Sandbox):
                   "sys.exit(s.cli(['handoff', 'close']))")
         causes = {"draft": "input_draft", "unknown": "input_unknown", "sent": "new_prompt",
                   "message": "last_message", "shell": "identity", "notice": "unrecorded_input",
-                  "sent_notice": "unrecorded_input"}
+                  "sent_notice": "unrecorded_input", "working": "status"}
         for case in ("offered", "rejected", "cancelled", "other", "draft", "unknown", "turn",
-                     "message", "prefix", "paragraph", "sent", "notice", "sent_notice", "blocked", "shell", "identity"):
+                     "message", "prefix", "paragraph", "sent", "notice", "sent_notice", "blocked", "working", "shell", "identity"):
             with self.subTest(case=case):
                 offer = registry["handoff"].copy()
                 if case in ("offered", "rejected", "cancelled"):
                     offer["state"] = case
                 put(self.registry, dict(registry, handoff=offer))
                 t = dict(old, turn=3 if case == "turn" else 2)
-                if case == "blocked":
-                    t["status"] = dict(state="blocked", app="claude-code")
+                if case in ("blocked", "working"):
+                    t["status"] = dict(state=case, app="claude-code")
                 if case == "shell":
                     t["foreground"] = dict(pid=t["pid"], name="sh")
                 if case == "identity":
@@ -797,6 +816,8 @@ class TestSupervisorHandoff(Sandbox):
                 output = prefix + message + (" extra" if case == "message" else "")
                 if case in ("notice", "sent_notice"):
                     output += "待っている間の入力は記録していません。\n  新しいタブに同じ内容を書いてください。"
+                if case in ("draft", "working", "sent_notice"):
+                    output += "\n※ recap: Summary\n  continued"
                 screen = SCREEN.format("draft" if case == "draft" else "").replace("body", output)
                 row = 3 + output.count("\n")
                 frame = paint(screen).replace("3;3H", f"{row};3H")
