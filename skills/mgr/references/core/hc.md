@@ -1,10 +1,10 @@
 # hc と委譲
 
-既定の herdr-core を共有する。manager、後継、ペルソナは各1タブで、始めた space に並ぶ。manager を移すと、以後の起動先も移る。委譲直前に必要な分だけ起動する。
+既定の herdr-core を共有し、manager・後継・ペルソナは開始時の space に各1タブで並ぶ。manager を移すと以後の起動先も移る。委譲直前に必要な分だけ起動する。
 
 ## 開始時の登録
 
-hc で `/mgr` または `$mgr` を受けた manager は、起票や作業の前に `mgr-hc adopt` を1回実行する。**転生の後継は実行せず、[受領の手順](hc-reincarnation.md) に従う。** ペルソナも実行しない。成功したら返された `name` と `ref` を使う。普通のタブの表示名は変わらない。
+hc で `/mgr`・`$mgr` を受けた manager は起票・作業前に `mgr-hc adopt` を1回実行する。**転生の後継は実行せず[受領手順](hc-reincarnation.md)へ。** ペルソナも実行しない。成功時は返された `name` と `ref` を使う。普通のタブの表示名は変わらない。
 
 失敗したら作業を始めず、`cause` に応じて案内する。原因不明なら結果をそのまま報告する。
 
@@ -22,7 +22,7 @@ hc で `/mgr` または `$mgr` を受けた manager は、起票や作業の前�
 
 環境固有の書込み制限は、ファイルの権限上は書き込める場合も守り、委譲先にも伝える。
 
-端末の操作には `mgr-hc` だけを使う。space は隔離境界ではない。対象は自分が当該タスクで起動した端末、受領した一覧の端末、今回の転生元に限る。必ず記録した ref（`<address>@<created_ms>`）を渡す。名前は再利用される。名前や番号から ref を推測しない。
+端末操作は `mgr-hc` のみ。space は隔離境界ではない。対象は自分が当該タスクで起動した端末、受領一覧の端末、今回の転生元に限る。必ず記録した ref（`<address>@<created_ms>`）を渡し、再利用される名前や番号から推測しない。
 
 本人確認はツールが行う。本人確認の拒否（`cause: identity`）や `not_manager` なら操作を止めてユーザーへ報告する。`not_manager` の `hint` はユーザーへの案内に使い、自分の判断で `adopt` を再実行しない。引き継ぎの申し出中（`offered`）は旧 manager の `spawn`、`send`、`close` が拒否される。転生の決着と失敗時の処理は [hc-reincarnation.md](hc-reincarnation.md) に従う。
 
@@ -46,7 +46,7 @@ mgr が起動した端末の名前は hc、タブ表示、manager の発言、�
 | `reviewer` | `rv` | `technical-writer` | `doc` |
 
 - **番号**: `mgr-hc spawn` が全役割・タスク・プロジェクト共通で1〜99を循環採番する。稼働中の番号は飛ばし、起動失敗は欠番。番号ファイル紛失時を除き、閉じた番号も一巡まで使わない。
-- **作業名**: タスクフォルダ名の説明からユーザーに作業が伝わる語を選ぶ。頭文字だけの略語・乱数・TASK 番号は禁止。同じタスクでは統一し、並行タスクとは区別する。25文字を超えたら manager が語単位で25文字以内に縮める。
+- **作業名**: タスクフォルダ名の説明からユーザーに作業が伝わる語を選ぶ。頭文字だけの略語・乱数・TASK 番号は禁止。同一タスクで統一し、並行タスクと区別する。25文字超なら manager が語単位で25文字以内に縮める。
 - **文字**: 小文字英数とハイフン、全体で32文字以内。
 - **manager**: `mgr-<リポジトリ名>`、linked worktree では `mgr-<worktree名>`。英大文字を小文字にし、残る使えない文字は `-` に置き換える。別のリポジトリと重なる場合は space id の digest 先頭4文字を後ろに付け、後継もそれを保つ。後継は末尾に `-g2`、`-g3` と世代を付ける。長い場合は、digest と世代を残して前の部分を切り詰める。
 - **mgr-hc が作った space**: `<リポジトリ名>/<main|worktree名>`。`mgr-notify` のタイトルから `mgr: ` を除いた表記と同じにする。別の machine での表示名は最初の端末のフォルダ名になる。
@@ -63,7 +63,7 @@ mgr が起動した端末の名前は hc、タブ表示、manager の発言、�
 
 ## モデル起動
 
-設定の `concreteModel` と `effort` は指定値だけを agent argv に渡す。
+設定の `concreteModel`・`effort` は指定値だけを agent argv に渡し、未指定なら各引数を省く。
 
 | キー | claude-code | codex | agy |
 | --- | --- | --- | --- |
@@ -82,11 +82,11 @@ mgr-hc spawn ROLE WORK --cwd DIR -- claude --model MODEL --effort EFFORT
 mgr-hc spawn ROLE WORK --cwd DIR -- codex --no-daemon -c check_for_update_on_startup=false -m MODEL -c 'model_reasoning_effort="EFFORT"'
 ```
 
-ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名、DIR は担当の作業ディレクトリ。ラッパーを挟まない。起動前に [設定](../persona-llm-map.yaml) を読み、[manager.md](manager.md) に従い選ぶ。instance の指定を役割の設定より優先し、未指定のモデル・effort 引数は省く。選定理由と結果を記録し、返った `argv` を照合する。失敗や不一致なら送信も再起動もせず、判明した原因をユーザーに伝える。更新・信頼確認などの選択を代行しない。
+ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名、DIR は担当の作業ディレクトリ。ラッパーを挟まない。起動前に[設定](../persona-llm-map.yaml)を読み、[manager.md](manager.md) に従い、役割より instance の指定を優先して選ぶ。選定理由と結果を記録し、返った `argv` を照合する。失敗・不一致なら送信も再起動もせず、判明した原因をユーザーに伝える。更新・信頼確認などの選択を代行しない。
 
 ## 背景の待機
 
-待機する manager 自身の CLI で選ぶ。Claude は下表の待機をそのままバックグラウンドで実行し、戻ったら処理する。Codex は各コマンドの末尾に `--wake` を付けてバックグラウンドで実行し、必要な待機を揃えてターンを終える。待機からの `[mgr-wake]` では該当行の回収だけを行い、その結果で処理を続ける。
+manager 自身の CLI に応じて下表の待機をバックグラウンドで実行する。Claude はそのまま実行し、戻ったら処理する。Codex は各コマンドの末尾に `--wake` を付け、必要な待機を揃えてターンを終える。`[mgr-wake]` では該当行だけを回収し、その結果で処理を続ける。
 
 | 待機 | Codex の回収 |
 | --- | --- |
@@ -104,7 +104,7 @@ Codex の受付は該当行を1回回収する。失敗なら原因をユーザ�
 依頼と成果物の保存先を `chat.md` に記録し、長文はファイルで回収する。相手に起動結果の名前を instance 名として伝える。
 
 1. `mgr-hc wait <ref>` で停止（`idle` / `done`）を待つ。`working` の相手には送らない。貼付けから Enter までの間に承認画面が開くと、Enter が承認になるため（herdr-core #564）。
-2. `mgr-hc read <ref>` で画面を見て、選択画面、案内、書きかけの文が無いことを確かめる。`idle` でも出ていることがある。CLI の自動提案は無視してよい。判別できなければ送らず、ユーザーへ報告する。
+2. `idle` でも `mgr-hc read <ref>` で選択画面・案内・書きかけの文がないことを確認する。CLI の自動提案は無視してよい。判別できなければ送らずユーザーへ報告する。
 3. `mgr-hc send <ref> --file <依頼ファイル>` または `mgr-hc send <ref> "<本文>"` を1回実行し、ref、結果と `turn_before` を `chat.md` の依頼に添える。
    - `started`: `mgr-hc wait <ref> --after <turn_before>` を、1体につき1つ、[背景の待機](#背景の待機)に従って走らせる。
    - `rejected`、`not_manager`: 送らずに停止し、ユーザーへ報告する。
@@ -118,7 +118,7 @@ Codex の受付は該当行を1回回収する。失敗なら原因をユーザ�
 
 ## 終了と入替え
 
-[担当の終了確認](manager.md#担当の終了確認)に従う。送信後の `wait --after` で `stopped` / `error` が返ると `cleanup_hint` が確認を促す。タスク切替時と作業完了から60分後の入替えでも同じ確認を行う。manager の端末は[転生の手順](hc-reincarnation.md)でのみ扱う。
+[担当の終了確認](manager.md#担当の終了確認)はタスク切替時と作業完了から60分後の入替えでも行う。送信後の `wait --after` が `stopped` / `error` なら `cleanup_hint` が確認を促す。manager の端末は[転生の手順](hc-reincarnation.md)でのみ扱う。
 
 `mgr-hc read <ref>` で作業が停止し、返事や許可を待っていないことを確認する。`idle` / `done` は `mgr-hc close <ref>`、`error` の担当は `mgr-hc close <ref> --discard-error "<記録した不要理由>"` を使う。ツールは停止中の対象について端末の終了と、画面がある場合は pane の消失を確認してから端末記録を削除する。対象、結果、確認項目を `chat.md` に残し、`closed` だけを成功とする。
 
@@ -141,16 +141,15 @@ Codex の受付は該当行を1回回収する。失敗なら原因をユーザ�
 [登録してから尋ねる](manager.md#登録してから尋ねる)手順で使う。
 
 - `received` なら[起票と記録](manager.md#統括役からの依頼)を済ませ、`update <ID> --state accepted --task <タスク名>` の後に登録する。受けるかどうかが問題なら尋ねずに `update <ID> --state declined --note <理由>`。
-- `accepted` と `question` ではそのまま `ask` を使う。回答・取り下げ・自動終了で未回答の質問がすべてなくなるまで `question` のまま。最後の1件がなくなると `accepted` に戻る。
+- `accepted`・`question` ではそのまま `ask` を使う。未回答が残る間は `question`、回答・取り下げ・自動終了で全件解消すると `accepted` に戻る。
 - `pr` のマージ確認は登録済み。別の質問は `update <ID> --state accepted --task <タスク名>` で戻してから登録する。別の依頼が進行中で戻せない間は尋ねない。
 - ユーザーのマージ待ちは `update <ID> --state pr --title <題名> --pr <URL> --sha <head SHA> --decisions <JSON>` でマージ確認を置く。選択肢は自動で付く（`github_only` は作業）。`ask --scene merge_approval` と、旧形式の `question` にある同場面への回答は `use_pr` で拒否される。旧質問があれば `withdraw` で取り下げ、検査済みの版を上記の更新で登録する。本番 deploy が伴えば `--note` に明記する。`github_only: true` なら「マージして」と言われても回答登録やマージをせず、ユーザーに GitHub でのマージを案内する。manager が合格後そのままマージする場合は pr にしない。
 - pr・done・failed は `--decisions` 必須。B の判断を JSON 配列（各件に `what`、`why`、`impact`、`revert`）かそのファイルのパスで渡す。判断がなければ `--decisions '[]'` を明示する。`cause: invalid` で `missing` があれば、列挙された不足項目をすべて補って再実行する。
 - マージ確認以外は[場面の表](autonomy.md#自動での判断)に従い `ask <ID> --scene <キー> --title <題名> [--option <文言> ...] --file <本文>`。操作承認は1件に絞り版や SHA まで指定する（`must_stop` は `--target` 必須）。
 - `cli_prompt` は確認端末ごとに1件、`--terminal <ref>` 必須。画面の文と選択肢はツールが付ける。本文に操作、対象（画面にないスクリプトの中身等も）、理由、許可の影響と復元可否、断った場合の進め方を書く。画面に認証情報があれば `--no-screen` を付け、値は書かない。
 - 題名は40字以内。判断は選択肢を2〜4個、作業はなし。`cli_prompt` に `--option` は付けない。`--title` と `--option` は各1行で番号や記号を付けない。
-- 実際の場面、今の動き、各案でどう変わるか、勧める案と理由を書く。
+- 前のメッセージを参照させず、実際の場面、現状、各案の影響、推奨案と理由、全手順をその件に書く。
 - 作業には時刻・期限を付けず、待機の要否を手順内で確かめられるようにし、遅れの影響は事実だけを書く。
-- 「前のメッセージ」を参照させず、手順はその件に全部書く。
 - 内部 ID は伏せ、登録結果の `number` を示す。内容・対象の修正は取り下げて新規採番。判断の期限は `--due <時差付きの ISO 8601 日時>` で指定し、[作業に応じた受付](manager.md#統括役からの依頼)で待つ。
 - `2a` は番号2の a（行順・内部 ID 末尾は不可）。`14 a、12 b` は空白区切りも可。`14a`・全角・大文字も同じ。先頭の Q は無視。番号なし・言葉だけでも対象と選択が一意なら受け、曖昧なら聞き直す。「全部OK」は不可。`quote_mismatch` は原文を変えず聞き直す。
 - `cli_prompt`・`github_only` を除き、このタブの回答は1件ずつ `answer <番号> --file <JSON>` で記録・受領し、先着を上書きしない。各 `quote` に同じ返答全文を原文で入れる。`choice` は選択肢の記号、`text` は補足。該当なしは `choice` を `other`、選択肢なしは `choice` を省き、両方とも `text` 必須。
@@ -161,7 +160,7 @@ Codex の受付は該当行を1回回収する。失敗なら原因をユーザ�
 
 1. `show <依頼ID>` の `verified: true` を確認し、回答者、入口（`answer.via`。`web` は画面からの本人の回答）、質問、対象、版を照合する。質問に `closed` があれば実行しない。`pr_notice: unverified_close` なら[保留中の回答](#質問の見直し)として通知を待つ。
 2. 該当タスクの `chat.md` に回答者、回答の原文、対象、次の扱い（実行待ち、再確認など）を残す。
-3. 未受領（`received_at: null` または旧記録で未配送）なら現在の manager が `receive <質問ID>` で受け取りを記録し、`received_at` と `received_by` を確認する。再実行しても受け取りは重複せず、依頼の状態は変わらない。
+3. 未受領（`received_at: null` または旧記録で未配送）なら現在の manager が `receive <質問ID>` を実行し、`received_at` と `received_by` を確認する。再実行でも受領は重複せず、依頼の状態は変わらない。
 
 受け取りと実行は分ける。マージを許すのは該当するマージ確認の a だけ（選択肢のない旧確認は原文で判断）。マージ確認の b・c・`other` と作業の返答は何も許可しない。範囲外、曖昧、対象変更なら進めず聞き直す。`list` で依頼に `carry_over: true` があれば、前任が対象付きの回答（承認とは限らない）を受け取った後に manager の `update` が成功していない。別の質問の登録・回答・取り下げ・自動終了では実行待ちは終わらない。旧記録で `received_at` がなく `delivered: true` なら受け取り不明。どちらも履歴・タスク記録・実際の PR 等と照合し、未実行と確かめた操作だけを続ける。実行直前に再び `show` で質問に `closed` がないことと未受領の訂正がないことを確かめ、マージ直前には PR の URL、head SHA、状態も照合する。
 
@@ -177,7 +176,7 @@ Codex の受付は該当行を1回回収する。失敗なら原因をユーザ�
 
 ### 訂正の受け取り
 
-`correction` が届くか、`answers_waiting` に訂正 ID(末尾が `-C1` など)があれば、次の区切りで扱う。区切りは、担当の待機から戻ったときと、次の委譲、commit、push、質問の登録、PR、マージの前。
+`correction` が届くか `answers_waiting` に訂正 ID（末尾が `-C1` など）があれば次の区切り（担当の待機から戻ったとき、次の委譲・commit・push・質問登録・PR・マージの前）で扱う。
 
 1. `show <依頼ID>` の `verified: true` を確認し、`corrections` の原文、`text`、`question_id` を読む。
 2. `chat.md` に原文、影響する作業、次の扱いを残し、`receive <訂正ID>` で受け取る。
@@ -193,7 +192,7 @@ Codex の受付は該当行を1回回収する。失敗なら原因をユーザ�
 - `recheck` の `reason: answer_held` は、PR の close の再照会に連続で失敗し、`question_id` の回答を保留中という知らせ。保留が続けば転生後の後継にも1回届く。`receive` が `answer_held` で拒否された場合も同様に扱う。`keep` は使わず、`answers_waiting` にあっても保留中は受け取りも実行もせず、受付を維持して下記の PR の通知を待つ。統括役から再開を促されたら、止まっている受付を[今の作業に応じて再開する](manager.md#統括役からの依頼)。
 - それ以外で `question_id` のある `recheck` は、`wait` または `wait --collect`（いずれも `--answers` を含む）で受信してから `reasons` をすべて確認する。`--wake` だけでは未受信で、受信前の `keep` は `not_delivered` で拒否される。質問がまだ必要なら `keep <質問ID>`、不要なら `withdraw`。時間の経過や状態不明だけで閉じない。回答済み・終了済みの質問は通知が止まり、`keep` できない。
   - 3つの理由は独立し、前の通知に未対応でも新しい理由を知らせる。受信までに重なった理由は1件の通知の `reasons` にまとめ、`reason` には `due`、`age`、`unknown` の順で最初に該当するものを返す。
-  - `due` は同じ期限につき1回。別の理由で `keep` しても未通知の期限は残る。`age` は登録または直近の `keep` から24時間で1回。次の `keep` からまた24時間を数える。
+  - `due` は同じ期限につき1回。別の理由で `keep` しても未通知の期限は残る。`age` は登録または直近の `keep` から24時間で1回（`keep` ごとに起算し直す）。
   - `unknown` は判定不能が続く間に1回。未照会は復旧に数えない。`keep` の有無や時期にかかわらず、復旧を確認した後に再発すれば再び知らせる。
 - `cli_prompt` は全端末で確認画面が終わると自動で閉じる。`closed`（`reason: cli_prompt`）を受けたら、許可を推測せず、各端末の状態と画面を確かめてから進む。
   - ツールは端末の終了（明示的な `not_found` を含む）か登録時からの `turn` の増加で、その端末の画面が終わったと判定する。登録時の状態なし・`blocked`・`error` から `idle`・`working`・`done` のいずれかに変わり、同じ状態が2回続いた場合も同じ。ref のない旧記録は自動で閉じない。

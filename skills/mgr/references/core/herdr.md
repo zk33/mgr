@@ -8,14 +8,12 @@ managerは、Herdr を使って範囲が限定された割り当て作業を委�
 ## herdr使用ルール
 
 - ペルソナの `blocked`（承認待ち）に代理応答しない。Enter / esc を送らず、ユーザー判断が返るまで close も restart もしない。
-- agent pane の完了検知に `herdr pane wait-output` を使わない。依頼文のエコーで偽合格するためであり、非 agent 背景 pane は対象外である。
+- agent pane の完了検知に `herdr pane wait-output` を使わない（非 agent 背景 pane は対象外）。
 - 長文報告は pane 経由だけで回収しない。依頼時点でリポジトリ外ファイルへ書かせ、pane には結論だけ返させる。
 
 ## paneレイアウト
 
-managerはHerdrのpaneを分割して各ペルソナを配置する。
-manager pane一番左の1列を占有する。
-それ以外のペルソナはmanagerの右側に最大2列×4行＝8paneの作業領域を作って配置する。この2列×4行は容量上限であり、事前作成する格子ではない。managerは専用paneが必要な委譲の直前に、必要な1paneだけを増やす。pane IDを固定値として推測せず、必要のないpaneを事前作成しない。
+manager は Herdr の pane を分割し、左端1列を専有する。右側の担当用は最大2列×4行＝8pane。事前作成せず、専用paneが必要な委譲の直前に1paneだけ増やす。pane IDを固定値として推測しない。
 
 増設前と各split後に、実際のpane状態を確認する。
 
@@ -79,17 +77,14 @@ herdr agent prompt <instance> "<request>" --wait --until working --timeout 15000
 
 送信後は `--wait --until working` で作業開始を確認する。既に `working` なら追加指示は `--wait` なしで1回送り、`agent get/read` で状態と今回の指示に応じた動きを確認する。送信受付や依頼文の表示だけでは開始とみなさない。`agent_blocked`は対話入力が必要な状態での拒否なので、再送やEnterで回復せずmanagerへ報告する。
 
-**送信後は作業の終了を監視する【重要】**
-作業終了（停止）の監視は下記コマンドで行い、作業完了を素早くキャッチして次の作業を進める。
+**送信後は次のコマンドで停止を監視し、速やかに次の作業へ進む。**
 
 ```bash
 herdr agent wait <instance>
 ```
 
-`--until` や `--timeout` は取り逃しの原因になりやすいため基本的につけない。有界の待ちが必要な時だけ `--timeout <MS>` をつけ、完了まで繰り返す。
-監視はagent1体につき1つの待ちを個別に走らせる。1つのループで複数体をまとめて監視すると、最初の1体が停止した時点でループを抜けてしまい、以降の停止通知を取りこぼすため。
-
-監視コマンドは作業をブロックしないようバックグラウンドで投げる。`nohup ... &` 等で包まず直接バックグラウンドで走らせる。
+原則 `--until` や `--timeout` は付けない。有界の待ちが必要な時だけ `--timeout <MS>` を付け、完了まで繰り返す。
+agent ごとに待ちを1つずつ、`nohup ... &` 等で包まず直接バックグラウンドで走らせる。複数体を1ループで監視しない。
 
 llmによって完了状態が `idle` `done` と異なる場合があるが、通常はどちらも停止状態である。ペルソナが報告契約で出力する `[status:done]` は pane 出力の文字列であり`agent_status` の `done` とは別物。
 
@@ -117,7 +112,7 @@ managerが各ペルソナへメッセージ送信する際、送信先入力欄�
 
 `blocked`、`working`、`delivery-unknown`はcloseしない。agent単体を停止するコマンドは使わない。
 
-task記録に残した当該タスクの固定 instance 名とpane IDを特定し、task chatで確認した実値を変数へ代入して次の順に実施する。以下の代入値はBash構文の例であり、実行時は当該タスクの記録済み値を使う。
+以下の代入値は Bash の例。当該タスクの chat に記録した固定 instance 名と pane ID の実値を変数に入れ、次の順で実行する。
 
 全担当で `herdr agent get` の後、`herdr pane close` の直前に `herdr agent read "$instance" --source visible` を実行し、[送信時と同じ基準](#各ペルソナへのメッセージ送信)で画面でも停止を確認できた場合だけ閉じる。
 
