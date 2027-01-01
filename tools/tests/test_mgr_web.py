@@ -34,6 +34,16 @@ class TestWeb(unittest.TestCase):
         link = f'<a href="{url}">{url}</a>'
         self.assertEqual(web.inline(f"（{url}）{url}を開くと"), f"（{link}）{link}を開くと")
 
+    def test_url_punctuation(self):
+        url = "https://example.com/settings"
+        link = f'<a href="{url}">{url}</a>'
+        self.assertEqual(web.inline(f"設定画面({url})を開く"), f"設定画面({link})を開く")
+        for suffix in (".", ",", ").", ".,)"):
+            self.assertEqual(web.inline(url + suffix), link + suffix)
+        path = url + "/a(b)/c.d,e?q=(x)"
+        self.assertEqual(web.inline(f"({path})."), f'(<a href="{path}">{path}</a>).')
+        self.assertEqual(web.inline(f"[設定]({url}.,)"), f'<a href="{url}.,">設定</a>')
+
     def test_due(self):
         q = dict(scene="other", body="手順", due="2025-12-31T16:30:00+00:00")
         self.assertIn("2026年01月01日 01:30:00（日本時間）", web.detail(q))

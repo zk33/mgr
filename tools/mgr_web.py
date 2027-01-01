@@ -216,17 +216,32 @@ def ensure_running():
 INLINE = re.compile(r"`([^`]+)`|\[([^\]]+)\]\((https?://[^\s)]+)\)|(https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+)")
 
 
+def bare_url(value):
+    extra = value.count(")") - value.count("(")
+    end = len(value)
+    while end:
+        if value[end - 1] == ")" and extra > 0:
+            extra -= 1
+        elif value[end - 1] not in ".,":
+            break
+        end -= 1
+    return value[:end]
+
+
 def inline(line):
     parts = []
     pos = 0
     for m in INLINE.finditer(line):
         parts.append(escape(line[pos:m.start()]))
+        pos = m.end()
         if m[1]:
             parts.append(f"<code>{escape(m[1])}</code>")
         else:
-            url = escape(m[3] or m[4])
+            raw = m[3] or bare_url(m[4])
+            if m[4]:
+                pos = m.start() + len(raw)
+            url = escape(raw)
             parts.append(f'<a href="{url}">{escape(m[2]) if m[2] else url}</a>')
-        pos = m.end()
     return "".join(parts) + escape(line[pos:])
 
 
