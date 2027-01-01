@@ -321,12 +321,6 @@ class TestMessages(unittest.TestCase):
             handler.headers["Origin"] = "http://" + server.host
             web.Handler.do_POST(handler)
             handler.reply.assert_called_with(403)
-            server.owner = None
-            handler.client_address = ("127.0.0.1", 1)
-            web.Handler.do_POST(handler)
-            handler.reply.assert_called_with(403)
-        server.owner = 1
-        handler.client_address = ("100.64.0.2", 1)
         raw = json.dumps(self.data).encode()
         handler.headers["Content-Type"] = "application/json"
         handler.headers["Content-Length"] = str(len(raw))
@@ -337,3 +331,27 @@ class TestMessages(unittest.TestCase):
             handler.reply.assert_called_with(200, b"saved")
         self.assertIsNone(self.q["answer"])
         self.assertEqual(messages.load(messages.path(1))["pending"], self.data)
+
+    def test_local_post(self):
+        from email.message import Message
+        host = "localhost:59571"
+        origin = "http://" + host
+        server = SimpleNamespace(host=host, owner=None)
+        raw = json.dumps(self.data).encode()
+        for name, source, code in ((host, None, 403), (host, "http://other", 403),
+                                   (None, origin, 403), ("other", origin, 403), (host, origin, 200)):
+            with self.subTest(host=name, origin=source), patch.object(web, "state_lock", sup.nullcontext):
+                headers = Message()
+                if name:
+                    headers["Host"] = name
+                if source:
+                    headers["Origin"] = source
+                headers["Content-Type"] = "application/json"
+                headers["Content-Length"] = str(len(raw))
+                reply = Mock()
+                web.Handler.do_POST(SimpleNamespace(server=server, client_address=("127.0.0.1", 1),
+                                                    headers=headers, path="/i/1", rfile=BytesIO(raw), reply=reply))
+                self.assertEqual(reply.call_args.args[0], code)
+                self.assertEqual(messages.path(1).exists(), code == 200)
+        self.assertEqual(messages.load(messages.path(1))["pending"], self.data)
+        self.assertFalse(web.allowed(server, "100.64.0.2", [host], [origin]))
