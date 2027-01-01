@@ -26,6 +26,19 @@ class TestWeb(unittest.TestCase):
         self.assertIn("統括役のタブで答える", html)
         self.assertNotIn("<form", html)
 
+    def test_steps(self):
+        html = web.markup("2. 実行\n   ```sh\n   echo `date`\n     - x\n   ```\n3. 次へ")
+        self.assertIn('<pre><code>echo `date`\n  - x</code></pre><button', html)
+        self.assertIn('<li value="3">次へ</li>', html)
+        url = "https://example.com/done"
+        link = f'<a href="{url}">{url}</a>'
+        self.assertEqual(web.inline(f"（{url}）{url}を開くと"), f"（{link}）{link}を開くと")
+
+    def test_due(self):
+        q = dict(scene="other", body="手順", due="2025-12-31T16:30:00+00:00")
+        self.assertIn("2026年01月01日 01:30:00（日本時間）", web.detail(q))
+        self.assertEqual(q["due"], "2025-12-31T16:30:00+00:00")
+
     def test_phone(self):
         me = dict(TailscaleIPs=["100.64.0.1"], DNSName="host.example.", Tags=["tag:host"])
         status = dict(BackendState="Running", Self=me, Peer={"a": dict(UserID=1)},

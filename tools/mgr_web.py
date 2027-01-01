@@ -1,5 +1,6 @@
 """Read-only supervisor inbox. Only the two explicitly bound interfaces serve it."""
 from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 import fcntl
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +22,7 @@ TOOLS = Path(__file__).resolve().parent
 PUBLIC = TOOLS / "web"
 STOP = STATE / "web.stopped"
 READY = STATE / "web.json"
+RETRY = STATE / "web.retry"
 LOCK = STATE / "web.lock"
 PYTHON = "/usr/bin/python3"
 TAILNET = ip_network("100.64.0.0/10")
@@ -133,6 +135,17 @@ def acquire(fd):
         return False
 
 
+def listen_phone(stack, selector):
+    peer = phone()
+    if peer:
+        address, name, owner = peer
+        try:
+            return listen(stack, selector, address, name, int(os.getenv("MGR_WEB_PHONE_PORT", "47362")), owner)
+        except OSError:
+            pass
+    return None
+
+
 def serve():
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with LOCK.open("a") as lock, ExitStack() as stack, selectors.DefaultSelector() as selector:
@@ -141,20 +154,22 @@ def serve():
         initial = version()
         local = listen(stack, selector, "127.0.0.1", "localhost", int(os.getenv("MGR_WEB_PORT", "47361")))
         mobile = None
-        peer = phone()
-        if peer:
-            address, name, owner = peer
-            try:
-                mobile = listen(stack, selector, address, name, int(os.getenv("MGR_WEB_PHONE_PORT", "47362")), owner)
-            except OSError:
-                pass
-        write(READY, dict(local=local, phone=mobile))
+        retry_at = 0
         try:
             while not STOP.exists() and version() == initial:
+                requested = RETRY.exists()
+                if not mobile and (requested or time.monotonic() >= retry_at):
+                    mobile = listen_phone(stack, selector)
+                    if mobile or not retry_at:
+                        write(READY, dict(local=local, phone=mobile))
+                    retry_at = time.monotonic() + 20
+                if requested:
+                    RETRY.unlink(missing_ok=True)
                 for key, _ in selector.select(.5):
                     key.fileobj.handle_request()
         finally:
             READY.unlink(missing_ok=True)
+            RETRY.unlink(missing_ok=True)
 
 
 def command(action):
@@ -170,6 +185,12 @@ def command(action):
         elif STOP.exists():
             return
         if not acquire(lock):
+            if action == "start" and not load(READY, {}).get("phone"):
+                RETRY.touch()
+                for _ in range(80):
+                    if not RETRY.exists():
+                        break
+                    time.sleep(.05)
             return load(READY, {})
         READY.unlink(missing_ok=True)
         fcntl.flock(lock, fcntl.LOCK_UN)
@@ -192,7 +213,7 @@ def ensure_running():
         pass
 
 
-INLINE = re.compile(r"`([^`]+)`|\[([^\]]+)\]\((https?://[^\s)]+)\)|(https?://[^\s<>。、]+)")
+INLINE = re.compile(r"`([^`]+)`|\[([^\]]+)\]\((https?://[^\s)]+)\)|(https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+)")
 
 
 def inline(line):
@@ -225,12 +246,12 @@ def markup(body):
         if bullet:
             value = f' value="{bullet[1]}"' if bullet[1] else ""
             blocks.append(f"<li{value}>{inline(bullet[2])}</li>")
-        elif line.startswith("```"):
+        elif fence := re.match(r"^([ \t]*)```", line):
             code = []
             for row in lines:
                 if row.strip() == "```":
                     break
-                code.append(row)
+                code.append(row.removeprefix(fence[1]))
             content = escape("\n".join(code))
             blocks.append(f'<pre><code>{content}</code></pre><button type="button">コピー</button>')
         elif heading := re.match(r"^#{1,6}\s+(.+)", line):
@@ -242,13 +263,24 @@ def markup(body):
     return "".join(blocks)
 
 
+def deadline(value):
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if at.tzinfo:
+            return at.astimezone(timezone(timedelta(hours=9))).strftime("%Y年%m月%d日 %H:%M:%S（日本時間）")
+    except (ValueError, OverflowError):
+        pass
+    return value
+
+
 def detail(q):
     body = markup(q["body"])
     if q.get("web_note"):
         body = markup(q["web_note"]) + f"<details><summary>元の質問</summary>{body}</details>"
     for key, label in (("target", "対象"), ("due", "期限")):
         if q.get(key):
-            body += f'<p class="meta">{label}　{escape(q[key])}</p>'
+            value = deadline(q[key]) if key == "due" else q[key]
+            body += f'<p class="meta">{label}　{escape(value)}</p>'
     for key, label in q.get("options", {}).items():
         body += f'<div class="choice"><b>{escape(key)}</b><span>{escape(label)}</span></div>'
     where = "統括役のタブで答える"

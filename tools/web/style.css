@@ -28,7 +28,7 @@ a { color: var(--accent); text-underline-offset: 3px; }
 .rows a[aria-current] { background: var(--tint); }
 summary { cursor: pointer; }
 #item { padding: 8px 20px 96px; max-width: 720px; }
-.back { display: inline-flex; align-items: center; min-height: 48px; }
+.back { display: flex; width: fit-content; align-items: center; min-height: 48px; }
 .point { margin-top: 12px; }
 .point p + p { margin-top: 8px; }
 .block { margin-top: 32px; }

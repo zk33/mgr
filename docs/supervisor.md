@@ -99,7 +99,7 @@ manager に直接頼んだ作業の質問は登録されず、統括役は答え
 
 統括役と同じアカウントで `mgr-sup web start` を実行すると、Mac 用の `local` とスマホ用の `phone` の URL が出る。どちらも閲覧専用で、各件は `/i/<番号>` で開ける。回答は画面に示す場所で行う。
 
-- Mac は `http://localhost:47361/`。スマホは Tailscale 経由で Mac の Tailscale 名の 47362 番に接続する。起動時にタグなし端末の所有者が1人に決まるときだけ、その人の別の端末から読める。スマホ用の入口を開けなければ `phone` は `null` になる。
+- Mac は `http://localhost:47361/`。スマホは Tailscale 経由で Mac の Tailscale 名の 47362 番に接続する。スマホ用の入口を開く際にタグなし端末の所有者が1人に決まるときだけ、その人の別の端末から読める。開けなければ `phone` は `null` になり、20秒ごとに再試行する。`mgr-sup web start` でも再試行できる。
 - `adopt` と `watch` で自動起動する。`mgr-sup web stop` で止めると、次に `mgr-sup web start` を実行するまで停止が続く。
 
 ### 回答が届くまで
