@@ -14,6 +14,14 @@ messages = web.messages
 
 
 class TestWeb(unittest.TestCase):
+    def test_prompt_detail(self):
+        q = dict(scene="cli_prompt", body="理由", prompt=dict(text="<script>"), options={"a": "この1回だけ許可する"})
+        html = web.detail(q)
+        for value in ("確認画面の文", "&lt;script&gt;", "この1回だけ許可する", "統括役のタブで答える"):
+            self.assertIn(value, html)
+        self.assertNotIn("<input", html)
+        self.assertIn("やり方の変更", web.detail(dict(q, options={})))
+
     def test_read_only(self):
         question = dict(scene="other", at="1", answer=None, body="<script>\n1. one\n2. two",
                         web_note="補足", options={"a": "yes", "b": "no"})

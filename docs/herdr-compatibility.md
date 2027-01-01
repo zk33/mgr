@@ -49,6 +49,23 @@
 - `herdr-app` が無いか、rc=2 で自動起動の対象外なら画面なし。起動結果は name、ref、attach と CLI（tab_named なし）。sync・spawn・handoff start の tab_named は null。close は本人・状態確認後に `hc kill <address>` を1回だけ行い、10秒以内に finished を確認してから `hc rm` と not_found 確認を行う。pane_gone は null。未確認なら rc=3 で再実行しない。
 - `${XDG_STATE_HOME:-~/.local/state}/mgr/` に採番用の `persona-number` と主体記録 `manager/<space id>.json` を保存する。転生の受領と主体変更は同じ書込みで確定する。
 
+### 確認画面への答えが依存する契約
+
+hc 0.1.23 での実行許可の観測。どちらも `status.state` は `blocked`、`status.kind` は `permission`。信頼画面も同じ値になり得る。
+
+| 項目 | Claude Code 2.1.358 | codex-cli 0.180.0 |
+| --- | --- | --- |
+| 先頭 | 最後の行頭の `─` から | 最初の `Would you like to run the following command?` から |
+| 1回だけ許可（Enter 不要） | `❯ 1. Yes` に `1` | `› 1. Yes, proceed (y)` に `y` |
+| 恒久的な許可の候補 | 2、3 | 2 |
+| 最終行 | `tab to amend · esc to cancel` | `Press enter to confirm or esc to cancel` |
+| 省略 | `cannot be shown in full …`、`more lines` | `[… 168 lines] ⌃a view all` |
+| Esc | ターン全体を中断し `idle` | 同左。`turn` も増える |
+
+同じ命令が続いても次の確認で `turn` と `status_ms` が変わった。幅の変更では変わらず、選択移動でも変わらない場合があるため、画面の文も照合する。`hc keys` は条件を指定できず、通常約0.05秒、人の入力直後は約3秒待ち、呼び出し側を終了しても取り消せない。3.5秒おいて再照合しても、その直後の画面の入れ替わりは防げない。
+
+CLI・hc の更新時は隔離した環境で表の文言・キー・省略、同じ命令の連続確認、幅と選択の変更、本人が先に答えた場合、入力直後の待ちを再確認する。
+
 ### Codex の再開が依存する契約
 
 Codex は、背景の待機コマンドが終わっても次のターンを始めない。そのため `--wake` 付きの待機と、Codex の manager への `mgr-sup wake` は、`codex queue --thread <会話の ID> --message <定型文>` で再開させる。hc 0.1.23、codex-cli 0.180.0、Claude Code 2.1.358 で確認した。`codex queue` の内部の API は experimental で、更新で変わりうる。

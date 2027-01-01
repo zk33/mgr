@@ -32,6 +32,7 @@ def arguments(argv, manager):
     mode.add_argument("--collect", action="store_true")
     if manager:
         wait.add_argument("--answers", action="store_true")
+        commands.add_parser("apply").add_argument("id")
         commands.add_parser("receive").add_argument("id")
         for name in ("list", "stop"):
             commands.add_parser(name)
@@ -43,6 +44,7 @@ def arguments(argv, manager):
         ask.add_argument("--option", action="append", default=[])
         ask.add_argument("--target")
         ask.add_argument("--terminal", action="append", default=[])
+        ask.add_argument("--no-screen", action="store_true")
         ask.add_argument("--due")
         withdraw = commands.add_parser("withdraw")
         withdraw.add_argument("id")
@@ -372,10 +374,12 @@ def show_inbox(inbox, number):
             groups["判断" if decision else "作業"].append(f"{heading}　{elapsed}")
         elif str(n) == number:
             lines = [heading, q["body"]]
+            if q.get("prompt"):
+                lines.extend(["確認画面の文", q["prompt"]["text"]])
             lines.extend(f"{letter}　{label}" for letter, label in options.items())
             lines.extend(f"{key}　{q[key]}" for key in ("target", "due") if q.get(key))
             if q["scene"] == "cli_prompt":
-                lines.append("確認画面のある端末でのみ操作してください")
+                lines.append(directives.prompt_guide(q))
             elif q.get("github_only"):
                 lines.append("GitHub でのみ操作してください")
             else:
@@ -661,6 +665,10 @@ def manager_command(args, space, token, portfolio, observations):
                     tracker.cancel_queue()
                 raise
         return result
+    if args.op == "apply":
+        require((data.get("handoff") or {}).get("state") != "offered", "offered")
+        item = find(items, args.id.rsplit("-Q", 1)[0])
+        return directives.apply_prompt(item, find(item["questions"], args.id), space)
     if args.op == "receive" and "-C" in args.id:
         item = find(items, args.id.rsplit("-C", 1)[0])
         return directives.receive_correction(item, find(item.get("corrections", []), args.id), space.me)
@@ -678,9 +686,15 @@ def manager_command(args, space, token, portfolio, observations):
     if args.op == "ask":
         policy = dict(portfolio.policy, supervisor_answers=[]) if key in portfolio.closing else portfolio.policy
         require(bool(args.terminal) == (args.scene == "cli_prompt"))
-        refs = {ref: directives.snapshot(space.target(ref)) for ref in dict.fromkeys(args.terminal)}
+        require(not args.no_screen or args.terminal)
+        targets = {ref: space.target(ref) for ref in dict.fromkeys(args.terminal)}
+        refs = {ref: directives.snapshot(t) for ref, t in targets.items()}
+        prompt = None
+        if len(targets) == 1 and not args.no_screen:
+            ref, = targets
+            prompt = directives.capture(space, ref, targets[ref])
         return directives.ask(item, args.scene, args.file.read_text(), args.target, policy,
-                              inbox.next_number, args.title, args.option, terminals=refs, due=args.due)
+                              inbox.next_number, args.title, args.option, terminals=refs, due=args.due, prompt=prompt)
     if item["state"] == "pr" and args.state == "accepted":
         require(not any(d["state"] in directives.ACTIVE for d in items), "busy")
     if args.state == "pr" and text(args.pr):

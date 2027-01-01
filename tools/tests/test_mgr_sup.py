@@ -57,6 +57,11 @@ def paint(screen):
 
 
 ATTACH = r"""
+if cmd == "keys":
+    if w.get("keys_fail"):
+        fail("offline")
+    set_state(terms[args[1]], "working")
+    finish({})
 if cmd == "read":
     (home / "read_address").write_text(args[1])
 if cmd == "attach":
@@ -2771,12 +2776,156 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
     def collect(self):
         return self.mgr("wait", "--collect")
 
+    claude = "busy\n────────\n echo ok\n ❯ 1. Yes\n 2. Always\n tab to amend · esc to cancel"
+    codex = ("Would you like to run the following command?\n $ echo ok\n› 1. Yes, proceed (y)\n"
+             "  2. Always\nPress enter to confirm or esc to cancel")
+
+    def screen_question(self, key, screen, app="claude-code", *flags):
+        labels = dict(self.term("t2")["labels"], **{"mgr.kind": "persona"})
+        status = dict(app=app, state="blocked", kind="permission") if app else None
+        self.plain("t3", labels=labels, status=status)
+        self.put(screen=screen)
+        self.mgr("ask", key, "--scene", "cli_prompt", "--terminal", terms.hc.ref(self.term("t3")),
+                 "--title", "確認", "--file", self.file, *flags)
+        return self.mgr("show", key)["questions"][-1]
+
+    def apply_screen(self, qid, rc=0, during=None):
+        def delay(seconds):
+            self.assertEqual(seconds, 3.5)
+            if during:
+                self.put(screen=during)
+
+        files = self.state / "directives"
+        item = read(files / (qid.split("-Q")[0] + ".json"))
+        _, q = sup.directives.question([item], qid, answered=True)
+        with patch.dict(os.environ, self.env, clear=True), patch.object(sup.directives, "FILES", files), \
+                patch.object(sup.directives, "time", wraps=time) as clock:
+            clock.sleep.side_effect = delay
+            manager = self.term("t2")
+            space = sup.hc.Space(item["root"], sup.hc.space_id(manager["labels"]), None, sup.hc.ref(manager))
+            try:
+                result = sup.directives.apply_prompt(item, q, space)
+            except sup.hc.Failure as error:
+                self.assertEqual(error.rc, rc, error.data)
+                return error.data
+            self.assertEqual(rc, 0)
+            return result
+
+    def test_prompt_keys(self):
+        key = self.accepted()
+        for app, screen, choice, expected in (
+                ("claude-code", self.claude, "a", "1"), ("codex", self.codex, "a", "y"),
+                ("codex", self.codex, "b", "esc"), ("claude", self.claude, "other", "esc"),
+                ("claude", self.claude.replace("ok", "…"), "a", "esc")):
+            q = self.screen_question(key, screen, app)
+            qid = q["id"]
+            detail = self.invoke("inbox", str(q["number"]))
+            self.assertIn("確認画面の文\n" + screen.removeprefix("busy\n"), detail)
+            self.assertIn(q["options"]["a"], detail)
+            put(self.file, dict(choice=choice, quote="原文"))
+            if choice == "other":
+                self.answer(qid, "user", rc=1)
+                put(self.file, dict(choice=choice, quote="別の方法で", text="変更"))
+            self.answer(qid, "user")
+            self.assertEqual(self.collect()["event"], "answer")
+            self.assertEqual(self.mgr("show", key)["questions"][-1]["answer"]["quote"], read(self.file)["quote"])
+            self.mgr("receive", qid)
+            count = len(self.calls("hc", "keys"))
+            resized = screen.replace("busy", "blink").replace("echo ", "echo\n")
+            self.assertEqual(self.apply_screen(qid, during=resized)["result"], "pressed")
+            self.assertEqual(self.mgr("apply", qid, rc=1)["cause"], "used")
+            self.assertEqual(self.mgr("withdraw", qid, "--answered", "--reason", "変更", rc=1)["cause"], "transition")
+            self.assertEqual(self.calls("hc", "keys")[count:], [["hc", "keys", "t3", expected]])
+
+    def test_prompt_changed(self):
+        key = self.accepted()
+        qid = self.screen_question(key, self.codex, "codex")["id"]
+        self.assertEqual(self.mgr("apply", qid, rc=1)["cause"], "unanswered")
+        put(self.file, dict(choice="a", quote="全部OK"))
+        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "quote_mismatch")
+        put(self.file, dict(choice="a", quote="許可"))
+        self.answer(qid, "user")
+        self.assertEqual(self.mgr("apply", qid, rc=1)["cause"], "answer_by")
+        self.mgr("receive", qid)
+        original = self.term("t3")
+        for change in (dict(turn=99), dict(status_ms=1), dict(created_ms=999), dict(status=dict(state="idle")),
+                       dict(status=dict(original["status"], kind="question"))):
+            self.edit("t3", **change)
+            self.assertEqual(self.apply_screen(qid, 1)["cause"], "screen_changed")
+            self.edit("t3", **original)
+        for change in (self.codex.replace("ok", "new"), self.codex.replace("›", " ")):
+            self.assertEqual(self.apply_screen(qid, 1, change)["cause"], "screen_changed")
+            self.put(screen=self.codex)
+        self.correct(key)
+        self.assertEqual(self.mgr("apply", qid, rc=1)["cause"], "corrections_waiting")
+        self.mgr("withdraw", qid, "--answered", "--reason", "変更")
+        self.assertEqual(self.mgr("apply", qid, rc=1)["cause"], "closed")
+        self.assertFalse(self.calls("hc", "keys"))
+
+    def test_prompt_unknown_delivery(self):
+        key = self.accepted()
+        qid = self.screen_question(key, self.claude)["id"]
+        put(self.file, dict(choice="a", quote="許可"))
+        self.answer(qid, "user")
+        self.mgr("receive", qid)
+        self.put(keys_fail=True)
+        self.assertEqual(self.apply_screen(qid, 3)["result"], "unknown")
+        self.assertEqual(self.mgr("show", key)["questions"][-1]["applied"]["result"], "unknown")
+        self.assertEqual(self.mgr("apply", qid, rc=1)["cause"], "used")
+        self.assertEqual(len(self.calls("hc", "keys")), 1)
+
+    def test_prompt_interrupted(self):
+        key = self.accepted()
+        execute = sup.hc.execute
+        for failure in (KeyboardInterrupt, sup.hc.Failure("timeout")):
+            qid = self.screen_question(key, self.claude)["id"]
+            put(self.file, dict(choice="a", quote="許可"))
+            self.answer(qid, "user")
+            self.mgr("receive", qid)
+
+            def interrupt(*args, **kwargs):
+                if args[:2] == ("hc", "keys"):
+                    raise failure
+                return execute(*args, **kwargs)
+
+            with patch.object(sup.hc, "execute", side_effect=interrupt):
+                if failure is KeyboardInterrupt:
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.apply_screen(qid)
+                else:
+                    self.assertEqual(self.apply_screen(qid, 3)["result"], "unknown")
+            self.assertEqual(self.mgr("apply", qid, rc=1)["cause"], "used")
+        self.assertFalse(self.calls("hc", "keys"))
+
+    def test_prompt_local(self):
+        key = self.accepted()
+        for app, screen, flags in (("claude", "1. No, exit", []), (None, self.codex, []),
+                                   ("agy", self.claude, []), ("claude", self.claude, ["--no-screen"]),
+                                   ("codex", self.codex.replace("ok", "view all"), [])):
+            q = self.screen_question(key, screen, app, *flags)
+            if flags:
+                self.assertNotIn("prompt", q)
+            if app == "codex":
+                self.assertEqual(q["options"], {"a": "許可しない", "b": "自分で端末を操作する"})
+            else:
+                self.assertFalse(q["options"])
+            put(self.file, dict(choice="b", text="自分で", quote="自分で"))
+            self.answer(q["id"], "user")
+            self.mgr("receive", q["id"])
+            self.assertEqual(self.mgr("apply", q["id"], rc=1)["cause"], "local_only")
+        qid = self.prompt(key)
+        self.answer(qid, "user")
+        self.mgr("receive", qid)
+        self.assertEqual(self.mgr("apply", qid, rc=1)["cause"], "local_only")
+        self.assertFalse(self.calls("hc", "keys"))
+
     def test_prompt_then_merge(self):
         key = self.accepted()
         qid = self.prompt(key)
         put(self.file, dict(text="yes", quote="yes"))
         self.assertEqual(self.mgr("answer", qid, "--file", self.file, rc=1)["cause"], "local_only")
-        self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "local_only")
+        self.assertEqual(self.answer(qid, rc=1)["cause"], "not_allowed")
+        self.assertEqual(self.mgr("apply", qid, rc=1)["cause"], "local_only")
         self.edit("t3", turn=1)
         self.assertEqual(self.collect()["event"], "none")
         for state in ("idle", "working", "idle"):
