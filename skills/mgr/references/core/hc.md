@@ -8,7 +8,7 @@
 
 hc で `/mgr`・`$mgr` を受けた manager は起票・作業前に `mgr-hc adopt` を1回実行する。**転生の後継は実行せず[受領手順](hc-reincarnation.md)へ。** ペルソナも実行しない。成功時は返された `name` と `ref` を使う。
 
-失敗したら作業を始めず、`cause` に応じて案内する。原因不明なら結果をそのまま報告する。
+失敗したら作業を始めず、`cause` 別に案内する。原因不明なら結果をそのまま報告する。
 
 | cause | 案内 |
 | --- | --- |
@@ -22,15 +22,15 @@ hc で `/mgr`・`$mgr` を受けた manager は起票・作業前に `mgr-hc ado
 
 ## 操作の制約
 
-環境固有の書込み制限は、ファイルの権限上は書き込める場合も守り、委譲先にも伝える。
+環境固有の書込み制限は、権限上は書き込めても守り、委譲先にも伝える。
 
 端末操作は `mgr-hc` のみ。space は隔離境界ではない。対象は自分が当該タスクで起動した端末、受領一覧の端末、今回の転生元に限る。必ず記録した ref（`<address>@<created_ms>`）を渡し、再利用される名前や番号から推測しない。
 
-本人確認はツールが行う。本人確認の拒否（`cause: identity`）や `not_manager` なら操作を止めてユーザーへ報告する。`not_manager` の `hint` はユーザーへの案内に使い、自分の判断で `adopt` を再実行しない。引き継ぎの申し出中（`offered`）は旧 manager の `spawn`、`send`、`close` が拒否される。転生の決着と失敗時の処理は [hc-reincarnation.md](hc-reincarnation.md) に従う。
+本人確認はツールが行う。拒否（`cause: identity`）や `not_manager` なら操作を止めてユーザーへ報告する。`not_manager` の `hint` はユーザーへの案内に使い、自己判断で `adopt` を再実行しない。引き継ぎの申し出中（`offered`）は旧 manager の `spawn`、`send`、`close` が拒否される。転生の決着と失敗時の処理は [hc-reincarnation.md](hc-reincarnation.md) に従う。
 
-hc 内での稼働時間は `hc get "$HC_TERMINAL_ID" --json` の `foreground.pid` を使い、`ps -o lstart= -p <pid>` の起動時刻と現在時刻の差から求める。端末作成時刻 `created_ms` は使わない。
+hc 内の稼働時間は、`hc get "$HC_TERMINAL_ID" --json` の `foreground.pid` の起動時刻（`ps -o lstart= -p <pid>`）と現在時刻の差。端末作成時刻 `created_ms` は使わない。
 
-manager 用ラベルがない場合は、普通のタブでの登録手順か、`mgr-hc` で開いたタブからの開始を案内する。
+manager 用ラベルがなければ、普通のタブでの登録手順か、`mgr-hc` で開いたタブからの開始を案内する。
 
 ## 名前と起動記録
 
@@ -50,7 +50,7 @@ mgr が起動した端末の名前は hc、タブ表示、manager の発言、�
 - **番号**: `mgr-hc spawn` が全役割・タスク・プロジェクト共通で1〜99を循環採番する。稼働中の番号は飛ばし、起動失敗は欠番。番号ファイル紛失時を除き、閉じた番号も一巡まで使わない。
 - **作業名**: タスクフォルダ名の説明からユーザーに作業が伝わる語を選ぶ。頭文字だけの略語・乱数・TASK 番号は禁止。同一タスクで統一し、並行タスクと区別する。25文字超なら manager が語単位で25文字以内に縮める。
 - **文字**: 小文字英数とハイフン、全体で32文字以内。
-- **manager**: `mgr-<リポジトリ名>`、linked worktree では `mgr-<worktree名>`。英大文字を小文字にし、残る使えない文字は `-` に置き換える。別のリポジトリと重なる場合は space id の digest 先頭4文字を後ろに付け、後継もそれを保つ。後継は末尾に `-g2`、`-g3` と世代を付ける。長い場合は、digest と世代を残して前の部分を切り詰める。
+- **manager**: `mgr-<リポジトリ名>`、linked worktree では `mgr-<worktree名>`。英大文字を小文字にし、残る使えない文字は `-` に置き換える。別のリポジトリと重なれば space id の digest 先頭4文字を後ろに付け、後継も保つ。後継は末尾に `-g2`、`-g3` と世代を付ける。長ければ digest と世代を残して前を切り詰める。
 - **mgr-hc が作った space**: `<リポジトリ名>/<main|worktree名>`。`mgr-notify` のタイトルから `mgr: ` を除いた表記と同じにする。
 
 - 起動の記録: `起動: <名前>（<役割>、<CLI> / <モデル> / <effort>、<ref>）` を `chat.md` に1行残す。文章では名前、コマンドでは ref を使う。
@@ -74,7 +74,7 @@ mgr が起動した端末の名前は hc、タブ表示、manager の発言、�
 
 `agy` は起動前に `agy models` で `<concreteModel>-<effort>` の有無を確認し、起動後に画面冒頭のモデル名と effort を照合する。`idle` でもモデル名が出なければ数秒待って `mgr-hc read <ref>` で読み直す。一覧にない、表示が違う、または確認できない場合は送信せずユーザーに知らせる。信頼画面で止まれば[担当タブを案内](#対応依頼と通知)し本人にそこで判断してもらう。代理応答や `--settings` による信頼の指定はしない。
 
-Codex のペルソナと後継 manager では、更新の選択画面で起動が止まるのを防ぐため、起動ごとに `-c check_for_update_on_startup=false` を付ける。永続設定は変えない。0.180.0 の[設定定義](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/config.schema.json)と[更新判定](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/updates.rs#L150-L158)に基づく。実 CLI での抑止は未検証。時間切れなら選択を代行せずユーザーへ報告する。
+Codex のペルソナと後継 manager は、更新の選択画面で止まらないよう起動ごとに `-c check_for_update_on_startup=false` を付ける。永続設定は変えない。0.180.0 の[設定定義](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/config.schema.json)と[更新判定](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/updates.rs#L150-L158)に基づく。実 CLI での抑止は未検証。時間切れなら選択を代行せずユーザーへ報告する。
 
 Codex の `-c` は非推奨。effort は引用符付きの TOML 文字列で渡す。廃止時は代替をユーザーに確認する。
 
@@ -84,13 +84,13 @@ mgr-hc spawn ROLE WORK --cwd DIR -- claude --model MODEL --effort EFFORT
 mgr-hc spawn ROLE WORK --cwd DIR -- codex --no-daemon -c check_for_update_on_startup=false -m MODEL -c 'model_reasoning_effort="EFFORT"'
 ```
 
-ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名、DIR は担当の作業ディレクトリ。ラッパーを挟まない。起動前に[設定](../persona-llm-map.yaml)を読み、[manager.md](manager.md) に従い、役割より instance の指定を優先して選ぶ。選定理由と結果を記録し、返った `argv` を照合する。失敗・不一致なら送信も再起動もせず、判明した原因をユーザーに伝える。更新・信頼確認などの選択を代行しない。
+ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名、DIR は担当の作業ディレクトリ。ラッパーを挟まない。起動前に[設定](../persona-llm-map.yaml)を読み、[manager.md](manager.md) に従い、役割より instance の指定を優先して選ぶ。選定理由と結果を記録し、返った `argv` を照合する。失敗・不一致なら送信も再起動もせず、判明した原因をユーザーに伝える。更新・信頼確認等の選択も代行禁止。
 
 ## 背景の待機
 
 [受付](manager.md#統括役からの依頼)・送信後・転生の待機はバックグラウンドで実行する。
 
-ターンをまたいでも待機を重ねない。`already_waiting` は正常。回収前に中断して担当の待機がなくなったら、`chat.md` の ref と `turn_before` で未回収の待機だけを張り直す。受付再開前に記録を照合する。
+ターンをまたいでも待機を重ねない。`already_waiting` は正常。回収前の中断で担当の待機が消えたら、`chat.md` の ref と `turn_before` で未回収の待機だけを張り直す。受付再開前に記録を照合する。
 
 ## 送信と回収
 
@@ -103,7 +103,7 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
    - `rejected`、`not_manager`: 送らずに停止し、ユーザーへ報告する。
    - rc=2 は送信前の引数エラー。`--file` の読取可否、UTF-8、空の本文などを直して手順1へ戻る。
    - `not_sent` は未送信。`cause: offered` なら [転生](hc-reincarnation.md) の決着まで送らない。`cause: check_failed` または `cause: starting`（起動中で hc が未入力を明示）は手順1から1回だけやり直し、続けばユーザーへ報告する。作業中なら手順1へ戻る。それ以外は送らずユーザーに報告する。
-   - `unknown`（送信実行後に開始を確認できない）は `delivery-unknown` とする。再送、キー入力、待機、close、置換、再起動をせず、画面の内容を添えてユーザーへ報告する。
+   - `unknown`（送信実行後に開始を確認できない）は `delivery-unknown` とする。再送、キー入力、待機、close、置換、再起動をせず、画面を添えてユーザーへ報告する。
 
 待機の `--timeout` は秒単位（既定は無制限）。送信後の待機が戻ったら `mgr-hc read <ref>` で確認し、`stopped` なら今回の依頼 ID の `[mgr-push]` と成果物を照合する。それ以外や報告欠落は未完了とし、判明した原因を報告する。`lost` は作業消失。`blocked` は代理応答・キー入力・close・再起動禁止（[確認画面への答え](#確認画面への答え)の `apply` のみ例外）。
 
@@ -113,20 +113,21 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 [担当の終了確認](manager.md#担当の終了確認)はタスク切替時と作業完了から60分後の入替えでも行う。送信後の `wait --after` が `stopped` / `error` なら `cleanup_hint` が確認を促す。manager の端末は[転生の手順](hc-reincarnation.md)でのみ扱う。
 
-`mgr-hc read <ref>` で作業が停止し、返事や許可を待っていないことを確認する。`idle` / `done` は `mgr-hc close <ref>`、`error` の担当は `mgr-hc close <ref> --discard-error "<記録した不要理由>"` を使う。ツールは停止中の対象について端末の終了と、画面がある場合は pane の消失を確認してから端末記録を削除する。対象、結果、確認項目を `chat.md` に残し、`closed` だけを成功とする。
+`mgr-hc read <ref>` で作業が停止し、返事や許可を待っていないことを確認する。`idle` / `done` は `mgr-hc close <ref>`、`error` の担当は `mgr-hc close <ref> --discard-error "<記録した不要理由>"` を使う。ツールは停止中の対象の終了と、画面があれば pane の消失を確認して端末記録を削除する。対象、結果、確認項目を `chat.md` に残し、`closed` だけを成功とする。
 
-- `rejected` の場合は `cause` を見る。`user_tab` なら閉じずにユーザーに任せる。`status` なら停止を待ち、条件を再確認してやり直す。`offered` なら [転生](hc-reincarnation.md) の決着まで閉じない。`identity`、`pane_count`、`check_failed` は操作を止めてユーザーに報告する。
+- `rejected` なら `cause` を見る。`user_tab` なら閉じずユーザーに任せる。`status` なら停止を待ち、条件を再確認してやり直す。`offered` なら [転生](hc-reincarnation.md) の決着まで閉じない。`identity`、`pane_count`、`check_failed` は操作を止めてユーザーに報告する。
 - `unverified` は再実行や強制終了をせずユーザーに報告する。
 
 ## 統括役との受付と回答
 
-[対象の manager](manager.md#統括役からの依頼) 本人だけが自分の root で使う。本人確認できなければ止まる。以下の略記には `mgr-hc directive` を付ける。`list` の `directives` と `show <ID>` で状態を復元する。
+[対象の manager](manager.md#統括役からの依頼) 本人のみ自分の root で使う。本人確認不可なら停止。以下の略記に `mgr-hc directive` を付ける。`list` の `directives` と `show <ID>` で状態を復元する。
 
-- `wait` は [背景の待機](#背景の待機) に従い1つ。`wait --answers` は新しい依頼を受けず、`ready` にせずに回答・訂正・PR の結果・質問に関する通知を待つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`correction`、`pr`、`closed`、`recheck` は `show <ID>` で照合して処理する。`unattended` は[登録後の通知](manager.md#登録してから尋ねる)に従う。`stop` による `stopped` では受領処理をしない。
-- `event: unasked`（通常の受付で既定5分後、同じ停止につき1回、`id` は依頼 ID、`question_id` は `null`）や統括役の定型確認（`mgr-hc directive list` の促し）は回答でも承認でもない。`list` と `show <ID>` で進行中の全依頼を確認し、本人の答えや操作待ちなら[未登録の分を登録する](manager.md#登録してから尋ねる)。他は作業続行か、CI 等の待ちを確認して受付を張り直す。
-- `stop` が `stop_timeout`（終了コード3）なら受付は未停止として扱い、直接の作業も転生も始めない。通信中の `wait` は通信後に抜ける。バックグラウンドの `wait` の終了を確かめてから `stop` を再実行し、`stopped` を確認する。
-- `update <ID> --state accepted --task <タスク名>` か、受領を断るなら `declined --note <理由>`。以後は失敗時に `failed --note <理由> --decisions <JSON>`、完了時に `done --note <結果1行と証拠の場所> --decisions <JSON>`。対応する issue があれば accepted・pr・done・failed の更新に `--issue <URL>` を付ける。
+- `wait` は [背景の待機](#背景の待機) に従い1つ。`wait --answers` は新しい依頼を受けず、`ready` にせずに回答・訂正・PR の結果・質問に関する通知を待つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`correction`、`pr`、`closed`、`recheck` は `show <ID>` で照合して処理する。`unattended` は[登録後の通知](manager.md#登録してから尋ねる)に従う。`stop` による `stopped` では受領処理なし。
+- `event: unasked`（通常受付で既定5分後、同じ停止に1回、`id` は依頼 ID、`question_id` は `null`）や統括役の定型確認（`mgr-hc directive list` の促し）は回答でも承認でもない。`list` と `show <ID>` で進行中の全依頼を確認。本人の回答・操作待ちなら[未登録の分を登録する](manager.md#登録してから尋ねる)。他は続行か、CI 等の待ちを確認し、直接作業を除く accepted・question のみ残りを `--note` に記録し受付再開。
+- `stop` が `stop_timeout`（終了コード3）なら受付は未停止とし、直接作業も転生も始めない。背景の `wait` の終了（通信中なら通信後）を確かめて `stop` を再実行し、`stopped` を確認する。
+- `update <ID> --state accepted --task <タスク名>` か、断るなら `declined --note <理由>`。以後は失敗時 `failed --note <理由> --decisions <JSON>`、完了時 `done --note <結果1行と証拠の場所> --decisions <JSON>`。関連 issue があれば accepted・pr・done・failed への遷移に `--issue <URL>` を付ける。
 - `done`・`failed` への更新や `pr` → `accepted` で `cause: answers_waiting` なら、`question_ids` の各回答を[照合・記録して受け取る](#回答の受け取り)。実行前に前提が変われば[回答後の取り下げ](#質問の見直し)もできる。保留中は解除を待ち、未受領分を解消後に再更新。閉じた PR や差し替え前の版への承認は使わない。
+- `wait` の `cause: receiver_changed` は受付の入替え。`list` で照合し張り直す。
 - `cause: corrections_waiting` なら `correction_ids` を[受け取って](#訂正の受け取り)からやり直す。
 
 ### 質問の登録と回答のコマンド

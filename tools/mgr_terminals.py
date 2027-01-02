@@ -16,7 +16,7 @@ import mgr_llm as llm
 import mgr_wake as wake
 from mgr_usage import context_percent
 from mgr_portfolio import STATE, age, digest, git, load, parse, require, stamp, state_lock, write
-from mgr_directives import OPEN, accepting, corrections_waiting, held, occupying, outstanding, pending
+from mgr_directives import OPEN, accepting, corrections_waiting, held, idle_candidates, occupying, outstanding, pending
 
 CODE = digest("\0".join(p.read_text() for p in sorted(Path(__file__).parent.glob("mgr_*.py"))))
 CURRENT = STATE / "current.json"
@@ -543,6 +543,18 @@ def outdated(space):
     return bool(lease and lease.get("code") != CODE and waiter_alive(space, lease["ref"]))
 
 
+def replaceable(previous, lease, manager, alive):
+    """Time a stopped Claude manager whose only live activity is an old waiter.
+
+    Kept apart from the idle signature: a supervisor wait from before the
+    update resets that signature on every poll."""
+    if (not alive or not lease or lease.get("stop") or lease["ref"] != hc.ref(manager) or lease.get("code") == CODE
+            or hc.status(manager) != "working" or not finished_reply(manager)):
+        return None
+    key = [hc.ref(manager), manager["turn"], manager.get("status_ms"), lease.get("token")]
+    return previous if previous and previous["key"] == key else dict(key=key, since=stamp())
+
+
 def fresh(lease, ref):
     return bool(lease and ref and lease["ref"] == ref and not lease.get("stop")
                 and 0 <= age(lease["at"]) <= 90)
@@ -673,6 +685,23 @@ class Unasked:
                 self.data["remote"] = stamp()
             write(self.path, self.data)
             return {"kind": "unasked", "project": project, "from": None, "to": self.data["key"][0]}
+
+
+def observe_stall(previous, items, manager, members, offered, minutes):
+    """Measure how long the directives and their workers have not advanced.
+
+    The manager's own turns and wording do not count as progress. Gaps are
+    harmless because work finished meanwhile changes a turn or the history."""
+    active = idle_candidates(items)
+    personas = [t for t in members if t["labels"]["mgr.kind"] == "persona"]
+    if (not active or not manager or offered or any(hc.status(t) in ("blocked", "error") for t in members)
+            or any(hc.status(t) == "working" and not finished_reply(t) for t in personas)):
+        return None
+    key = [hc.ref(manager), [[d["id"], d["state"], len(d["questions"]), len(d["history"])] for d in active],
+           sorted([hc.ref(t), t["turn"]] for t in personas)]
+    data = previous if previous and previous["key"] == key else dict(key=key, since=stamp())
+    data["due"] = age(data["since"]) >= 6 * minutes * 60
+    return data
 
 
 def classify(manager, offered, states, directives, receiving, stopped):
@@ -867,6 +896,8 @@ def input_state(screen, address):
 
 
 class Observation:
+    replace = False
+
     def __init__(self, space, items, minutes, sample=None):
         self.space = space
         self.path = observation_path(space)
@@ -902,6 +933,21 @@ class Observation:
             stopped = signature is not None and age(self.data["idle_at"]) >= 120
             state = classify(t, offered, states, items, receiving and not lease.get("answers"), stopped)
             self.unasked.observe(items, t, members, offered or (receiving and lease.get("answers")), minutes)
+            first_stall_poll = "stall" not in self.data
+            self.data["stall"] = observe_stall(self.data.get("stall"), items, t, members, offered, minutes)
+            stall = self.data["stall"]
+            remote = self.unasked.data.get("remote")
+            # The stall clock spans manager turns. Only suppress unasked for
+            # the finished reply covered by a stalled notification.
+            if stall and not finished_reply(t):
+                stall.pop("covered_turn", None)
+            # An older watch may have consumed unasked before our first poll
+            # or between polls.
+            if (stall and remote and (first_stall_poll or remote >= stall["since"])
+                    and self.unasked.data["key"] in stall["key"][1]
+                    and self.unasked.data.get("manager") == self.reference
+                    and self.unasked.data.get("workers") == stall["key"][2]):
+                stall["notified"] = True
             # A live waiter owns the only PR polling slot even when its
             # heartbeat expires. A held answer can only prompt a restart.
             lapsed = state == "lapsed" and not (on_hold and running)
@@ -910,6 +956,17 @@ class Observation:
                 or (not self.working and (lapsed or (state in ("in_progress", "question") and unreceived))))
             self.wake_failed = eligible and self.data.get("sent") == self.reference
             self.can_wake = eligible and not self.wake_failed
+            old = replaceable(self.data.get("old_wait"), lease, t, running) if t else None
+            self.data["old_wait"] = old
+            if old and not lease.get("token"):
+                self.wake_failed = True
+            elif (old and age(old["since"]) >= 120 and state in ("ready", "busy", "question", "lapsed", "in_progress")
+                    and (answered or not (self.working or lease.get("answers")))):
+                # Its process ending starts a turn. Nothing is typed, so a
+                # draft or an open prompt in the terminal is left alone.
+                self.replace = True
+                self.answered = answered
+                self.can_wake = True
             self.assignable = state == "ready" or (
                 state in ("in_progress", "question") and accepting(items)
                 and (not running or (bool(lease) and lease.get("code") == CODE and not lease.get("answers"))))
@@ -921,6 +978,34 @@ class Observation:
             self.data.update(state=state, since=stamp(), manager=self.reference)
         self.state = state
         write(self.path, self.data)
+
+    def stalled(self):
+        stall = self.data.get("stall")
+        if self.state != "unknown" and stall and stall["due"]:
+            return dict(ids=[row[0] for row in stall["key"][1]], since=stall["since"])
+
+    def supervisor_event(self, project, *, consume):
+        stall = self.data.get("stall")
+        if (stall and self.manager and stall.get("covered_turn") == self.manager["turn"]
+                and self.unasked.data.get("key") in stall["key"][1]):
+            return
+        event = self.unasked.supervisor_event(project, consume=consume)
+        if event:
+            if consume and stall and self.unasked.data["key"] in stall["key"][1]:
+                stall["notified"] = True
+                write(self.path, self.data)
+            return event
+        return self.stall_event(project, consume=consume)
+
+    def stall_event(self, project, *, consume):
+        found = self.stalled()
+        if found and not self.data["stall"].get("notified"):
+            if consume:
+                self.data["stall"]["notified"] = True
+                if finished_reply(self.manager):
+                    self.data["stall"]["covered_turn"] = self.manager["turn"]
+                write(self.path, self.data)
+            return {"kind": "stalled", "project": project, "from": None, "to": found["ids"]}
 
     def screen(self):
         require(self.manager and self.state != "unknown", "not_available")
@@ -943,6 +1028,8 @@ class Observation:
         require(self.can_wake and turn == self.manager["turn"], "not_lapsed")
         app = wake.cli(self.manager)
         require(app != "unknown", "unknown_cli")
+        if self.replace:
+            return self.replace_wait()
         if app == "codex":
             data = wake.lookup(self.space, self.reference)
             token = [self.data.get("signature"), None, "not_needed"]
@@ -969,6 +1056,31 @@ class Observation:
                 self.data.pop("sent")
                 write(self.path, self.data)
             raise
+
+    def replace_wait(self):
+        before = self.manager
+        t, offered, members = terminal_state(self.space)
+        path = receiver(self.space)
+        lease = load(path)
+        old = self.data["old_wait"]
+        require(t and not offered and t["labels"] == before["labels"]
+                and replaceable(old, lease, t, waiter_alive(self.space, self.reference)) is old
+                and not any(hc.status(m) in ("blocked", "error") for m in members)
+                and (self.answered or not any(m["labels"]["mgr.kind"] == "persona" and hc.status(m) == "working"
+                                              for m in members)), "changed")
+        require(not PAUSE.exists(), "paused")
+        # Every released waiter exits when its token is gone from the record.
+        write(path, dict(lease, token=None))
+
+        def confirm():
+            end = time.monotonic() + 45
+            # A successor can take the guard before the next poll.
+            while waiter_alive(self.space, self.reference) and not load(path, {}).get("token"):
+                if time.monotonic() >= end:
+                    raise hc.Failure("wake_failed", 3, cause="wake_failed")
+                time.sleep(.5)
+            return dict(result="replaced", turn_before=before["turn"])
+        return confirm
 
 
 def start(space, launch):
