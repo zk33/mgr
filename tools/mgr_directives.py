@@ -26,6 +26,11 @@ def occupying(items):
             and not (d.get("kind") == "direct" and d["state"] == "question")]
 
 
+def accepting(items):
+    # Direct work and an unfinished receipt still hold new directives back.
+    return all(d.get("kind") != "direct" and d["state"] in ("accepted", "question") for d in occupying(items))
+
+
 def summary(item):
     keys = ("id", "project", "state", "kind", "condition", "task", "issue", "pr", "note")
     return dict({k: item.get(k) for k in keys}, since=item["history"][-1]["at"])
@@ -87,10 +92,25 @@ def assign(project, body, condition, goal_hash, supervisor, manager, *, task=Non
     return item
 
 
+def check_rev(q, rev):
+    current = q.get("rev", 1)
+    if rev != current:
+        raise hc.Failure("rejected", 1, cause="question_changed", rev=current)
+
+
 def ask(item, scene, body, target, policy, number, title, options, *, merge=False, github_only=False,
-        terminals=None, due=None, prompt=None):
+        terminals=None, due=None, prompt=None, account=None, replace=None, rev=1, group=None):
     check_corrections(item)
     require(merge or scene != "merge_approval", "use_pr")
+    questions = item["questions"]
+    if replace is not None:
+        index = next((i for i, old in enumerate(questions) if matches(old, replace)), None)
+        require(index is not None and questions[index].get("scene") != "merge_approval", "transition")
+        old = questions[index]
+        require(not old.get("closed"), "closed")
+        require(not old["answer"], "answered")
+        check_rev(old, rev)
+        require(item["state"] == "question", "transition")
     required = ("scene", "body", "target") if scene == "must_stop" or merge else ("scene", "body")
     fields(dict(scene=scene, body=body, target=target), required)
     require(scene in SCENES | FIXED)
@@ -102,6 +122,12 @@ def ask(item, scene, body, target, policy, number, title, options, *, merge=Fals
     q = dict(id=qid, number=number, title=title, options=dict(zip("abcd", options)),
              scene=scene, target=target, body=body, answer=None, at=stamp(), github_only=github_only,
              answerer="supervisor" if item["kind"] != "direct" and scene in policy["supervisor_answers"] else "user")
+    if group:
+        q["merge_group"] = group
+    if not options or account is not None:
+        fields(dict(account=account), ("account",))
+        require(account.splitlines() == [account])
+        q["account"] = account
     if terminals:
         q["terminals"] = terminals
     if prompt:
@@ -114,11 +140,20 @@ def ask(item, scene, body, target, policy, number, title, options, *, merge=Fals
         except ValueError:
             require(False)
         q["due"] = due
-    item["questions"].append(q)
+    if replace is None:
+        questions.append(q)
+    else:
+        previous = old.copy()
+        history = previous.pop("previous", [])
+        q.update(id=old["id"], number=old["number"], rev=old.get("rev", 1) + 1,
+                 previous=[*history, previous])
+        if old["answerer"] == "user":
+            q.update(user_only=True, answerer="user")
+        questions[index] = q
     if not merge and item["state"] == "accepted":
         move(item, "question")
     save(item)
-    return dict(question_id=qid, answerer=q["answerer"], number=number)
+    return dict(question_id=q["id"], answerer=q["answerer"], number=q["number"], rev=q.get("rev", 1))
 
 
 def pending(item):
@@ -313,7 +348,7 @@ def answer(item, q, args, policy, manager=None, *, web=None):
                     check_quote(quote, q["number"], choice, strict=q["scene"] in FIXED)
     if by == "supervisor":
         require(q["scene"] in SCENES and q["scene"] in policy["supervisor_answers"]
-                and not q.get("escalated") and not q.get("unattended"), "not_allowed")
+                and not (q.get("escalated") or q.get("unattended") or q.get("user_only")), "not_allowed")
         values = fields(data, ("text", "why", "impact", "revert"))
         item["decisions"].append(decision(dict(values, what=values["text"]), item["project"], by))
         values["quote"] = None
@@ -338,6 +373,46 @@ def answer(item, q, args, policy, manager=None, *, web=None):
     return dict(id=item["id"], question_id=q["id"], answer=q["answer"])
 
 
+def merge_group(item, items, *, registering=False):
+    # The task groups only open supervisor directives in the same checkout.
+    if not item.get("task") or item.get("kind") == "direct":
+        return {}
+    peers = [d for d in items if d["state"] in OPEN and d.get("kind") != "direct"
+             and d["id"] != item["id"] and d.get("task") == item["task"]
+             and d["root"] == item["root"] and d["project"] == item["project"]]
+    if not peers:
+        return {}
+    if registering:
+        for peer in peers:
+            check_corrections(peer)
+        require(all(peer["state"] == "accepted" for peer in peers)
+                and not outstanding([item, *peers]), "group_not_ready")
+    # Corrections and questions are append-only. Closing an earlier answer
+    # also changes the basis for approval, even if the head SHA is unchanged.
+    group = {item["id"]: [len(item.get("corrections", []))]}
+    for peer in peers:
+        questions = peer["questions"]
+        group[peer["id"]] = [len(peer.get("corrections", [])), len(questions),
+                             sum(bool(q.get("closed")) for q in questions)]
+    return group
+
+
+def check_merge_group(item, items, read_only):
+    if item["state"] != "pr" or not item["questions"]:
+        return
+    q = item["questions"][-1]
+    if q.get("closed") or q.get("scene") != "merge_approval":
+        return
+    # A request for changes or cancellation still needs to reach the manager.
+    if (q.get("answer") or {}).get("choice") in ("b", "c", "other"):
+        return
+    if q.get("merge_group", {}) != merge_group(item, items):
+        close(item, q, "group_changed")
+        q["notify_closed"] = True
+        if not read_only:
+            save(item)
+
+
 def update(item, args, inbox):
     transitions = {"received": {"accepted", "declined"}, "accepted": {"done", "failed", "pr"},
                    "pr": {"done", "failed", "accepted"}}
@@ -354,7 +429,7 @@ def update(item, args, inbox):
         ids = [q["id"] for q in outstanding([item])]
         if ids:
             hint = ("回答は保留中です。受付を維持し、PR の再照会結果を待ってください。"
-                    if held(item) else "mgr-hc directive receive <質問ID>")
+                    if held(item) else "mgr-hc directive receive <質問ID> --rev <show で照合した質問の rev（なければ1）>")
             raise hc.Failure("rejected", 1, cause="answers_waiting", question_ids=ids, hint=hint)
     required = {"accepted": ("task",), "declined": ("note",), "pr": ("pr", "sha", "decisions", "title"),
                 "done": ("note", "decisions"), "failed": ("note", "decisions")}[state]
@@ -379,10 +454,13 @@ def update(item, args, inbox):
             item.pop("pr_notice", None)
             item.pop("answer_held", None)
             for q in item["questions"]:
+                if q.get("merge_group") and not q.get("closed"):
+                    close(item, q, "accepted", "manager")
                 q.pop("notify_closed", None)
     if state == "pr":
         require(text(args.pr) and re.fullmatch(r"https://github\.com/[^/]+/[^/]+/pull/[0-9]+", args.pr)
                 and text(args.sha) and re.fullmatch("[0-9a-fA-F]{7,64}", args.sha))
+        group = merge_group(item, inbox.items, registering=True)
         sha = revision(item["root"], args.sha)
         require(sha and sha.startswith(args.sha.lower()), "missing_sha")
         changes = git(item["root"], "diff", "--no-renames", "--name-only", "-z", MAIN + "..." + sha, "--")
@@ -401,7 +479,8 @@ def update(item, args, inbox):
         target = item["pr"] + " " + item["sha"]
         options = [] if github_only else ["この版を取り入れる(マージする)", "直してほしい", "取りやめる"]
         ask(item, "merge_approval", f"{target} をマージしますか？\n{args.note or ''}", target,
-            inbox.portfolio.policy, inbox.next_number, args.title, options, merge=True, github_only=github_only)
+            inbox.portfolio.policy, inbox.next_number, args.title, options, merge=True, github_only=github_only,
+            account=args.account if github_only else None, group=group)
         return dict(item, number=inbox.next_number)
     save(item)
     return item
@@ -796,8 +875,9 @@ def observe_questions(item, states, readings):
             else:
                 unknown = False
                 q.pop("pr_failed", None)
-        if q["scene"] == "cli_prompt" and q["id"] in readings:
-            complete, unknown = prompt_state(q, readings[q["id"]])
+        key = (q["id"], q.get("rev", 1))
+        if q["scene"] == "cli_prompt" and key in readings:
+            complete, unknown = prompt_state(q, readings[key])
             if complete:
                 close(item, q, "cli_prompt")
                 q["notify_closed"] = True
@@ -839,7 +919,11 @@ class Inbox:
                 allowed = (d.get("kind") != "direct" and d["project"] not in portfolio.closing
                            and q["scene"] in portfolio.policy["supervisor_answers"])
                 q["answerer"] = "supervisor" if allowed and not (
-                    q.get("escalated") or q.get("unattended")) else "user"
+                    q.get("escalated") or q.get("unattended") or q.get("user_only")) else "user"
+        # Both web submission/delivery and CLI commands load this view under
+        # the state lock. Read-only views must reject stale approvals too.
+        for d in self.items:
+            check_merge_group(d, self.items, read_only)
         for d, q in sorted(legacy, key=lambda pair: pair[1]["at"]):
             q["number"] = self.next_number
             self.next_number += 1
@@ -928,16 +1012,18 @@ class Inbox:
                     item["pr_state"] = item.pop("pr_notice")
                     save(item)
                 return dict(event="pr", id=item["id"], question_id=None, pr_state="merged")
-        active = occupying(items)
-        if ready and available and not self.portfolio.error and len(active) == 1:
-            for item in items:
-                if item["state"] == "sent":
-                    if age(item["history"][-1]["at"]) >= self.portfolio.policy["expire_minutes"] * 60:
-                        move(item, "expired")
-                        save(item)
-                        continue
-                    if consume:
-                        item["receiver_ref"] = space.me
-                        move(item, "received")
-                        save(item)
-                    return dict(event="directive", id=item["id"], question_id=None)
+        if not ready or not available or self.portfolio.error:
+            return None
+        sent = [d for d in items if d["state"] == "sent"]
+        if len(sent) != 1 or not accepting(d for d in items if d["state"] != "sent"):
+            return None
+        item = sent[0]
+        if age(item["history"][-1]["at"]) >= self.portfolio.policy["expire_minutes"] * 60:
+            move(item, "expired")
+            save(item)
+            return None
+        if consume:
+            item["receiver_ref"] = space.me
+            move(item, "received")
+            save(item)
+        return dict(event="directive", id=item["id"], question_id=None)

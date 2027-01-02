@@ -383,7 +383,7 @@ def detail(q):
         body = markup(q["web_note"]) + f"<details><summary>元の質問</summary>{body}</details>"
     if q.get("prompt"):
         body += f'<p>確認画面の文</p><pre>{escape(q["prompt"]["text"])}</pre>'
-    for key, label in (("target", "対象"), ("due", "期限")):
+    for key, label in (("account", "実行するアカウント"), ("target", "対象"), ("due", "期限")):
         if q.get(key):
             value = deadline(q[key]) if key == "due" else q[key]
             body += f'<p class="meta">{label}　{escape(value)}</p>'
@@ -433,6 +433,8 @@ def render(questions, number, stopped):
     for n, project, q in questions:
         title = escape(q.get("title") or " ".join(q["body"].splitlines())[:40])
         meta = f'<span class="meta">{n}　{escape(project)}</span>'
+        if "rev" in q:
+            meta += f'　第{q["rev"]}版'
         thread = q.get("thread", {})
         if thread.get("unread"):
             meta += "　返事あり"

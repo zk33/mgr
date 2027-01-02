@@ -32,8 +32,10 @@ def arguments(argv, manager):
     mode.add_argument("--collect", action="store_true")
     if manager:
         wait.add_argument("--answers", action="store_true")
-        commands.add_parser("apply").add_argument("id")
-        commands.add_parser("receive").add_argument("id")
+        for name in ("apply", "receive", "keep"):
+            command = commands.add_parser(name)
+            command.add_argument("id")
+            command.add_argument("--rev", type=int, default=1)
         for name in ("list", "stop"):
             commands.add_parser(name)
         commands.add_parser("show").add_argument("id")
@@ -41,6 +43,7 @@ def arguments(argv, manager):
         direct.add_argument("--task", required=True)
         direct.add_argument("--file", type=Path, required=True)
         ask = commands.add_parser("ask")
+        ask.add_argument("--rev", type=int, default=1)
         ask.add_argument("id")
         ask.add_argument("--scene", required=True)
         ask.add_argument("--title")
@@ -49,16 +52,18 @@ def arguments(argv, manager):
         ask.add_argument("--terminal", action="append", default=[])
         ask.add_argument("--no-screen", action="store_true")
         ask.add_argument("--due")
+        ask.add_argument("--account")
+        ask.add_argument("--replace")
         withdraw = commands.add_parser("withdraw")
+        withdraw.add_argument("--rev", type=int, default=1)
         withdraw.add_argument("id")
         withdraw.add_argument("--answered", action="store_true")
         withdraw.add_argument("--reason", required=True)
-        commands.add_parser("keep").add_argument("id")
         ask.add_argument("--file", type=Path, required=True)
         update = commands.add_parser("update")
         update.add_argument("id")
         update.add_argument("--state", required=True)
-        for name in ("task", "pr", "sha", "note", "decisions", "issue", "title"):
+        for name in ("task", "pr", "sha", "note", "decisions", "issue", "title", "account"):
             update.add_argument("--" + name)
     else:
         handoff = commands.add_parser("handoff").add_subparsers(dest="action", required=True)
@@ -94,13 +99,16 @@ def arguments(argv, manager):
         approval.add_argument("--next", action="store_true")
         approval.add_argument("--file", type=Path)
         screen = commands.add_parser("web")
+        screen.add_argument("--rev", type=int, default=1)
         screen.add_argument("action", nargs="?", choices=("start", "stop", "serve", "reply"))
         screen.add_argument("number", nargs="?", type=int)
         screen.add_argument("--file", type=Path)
         correct = commands.add_parser("correct")
+        correct.add_argument("--rev", type=int, default=1)
         correct.add_argument("id")
         correct.add_argument("--file", type=Path, required=True)
         escalate = commands.add_parser("escalate")
+        escalate.add_argument("--rev", type=int, default=1)
         escalate.add_argument("id")
         escalate.add_argument("--file", type=Path)
         for name in ("read", "start", "show"):
@@ -121,6 +129,7 @@ def arguments(argv, manager):
         report.add_argument("--file", type=Path)
     answer = commands.add_parser("answer")
     answer.add_argument("id")
+    answer.add_argument("--rev", type=int, default=1)
     answer.add_argument("--file", type=Path, required=True)
     if not manager:
         answer.add_argument("--by", choices=("supervisor", "user"), required=True)
@@ -237,7 +246,7 @@ def status(portfolio, inbox, samples, count, rates, trackers, after_work):
         items = [d for d in inbox.for_root(root) if d["state"] in directives.OPEN]
         state, since, manager, working = "unknown", None, None, None
         app = "unknown"
-        can_wake = wake_failed = False
+        can_wake = wake_failed = assignable = False
         try:
             space, marker, sample = samples[key]
             with space.space_lock():
@@ -250,12 +259,13 @@ def status(portfolio, inbox, samples, count, rates, trackers, after_work):
                 trackers[key] = obs.unasked
             state, since, manager, working = obs.state, obs.data["since"], obs.reference, obs.working
             app = wakeup.cli(obs.manager)
-            can_wake, wake_failed = obs.can_wake, obs.wake_failed
+            can_wake, wake_failed, assignable = obs.can_wake, obs.wake_failed, obs.assignable
         except hc.ERRORS:
             pass
         fetch = load(STATE / "fetch" / (key + ".json"), {})
         goal, goal_hash, _ = inbox.goal(key)
-        projects.append(dict(id=key, cli=app, root=root, state=state, since=since, manager=manager, wake_allowed=can_wake,
+        projects.append(dict(id=key, cli=app, root=root, state=state, assignable=assignable, since=since,
+                             manager=manager, wake_allowed=can_wake,
                              wake_failed=wake_failed, working_terminals=working,
                              task_counts=task_counts(root), goal=goal, goal_hash=goal_hash,
                              goal_fetched_at=fetch.get("at"), goal_error=fetch.get("error"),
@@ -282,7 +292,10 @@ def status(portfolio, inbox, samples, count, rates, trackers, after_work):
 
 
 def question_state(q):
-    return [q["answerer"], q.get("escalated"), q.get("unattended")]
+    state = [q["answerer"], q.get("escalated"), q.get("unattended")]
+    if "rev" in q:
+        state.append(q["rev"])
+    return state
 
 
 def acknowledge(item, question=None):
@@ -293,7 +306,8 @@ def acknowledge(item, question=None):
         project.pop(item["id"], None)
     else:
         project[item["id"]] = item["state"]
-    if item["state"] == "cancelled" and project.get("state") == "in_progress":
+    if (item["state"] == "cancelled" and project.get("state") == "in_progress"
+            and not directives.occupying(d for d in directives.records() if d["root"] == item["root"])):
         # Cancellation may expose the same waiting receiver again.
         space = hc.Space(*hc.identity(item["root"]))
         lease = load(terminals.receiver(space))
@@ -369,6 +383,8 @@ def show_inbox(inbox, number):
     for n, project, q in inbox.user_questions():
         title = q.get("title") or " ".join(q["body"].splitlines())[:40]
         heading = f"{n}　{project}　{title}"
+        if "rev" in q:
+            heading += f'　第{q["rev"]}版'
         options = q.get("options", {})
         legacy = "title" not in q and q["scene"] != "cli_prompt" and not q.get("github_only")
         decision = bool(options) or legacy
@@ -378,6 +394,8 @@ def show_inbox(inbox, number):
             groups["判断" if decision else "作業"].append(f"{heading}　{elapsed}")
         elif str(n) == number:
             lines = [heading, q["body"]]
+            if q.get("account"):
+                lines.append(f'実行するアカウント　{q["account"]}')
             if q.get("prompt"):
                 lines.extend(["確認画面の文", q["prompt"]["text"]])
             lines.extend(f"{letter}　{label}" for letter, label in options.items())
@@ -467,6 +485,7 @@ def locked_command(args):
         # Append to the stored record without projecting policy changes onto pending questions.
         if args.id.isdecimal():
             item, q = directives.question(directives.records(), args.id, answered=True)
+            directives.check_rev(q, args.rev)
         else:
             item, q = find(directives.records(), args.id), None
         result = directives.correct(item, q, parse(args.file.read_text()))
@@ -526,6 +545,7 @@ def locked_command(args):
         return item
     if op in ("answer", "escalate"):
         item, q = directives.question(inbox.items, args.id)
+        directives.check_rev(q, args.rev)
         if op == "escalate":
             require(args.file or not (q.get("escalated") or q.get("unattended")), "already_notified")
             if args.file:
@@ -566,7 +586,7 @@ def locked_command(args):
             require(not PAUSE.exists(), "paused")
             return terminals.start(space, llm.manager(wakeup.cli(terminals.caller())))
         require(args.id not in portfolio.closing, "closing")
-        require(obs.state == "ready", "not_ready")
+        require(obs.assignable, "not_ready")
         goal, fingerprint, _ = inbox.goal(args.id)
         require(goal == "ok", goal)
         require(not PAUSE.exists(), "paused")
@@ -652,9 +672,10 @@ def manager_command(args, space, token, portfolio, observations):
                                 for d in items if d["state"] in directives.OPEN])
     if args.op == "wait":
         available, members, pr_states, readings = observations
+        parallel = any(d["state"] != "sent" for d in directives.occupying(items))
         busy = members is None or any(hc.status(t) in ("blocked", "error") or
-                                      (t["labels"]["mgr.kind"] == "persona" and hc.status(t) == "working")
-                                      for t in members)
+                                      (not parallel and t["labels"]["mgr.kind"] == "persona"
+                                       and hc.status(t) == "working") for t in members)
         offered = (data.get("handoff") or {}).get("state") == "offered"
         if pr_states and not args.collect:
             lease["polled"] = stamp()
@@ -690,6 +711,7 @@ def manager_command(args, space, token, portfolio, observations):
         require((data.get("handoff") or {}).get("state") != "offered", "offered")
         item = find(items, args.id.rsplit("-Q", 1)[0])
         q = find(item["questions"], args.id)
+        directives.check_rev(q, args.rev)
         directives.check_prompt(item, q, space)
         return item, q
     if args.op == "receive" and "-C" in args.id:
@@ -698,6 +720,7 @@ def manager_command(args, space, token, portfolio, observations):
     if args.op in ("answer", "withdraw", "keep", "receive"):
         answered = args.op == "receive" or (args.op == "withdraw" and args.answered)
         item, q = directives.question(items, args.id, answered=answered)
+        directives.check_rev(q, args.rev)
         if args.op == "receive":
             return directives.receive(item, q, space.me)
         if args.op != "answer":
@@ -717,9 +740,8 @@ def manager_command(args, space, token, portfolio, observations):
             ref, = targets
             prompt = directives.capture(space, ref, targets[ref])
         return directives.ask(item, args.scene, args.file.read_text(), args.target, policy,
-                              inbox.next_number, args.title, args.option, terminals=refs, due=args.due, prompt=prompt)
-    if item["state"] == "pr" and args.state == "accepted" and item["kind"] != "direct":
-        require(not any(d["state"] in directives.ACTIVE and d["kind"] != "direct" for d in items), "busy")
+                              inbox.next_number, args.title, args.option, terminals=refs, due=args.due, prompt=prompt,
+                              account=args.account, replace=args.replace, rev=args.rev)
     if args.state == "pr" and text(args.pr):
         repo = portfolio.project(key)["repo"]
         require(args.pr.lower().startswith(f"https://github.com/{repo.lower()}/pull/"))
@@ -928,7 +950,7 @@ def prompt_readings(space):
         for q in directives.pending(item):
             if q["scene"] != "cli_prompt":
                 continue
-            current = readings[q["id"]] = {}
+            current = readings[q["id"], q.get("rev", 1)] = {}
             for ref, start in q.get("terminals", {}).items():
                 if start.get("ended"):
                     continue

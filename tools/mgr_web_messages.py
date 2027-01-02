@@ -66,6 +66,10 @@ def command(args):
         require(args.number and args.file)
         r = load(path(args.number))
         require(r and r.get("waiting"), "not_waiting")
+        if "question" in r:
+            _, q = find(args.number)
+            require(q["id"] == r["question"], "changed")
+            directives.check_rev(q, args.rev)
         through = r.pop("read", None)
         require(through is not None, "read_first")
         body = args.file.read_text(encoding="utf-8")
@@ -102,6 +106,8 @@ def find(number):
 def revision(d, q):
     values = [q.get(k) for k in ("id", "number", "at", "scene", "title", "body", "web_note",
                                  "options", "target", "due", "github_only")]
+    if "rev" in q:
+        values.append(q["rev"])
     values.extend(d.get(k) for k in ("project", "root", "repo", "pr", "sha"))
     values.extend(c["id"] for c in d.get("corrections", []))
     return digest(json.dumps(values, sort_keys=True))

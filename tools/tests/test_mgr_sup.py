@@ -233,7 +233,7 @@ class Sandbox(unittest.TestCase):
         return key
 
     def ask(self, key, scene="spec_choice", **kwargs):
-        return self.mgr("ask", key, "--title", "確認", "--scene", scene, "--file", self.file, **kwargs)
+        return self.mgr("ask", key, "--title", "確認", "--scene", scene, "--account", "例", "--file", self.file, **kwargs)
 
     def answer(self, q, by="supervisor", **kwargs):
         return self.invoke("answer", q, "--by", by, "--file", self.file, **kwargs)
@@ -1492,6 +1492,183 @@ class TestDirectives(Sandbox):
     def direct(self, task="example", **kwargs):
         return self.mgr("direct", "--task", task, "--file", self.file, **kwargs)
 
+    def persona(self, state):
+        labels = dict(self.term("t2")["labels"], **{"mgr.kind": "persona"})
+        self.plain("t3")
+        self.edit("t3", labels=labels, status={"state": state, "app": "claude-code"})
+
+    def test_parallel_directives(self):
+        a = self.accepted()
+        self.persona("working")
+        self.assertTrue(self.project()["assignable"])
+        b = self.assign()["id"]
+        self.assertFalse(self.project()["assignable"])
+        self.assertEqual(self.assign(rc=1)["cause"], "not_ready")
+        self.assertEqual(self.mgr("wait", "--answers", "--collect")["event"], "none")
+        ev = self.receive()
+        self.assertEqual((ev["event"], ev["id"]), ("directive", b))
+        self.assertEqual(self.assign(rc=1)["cause"], "not_ready")
+        self.mgr("update", b, "--state", "accepted", "--task", "other")
+        self.file.write_text("question")
+        qa, qb = self.ask(a), self.ask(b)
+        self.assertEqual(self.project()["state"], "question")
+        self.assertTrue(self.project()["assignable"])
+        self.assertNotEqual(qa["number"], qb["number"])
+        replace = ("--scene", "spec_choice", "--title", "確認", "--file", self.file,
+                   "--account", "例", "--replace", str(qb["number"]))
+        self.assertEqual(self.mgr("ask", a, *replace, rc=1)["cause"], "transition")
+        revised = self.mgr("ask", b, *replace)
+        self.assertEqual((revised["number"], revised["rev"]), (qb["number"], 2))
+        c = self.correct(b)["correction_id"]
+        self.assertEqual(self.receive()["correction_id"], c)
+        put(self.file, dict(CHOICE, text="B"))
+        self.assertEqual(self.answer(str(qb["number"]), rc=1)["cause"], "question_changed")
+        self.invoke("answer", str(qb["number"]), "--by", "supervisor", "--file", self.file, "--rev", "2")
+        self.assertEqual(self.mgr("show", a)["state"], "question")
+        ev = self.receive()
+        self.assertEqual((ev["event"], ev["id"], ev["question_id"]), ("answer", b, qb["question_id"]))
+        self.mgr("receive", c)
+        self.mgr("receive", qb["question_id"], "--rev", "2")
+        self.mgr("update", b, "--state", "done", "--note", "B", "--decisions", "[]")
+        finish = ("update", a, "--state", "done", "--note", "A", "--decisions", "[]")
+        self.assertEqual(self.mgr(*finish, rc=1)["cause"], "question_open")
+        put(self.file, dict(CHOICE, text="A"))
+        self.answer(str(qa["number"]))
+        self.mgr("receive", qa["question_id"])
+        self.mgr(*finish)
+        f = {d["id"]: d["note"] for d in self.invoke("status")["finished"]}
+        self.assertEqual(f, {a: "A", b: "B"})
+
+    def test_reopen_before_receipt(self):
+        a = self.accepted()
+        self.register_pr(a)
+        self.ready()
+        b = self.assign()["id"]
+        self.mgr("update", a, "--state", "accepted", "--task", "example")
+        self.assertEqual(self.receive()["id"], b)
+
+    def test_incomplete_receipt_blocks_poll(self):
+        inbox = object.__new__(sup.directives.Inbox)
+        inbox.portfolio = SimpleNamespace(error=None)
+        sent = dict(state="sent", questions=[])
+        for other in (dict(state="sent"), dict(state="received"), dict(state="accepted", kind="direct")):
+            self.assertIsNone(inbox.poll([sent, dict(other, questions=[])], None, True, True, {}))
+
+    def test_parallel_guards(self):
+        self.accepted()
+
+        def update_lease(**changes):
+            put(self.lease, dict(read(self.lease), **changes))
+
+        self.ready()
+        self.assertFalse(self.project()["assignable"])   # old waiter
+        update_lease(code=terms.CODE)
+        self.assertTrue(self.project()["assignable"])
+        update_lease(answers=True)
+        self.assertFalse(self.project()["assignable"])
+        update_lease(answers=False)
+        d = self.direct("solo")["id"]
+        self.assertFalse(self.project()["assignable"])
+        self.file.write_text("q")
+        self.ask(d)
+        self.assertTrue(self.project()["assignable"])
+
+    def test_cancel_second(self):
+        self.accepted()
+        b = self.assign()["id"]
+        self.ready()
+        self.invoke("watch")
+        self.invoke("cancel", b)
+        w = read(self.state / "watch.json")
+        self.assertEqual(w["a"]["state"], "in_progress")
+        self.assertNotIn(b, w["a"])
+
+    def test_wake_question(self):
+        a = self.accepted()
+        self.file.write_text("q")
+        self.ask(a)
+        self.assign()
+        self.edit("t2", status={"state": "done", "app": "claude-code"})
+        self.assertEqual(self.project()["state"], "question")
+        put(self.observed, dict(read(self.observed), idle_at=portfolio.stamp(time.time() - 121)))
+        self.assertTrue(self.project()["wake_allowed"])
+
+    def combined_pair(self):
+        a = self.accepted()
+        b = self.assign()["id"]
+        self.assertEqual(self.receive()["id"], b)
+        self.mgr("update", b, "--state", "accepted", "--task", "example")
+        pr = self.register_pr(a)
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=pr["sha"]))
+        return a, b
+
+    def test_combined_merge(self):
+        a, b = self.combined_pair()
+        s = self.invoke("status")
+        self.assertEqual(len(s["waiting_user"]), 1)
+        self.assertEqual({d["task"] for d in s["projects"][0]["directives"]}, {"example"})
+        put(self.home / "pr.json", dict(state="MERGED"))
+        ev = self.receive()
+        self.assertEqual((ev["event"], ev["id"], ev["pr_state"]), ("pr", a, "merged"))
+        for key in (a, b):
+            self.mgr("update", key, "--state", "done", "--note", "result " + key, "--decisions", "[]")
+        f = {d["id"]: d["note"] for d in self.invoke("status")["finished"]}
+        self.assertEqual(f, {a: "result " + a, b: "result " + b})
+
+    def test_combined_web_correction(self):
+        a, b = self.combined_pair()
+        submit = """
+import mgr_web_messages as messages
+messages.schedule = lambda *args: None
+d, q = messages.find(1)
+messages.submit(1, dict(action="answer", id="reply", choice="a", text="", revision=messages.revision(d, q)))
+"""
+        subprocess.run([sys.executable, "-c", submit], cwd=TOOLS, env=self.env, check=True)
+        self.correct(b)
+        deliver = 'import mgr_web_messages as messages; messages.deliver(1, "reply")'
+        subprocess.run([sys.executable, "-c", deliver], cwd=TOOLS, env=self.env, check=True)
+        q = self.mgr("show", a)["questions"][-1]
+        self.assertIsNone(q["answer"])
+        self.assertEqual(q["reason"], "group_changed")
+
+    def test_combined_tabs_and_questions(self):
+        a, b = self.combined_pair()
+        put(self.file, dict(choice="a", quote="1 a"))
+        self.answer("1", "user")
+        self.mgr("receive", "1")
+        cid = self.correct(a)["correction_id"]
+        self.assertEqual(self.mgr("receive", "1", rc=1)["cause"], "closed")
+        self.mgr("receive", cid)
+        self.mgr("update", a, "--state", "accepted", "--task", "example")
+        self.file.write_text("続けますか？")
+        old = self.ask(b)["question_id"]
+        put(self.file, dict(text="はい", quote="はい"))
+        self.mgr("answer", old, "--file", self.file)
+        n = str(self.register_pr(a)["number"])
+        put(self.file, dict(choice="a", quote=n + " a"))
+        self.mgr("answer", n, "--file", self.file)
+        self.mgr("withdraw", old, "--answered", "--reason", "変更")
+        self.assertEqual(self.mgr("show", a)["questions"][-1]["reason"], "group_changed")
+        self.mgr("update", a, "--state", "accepted", "--task", "example")
+        n = str(self.register_pr(a)["number"])
+        self.file.write_text("変更しますか？")
+        new = self.ask(b)["question_id"]
+        self.mgr("withdraw", new, "--reason", "不要")
+        put(self.file, dict(choice="a", quote=n + " a"))
+        self.assertEqual(self.answer(n, "user", rc=1)["cause"], "closed")
+        self.assertEqual(self.mgr("answer", n, "--file", self.file, rc=1)["cause"], "closed")
+
+    def test_combined_correction(self):
+        a, b = self.combined_pair()
+        c = self.correct(b)["correction_id"]
+        self.assertIsNone(self.mgr("show", a)["questions"][-1]["answer"])
+        self.assertEqual(self.mgr("list")["answers_waiting"], [c])
+        self.assertEqual(self.receive()["reason"], "group_changed")
+        self.assertEqual(self.receive()["correction_id"], c)
+        self.mgr("receive", c)
+        self.mgr("update", a, "--state", "accepted", "--task", "example")
+        self.assertTrue(self.register_pr(a)["questions"][0]["closed"])
+
     def test_direct_questions(self):
         self.boot()
         key = self.direct()["id"]
@@ -1680,7 +1857,7 @@ messages.deliver(number, "reply")
         legacy = read(path)
         legacy.pop("corrections")
         put(path, legacy)
-        self.assertEqual(self.assign(rc=1)["cause"], "not_ready")
+        self.assertTrue(self.project()["assignable"])
         cid = self.correct(key, quote="原文\n続き")["correction_id"]
         self.assertEqual(cid, key + "-C1")
         self.assertEqual(self.mgr("list")["answers_waiting"], [cid])
@@ -1818,6 +1995,95 @@ messages.deliver(number, "reply")
             alerts = [c for c in changes if c["kind"] == "answer_waiting"]
             self.assertEqual([c["to"] for c in alerts if "held" not in c], [cid]*count)
 
+    def test_replace_question(self):
+        key = self.with_history(11)
+        args = ("ask", key, "--scene", "spec_choice", "--title", "確認", "--file", self.file)
+        first = self.mgr(*args, "--option", "進める", "--option", "戻す")
+        qid = first["question_id"]
+        self.assertEqual((first["number"], first["rev"]), (12, 1))
+        self.invoke("escalate", "12", "--file", self.file)
+        self.invoke("watch")
+        old = self.mgr("show", key)["questions"][-1]
+        self.assertEqual(sup.question_state(old), ["user", old["escalated"], None])
+        revised = self.mgr(*args, "--replace", qid, "--option", "戻す", "--option", "進める")
+        self.assertEqual(revised, dict(question_id=qid, number=12, rev=2, answerer="user"))
+        questions = self.mgr("show", key)["questions"]
+        self.assertEqual(len(questions), 12)
+        self.assertEqual(questions[-1]["previous"], [old])
+        self.assertNotIn("web_note", questions[-1])
+        self.assertTrue(questions[-1]["user_only"])
+        for count in (1, 0):
+            changes = self.invoke("watch", "--collect")["changes"]
+            self.assertEqual(sum(c["kind"] == qid for c in changes), count)
+        for number in ((), ("12",)):
+            self.assertIn("第2版", self.invoke("inbox", *number))
+        self.assertEqual(self.ask(key)["number"], 13)
+        put(self.file, dict(CHOICE, choice="a", quote="12 a"))
+        answer = ("answer", "12", "--file", self.file)
+        for error in (self.mgr(*answer, rc=1), self.answer(qid, "user", rc=1)):
+            self.assertEqual((error["cause"], error["rev"]), ("question_changed", 2))
+        self.assertEqual(self.invoke(*answer, "--by", "supervisor", "--rev", "2", rc=1)["cause"], "not_allowed")
+        self.assertIsNone(self.mgr("show", key)["questions"][-2]["answer"])
+        self.assertEqual(self.mgr(*answer, "--rev", "2")["answer"]["text"], "戻す")
+
+    def test_replace_before_escalate(self):
+        key = self.accepted()
+        args = ("ask", key, "--scene", "must_stop", "--option", "進める", "--option", "止める",
+                "--title", "確認", "--file", self.file, "--target")
+        qid = self.mgr(*args, "X")["question_id"]
+        self.invoke("watch", "--collect")
+        self.mgr(*args, "Y", "--replace", "1")
+        self.file.write_text("Xの説明")
+        before = self.mgr("show", key)
+        for ref, flags in (("1", ("--file", self.file)), (qid, ())):
+            error = self.invoke("escalate", ref, *flags, rc=1)
+            self.assertEqual((error["cause"], error["rev"]), ("question_changed", 2))
+        self.assertEqual(self.mgr("show", key), before)
+        self.assertIn(qid, [c["kind"] for c in self.invoke("watch", "--collect")["changes"]])
+        self.invoke("escalate", qid, "--rev", "2")
+        self.file.write_text("Yの説明")
+        q = self.invoke("escalate", "1", "--file", self.file, "--rev", "2")
+        self.assertEqual((q["target"], q["web_note"]), ("Y", "Yの説明"))
+
+    def test_replace_by_number(self):
+        key = self.accepted()
+        first = self.ask(key)
+        self.invoke("watch", "--collect")
+        args = ("ask", key, "--scene", "spec_choice", "--title", "確認", "--file", self.file,
+                "--account", "例", "--replace", "1")
+        for rev in (2, 3):
+            if rev == 3:
+                self.assertEqual(self.mgr(*args, rc=1)["cause"], "question_changed")
+            self.assertEqual(self.mgr(*args, "--rev", str(rev - 1))["rev"], rev)
+            changes = self.invoke("watch", "--collect")["changes"]
+            change, = [c for c in changes if c["kind"] == first["question_id"]]
+            self.assertEqual(change["to"], ["supervisor", None, None, rev])
+        q, = self.mgr("show", key)["questions"]
+        self.assertEqual([v.get("rev", 1) for v in q["previous"]], [1, 2])
+        put(self.file, dict(CHOICE, text="はい"))
+        self.invoke("answer", "1", "--by", "supervisor", "--file", self.file, "--rev", "3")
+        self.assertEqual(self.correct(1, rc=1)["cause"], "question_changed")
+        self.invoke("correct", "1", "--file", self.file, "--rev", "3")
+
+    def test_replace_rejected(self):
+        key = self.accepted()
+        other = self.direct()["id"]
+        foreign = self.ask(other)["question_id"]
+        self.ask(key)
+        self.ask(key)
+        self.mgr("withdraw", "2", "--reason", "不要")
+        put(self.file, dict(text="はい", quote="はい"))
+        self.mgr("answer", "3", "--file", self.file)
+        args = ("ask", key, "--scene", "other", "--title", "確認", "--file", self.file, "--account", "例")
+        before = self.mgr("show", key)
+        for ref, cause in ((foreign, "transition"), ("2", "closed"), ("3", "answered")):
+            self.assertEqual(self.mgr(*args, "--replace", ref, rc=1)["cause"], cause)
+            self.assertEqual(self.mgr("show", key), before)
+        pr = self.register_pr(key)
+        self.assertNotIn("account", pr["questions"][-1])
+        self.assertEqual(self.mgr(*args, "--replace", str(pr["number"]), rc=1)["cause"], "transition")
+        self.assertEqual(self.mgr("show", key)["questions"], pr["questions"])
+
     def test_numbered_inbox(self):
         key = self.with_history(11)
         self.file.write_text("確認してください。\n続き")
@@ -1827,7 +2093,12 @@ messages.deliver(number, "reply")
                         ("--title", "確認", "--option", "一つ")):
             self.assertEqual(self.mgr(*args, *invalid, rc=1)["cause"], "invalid")
         self.assertEqual(self.mgr(*args, "--title", "方針", *options)["number"], 12)
-        self.assertEqual(self.mgr(*args, "--title", "入力")["number"], 13)
+        work = (*args, "--title", "入力")
+        self.assertEqual(self.mgr(*work, rc=1)["missing"], ["account"])
+        for invalid in (" ", "例\n別"):
+            self.assertEqual(self.mgr(*work, "--account", invalid, rc=1)["cause"], "invalid")
+        self.assertEqual(self.mgr(*work, "--account", "例")["number"], 13)
+        self.assertIn("続き\n実行するアカウント　例", self.invoke("inbox", "13"))
         due = portfolio.stamp(time.time()+3600)
         q = self.mgr(*args, "--title", "手順", *options, "--target", "対象", "--due", due)
         self.assertEqual(q["number"], 14)
@@ -2010,9 +2281,8 @@ messages.deliver(number, "reply")
         self.assertEqual(self.mgr("answer", qid, "--file", self.file, rc=1)["cause"], "closed")
         self.assertEqual(self.answer(qid, "user", rc=1)["cause"], "closed")
         self.assertEqual(self.receive()["reason"], "sha_changed")
-        self.assertEqual(self.mgr("update", key, "--state", "accepted", "--task", "example", rc=1)["cause"], "busy")
-        self.invoke("cancel", other["id"])
         self.mgr("update", key, "--state", "accepted", "--task", "example")
+        self.assertEqual(self.mgr("show", other["id"])["state"], "sent")
         self.assertNotEqual(self.register_pr(key)["questions"][-1]["id"], qid)
 
     def test_gh_error_categories(self):
@@ -2120,7 +2390,7 @@ test ! -f"""))
         key = self.accepted()
         self.ask(key, "unknown", rc=1)
         self.ask(key, "must_stop", rc=1)
-        qid = self.mgr("ask", key, "--title", "確認", "--scene", "must_stop", "--target", "operation",
+        qid = self.mgr("ask", key, "--title", "確認", "--scene", "must_stop", "--target", "operation", "--account", "例",
                        "--file", self.file)["question_id"]
         self.assertEqual(self.project()["state"], "question")
         put(self.file, dict(CHOICE, text="decision"))
@@ -2617,7 +2887,7 @@ for arg in "$@"; do'''.replace("COMMAND", command)))
 
     def test_manager_identity_and_handoff(self):
         key = self.accepted()
-        qid = self.mgr("ask", key, "--title", "確認", "--scene", "must_stop", "--target", "example",
+        qid = self.mgr("ask", key, "--title", "確認", "--scene", "must_stop", "--target", "example", "--account", "例",
                        "--file", self.file)["question_id"]
         put(self.file, dict(text="ok", quote="ok"))
         self.edit("t2", pid=-1)
@@ -2640,18 +2910,15 @@ for arg in "$@"; do'''.replace("COMMAND", command)))
         key = self.accepted()
         self.mgr("update", key, "--state", "pr", "--title", "変更", "--pr", "https://github.com/example/project/pull/5",
                  "--sha", self.git(self.root, "rev-parse", "HEAD"), "--decisions", "[]")
+        put(self.home / "pr.json", dict(state="OPEN", headRefOid=self.git(self.root, "rev-parse", "HEAD")))
         self.ready()
         other = self.assign()
-        self.mgr("update", key, "--state", "accepted", "--task", "example", rc=1)
-        self.assertEqual(self.mgr("show", key)["state"], "pr")
-        self.invoke("cancel", other["id"])
+        event = self.receive()
+        self.assertEqual((event["event"], event["id"]), ("directive", other["id"]))
         self.mgr("update", key, "--state", "accepted", "--task", "example")
-        # A pre-existing inconsistent inbox must not start another task.
-        from mgr_directives import Inbox
-        inbox = object.__new__(Inbox)
-        inbox.portfolio = portfolio.Portfolio.__new__(portfolio.Portfolio)
-        inbox.portfolio.error = None
-        self.assertIsNone(inbox.poll([dict(state="accepted", questions=[]), other], None, True, True, {}))
+        self.assertEqual(self.mgr("show", key)["state"], "accepted")
+        self.assertEqual(self.mgr("show", other["id"])["state"], "received")
+        self.assertEqual(self.assign(rc=1)["cause"], "not_ready")
 
     def test_unused_link(self):
         self.setup_home()
@@ -2915,7 +3182,9 @@ class TestApprovalAndLifecycle(Sandbox):
         sha = self.git(self.root, "rev-parse", "HEAD")
         issue = "https://github.com/example/project/issues/2"
         self.mgr(*args, "--sha", sha, "--issue", issue.replace("project", "other"), rc=1)
-        d = self.mgr(*args, "--sha", sha, "--issue", issue)
+        self.assertEqual(self.mgr(*args, "--sha", sha, rc=1)["missing"], ["account"])
+        d = self.mgr(*args, "--sha", sha, "--issue", issue, "--account", "例")
+        self.assertIn("実行するアカウント　例", self.invoke("inbox", str(d["number"])))
         self.assertEqual(d["issue"], issue)
         q = d["questions"][0]
         self.assertTrue(q["github_only"])
@@ -3205,7 +3474,8 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
             labels = dict(self.term("t2")["labels"], **{"mgr.kind": "persona"})
             self.plain(address, labels=labels, status=status, turn=0)
             args.extend(["--terminal", terms.hc.ref(self.term(address))])
-        return self.mgr(*args)["question_id"]
+        self.assertEqual(self.mgr(*args, rc=1)["missing"], ["account"])
+        return self.mgr(*args, "--account", "例")["question_id"]
 
     def collect(self):
         return self.mgr("wait", "--collect")
@@ -3220,10 +3490,10 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.plain("t3", labels=labels, status=status)
         self.put(screen=screen)
         self.mgr("ask", key, "--scene", "cli_prompt", "--terminal", terms.hc.ref(self.term("t3")),
-                 "--title", "確認", "--file", self.file, *flags)
+                 "--title", "確認", "--file", self.file, "--account", "例", *flags)
         return self.mgr("show", key)["questions"][-1]
 
-    def apply_screen(self, qid, rc=0, during=None):
+    def apply_screen(self, qid, rc=0, during=None, rev=1):
         def delay(seconds):
             self.assertEqual(seconds, 3.5)
             with (self.state / "state.lock").open("a") as lock:
@@ -3245,12 +3515,25 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
             clock.sleep.side_effect = delay
             space = sup.hc.Space.current(with_title=False)
             try:
-                result = sup.manager_loop(sup.arguments(["apply", qid], True), space)
+                result = sup.manager_loop(sup.arguments(["apply", qid, "--rev", str(rev)], True), space)
             except sup.hc.Failure as error:
                 self.assertEqual(error.rc, rc, error.data)
                 return error.data
             self.assertEqual(rc, 0)
             return result
+
+    def test_replace_before_apply(self):
+        key = self.accepted()
+        qid = self.screen_question(key, self.claude)["id"]
+        self.screen_question(key, self.codex, "codex", "--replace", qid)
+        put(self.file, dict(choice="a", quote="a"))
+        self.invoke("answer", qid, "--by", "user", "--file", self.file, "--rev", "2")
+        for op in (("withdraw", qid, "--answered", "--reason", "不要"), ("receive", qid)):
+            self.assertEqual(self.mgr(*op, rc=1)["cause"], "question_changed")
+        self.mgr("receive", qid, "--rev", "2")
+        self.assertEqual(self.mgr("apply", qid, rc=1)["cause"], "question_changed")
+        self.assertFalse(self.calls("hc", "keys"))
+        self.assertEqual(self.apply_screen(qid, rev=2)["result"], "pressed")
 
     def test_prompt_quote(self):
         key = self.accepted()
@@ -3497,9 +3780,20 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertEqual(self.collect()["reason"], "age")
         self.assertEqual(self.collect()["event"], "none")
 
+    def test_replace_before_recheck(self):
+        key = self.accepted()
+        qid = self.ask(key)["question_id"]
+        self.mgr("ask", key, "--title", "確認", "--scene", "other", "--file", self.file,
+                 "--account", "例", "--due", portfolio.stamp(time.time()-60), "--replace", qid)
+        self.assertEqual(self.collect()["reason"], "due")
+        for op in (("withdraw", "1", "--reason", "不要"), ("keep", qid)):
+            self.assertEqual(self.mgr(*op, rc=1)["cause"], "question_changed")
+        self.mgr("keep", qid, "--rev", "2")
+        self.mgr("withdraw", "1", "--reason", "不要", "--rev", "2")
+
     def test_due_and_age(self):
         key = self.accepted()
-        args = ["ask", key, "--title", "確認", "--scene", "spec_choice", "--file", self.file, "--due"]
+        args = ["ask", key, "--title", "確認", "--scene", "spec_choice", "--file", self.file, "--account", "例", "--due"]
         self.mgr(*args, "invalid", rc=1)
         qid = self.mgr(*args, portfolio.stamp(time.time()-60))["question_id"]
         self.assertEqual(self.collect()["reason"], "due")
@@ -3572,7 +3866,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
         self.assertEqual(self.collect()["pr_state"], "merged")
         self.mgr("update", key, "--state", "accepted", "--task", "other")
         for received in (False, True):
-            qid = self.mgr("ask", key, "--title", "確認", "--scene", "must_stop", "--target", "change",
+            qid = self.mgr("ask", key, "--title", "確認", "--scene", "must_stop", "--target", "change", "--account", "例",
                            "--file", self.file)["question_id"]
             put(self.file, dict(text="yes", quote="original"))
             self.answer(qid, "user")
@@ -3651,7 +3945,7 @@ if os.getenv("FAIL_BEFORE_QUEUE"):
 
     def test_receipt_survives_other_questions(self):
         key = self.accepted()
-        approval = self.mgr("ask", key, "--title", "確認", "--scene", "must_stop", "--target", "change",
+        approval = self.mgr("ask", key, "--title", "確認", "--scene", "must_stop", "--target", "change", "--account", "例",
                             "--file", self.file)["question_id"]
         put(self.file, dict(text="yes", quote="original"))
         self.answer(approval, "user")
@@ -4275,7 +4569,7 @@ class TestRecheckOrder(unittest.TestCase):
     def poll(self, unknown=False, consume=True):
         readings = {}
         if unknown is not None:
-            readings["question"] = {"ref": dict(identity_mismatch=True) if unknown else dict(status="blocked", turn=0)}
+            readings["question", 1] = {"ref": dict(identity_mismatch=True) if unknown else dict(status="blocked", turn=0)}
         return self.inbox.poll([self.item], None, False, True, {}, consume=consume, readings=readings)
 
     def keep(self):
@@ -4287,7 +4581,7 @@ class TestRecheckOrder(unittest.TestCase):
         live = dict(turn=0, status="blocked")
 
         def read(first, other=live):
-            readings = {"question": {"ref": first, "other": other}}
+            readings = {("question", 1): {"ref": first, "other": other}}
             return self.inbox.poll([self.item], None, False, True, {}, readings=readings)
 
         for _ in range(3):
@@ -4320,7 +4614,7 @@ class TestRecheckOrder(unittest.TestCase):
                     self.assertIn("保留中", data["hint"])
                     self.assertNotIn("receive", data["hint"])
                 else:
-                    self.assertEqual(data["hint"], "mgr-hc directive receive <質問ID>")
+                    self.assertEqual(data["hint"], "mgr-hc directive receive <質問ID> --rev <show で照合した質問の rev（なければ1）>")
 
     def test_held_alert_threshold(self):
         from types import SimpleNamespace
@@ -4471,11 +4765,19 @@ class TestRecheckOrder(unittest.TestCase):
                 self.keep()
                 self.assertIsNone(self.poll(True))
 
+    def test_replace_during_prompt_read(self):
+        self.start()
+        self.q["rev"] = 2
+        finished = {"ref": dict(finished=True)}
+        for rev, expected in ((1, None), (2, "closed")):
+            result = self.inbox.poll([self.item], None, False, True, {}, readings={("question", rev): finished})
+            self.assertEqual(result and result["event"], expected)
+
     def test_end_before_collection(self):
         self.start(0)
         self.assertEqual(self.poll(consume=False)["reason"], "due")
         result = self.inbox.poll([self.item], None, False, True, {},
-                                 readings={"question": {"ref": dict(finished=True)}})
+                                 readings={("question", 1): {"ref": dict(finished=True)}})
         self.assertEqual(result["event"], "closed")
         self.assertIsNone(self.poll())
         self.assertIsNone(self.q["answer"])

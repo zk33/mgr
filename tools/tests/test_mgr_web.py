@@ -24,7 +24,7 @@ class TestWeb(unittest.TestCase):
 
     def test_read_only(self):
         question = dict(scene="other", at="1", answer=None, body="<script>\n1. one\n2. two",
-                        web_note="補足", options={"a": "yes", "b": "no"})
+                        web_note="補足", rev=2, account="<例>", options={"a": "yes", "b": "no"})
         item = dict(state="question", project="example", questions=[question])
         portfolio = SimpleNamespace(closing=set(), policy={"supervisor_answers": []})
         with TemporaryDirectory() as tmp, patch.object(sup.directives, "WEB", Path(tmp)), \
@@ -34,6 +34,8 @@ class TestWeb(unittest.TestCase):
             status, html = web.render(inbox.user_questions(), "1", True)
             save.assert_not_called()
         self.assertEqual(status, 200)
+        self.assertIn("実行するアカウント　&lt;例&gt;", html)
+        self.assertIn("第2版", html)
         self.assertIn("補足</p><details><summary>元の質問", html)
         self.assertIn("&lt;script&gt;", html)
         self.assertIn('<li value="2">two</li></ol>', html)
@@ -120,6 +122,19 @@ class TestMessages(unittest.TestCase):
         with self.assertRaises(sup.hc.Failure):
             messages.submit(1, dict(action="undo", id="second"))
 
+    def test_replace(self):
+        messages.submit(1, self.data)
+        self.q.update(rev=2)
+        messages.deliver(1, "first")
+        self.assertEqual(messages.load(messages.path(1))["failure"], "changed")
+        with self.assertRaises(sup.hc.Failure) as error:
+            messages.submit(1, dict(self.data, id="stale"))
+        self.assertEqual(error.exception.data["cause"], "changed")
+        self.assertIsNone(self.q["answer"])
+        messages.submit(1, dict(self.data, id="new", revision=messages.revision(self.d, self.q)))
+        messages.deliver(1, "new")
+        self.assertEqual(self.q["answer"]["web_id"], "new")
+
     def test_changes(self):
         messages.submit(1, self.data)
         self.q.update(web_note="変更")
@@ -180,6 +195,103 @@ class TestMessages(unittest.TestCase):
         answer = self.q["answer"]
         self.assertEqual((answer["by"], answer["via"], answer["choice"]), ("user", "web", "a"))
         self.assertGreater(answer["at"], correction["at"])
+
+    def test_combined_approval(self):
+        self.prepare_merge()
+        phases = {"web": ("before", "submitted", "undo", "answered", "received"),
+                  "supervisor": ("before", "answered", "received"), "manager": ("before", "received")}
+        number = 0
+        for via, steps in phases.items():
+            for side in ("owner", "peer"):
+                for phase in steps:
+                    number += 1
+                    with self.subTest(via=via, side=side, phase=phase):
+                        self.check_combined_approval(number, via, side, phase)
+
+    def check_combined_approval(self, number, via, side, phase):
+        directives = sup.directives
+        portfolio = SimpleNamespace(closing={}, policy={"supervisor_answers": []})
+        q = dict(self.q, number=number)
+        owner = dict(self.d, task="shared", questions=[q])
+        peer = dict(owner, id="peer", state="accepted", questions=[])
+        items = [owner, peer]
+        q["merge_group"] = directives.merge_group(owner, items, registering=True)
+        data = dict(self.data, revision=messages.revision(owner, q))
+
+        def view():
+            return directives.Inbox(portfolio, read_only=True).items
+
+        def find(n):
+            d = view()[0]
+            return d, d["questions"][0]
+
+        with patch.object(directives, "records", return_value=items), \
+                patch.object(directives, "WEB", messages.FILES), \
+                patch.object(directives, "query_pr", return_value=("open", None)), \
+                patch.object(messages, "find", find):
+            if phase != "before":
+                if via == "web":
+                    messages.submit(number, data)
+                    if phase not in ("submitted", "undo"):
+                        messages.deliver(number, data["id"])
+                else:
+                    file = messages.FILES / "reply"
+                    file.write_text(json.dumps(dict(choice="a", quote=f"{number} a")))
+                    args = SimpleNamespace(by="user", file=file,
+                                           pr_checks=directives.answer_checks(str(number)))
+                    directives.answer(owner, q, args, {}, "manager" if via == "manager" else None)
+                if phase == "received" and via != "manager":
+                    directives.receive(owner, q, "manager")
+            self.correct(owner if side == "owner" else peer)
+            if phase == "undo":
+                messages.submit(number, dict(action="undo", id=data["id"]))
+            if phase in ("submitted", "undo"):
+                messages.deliver(number, data["id"])
+                self.assertEqual(messages.load(messages.path(number))["restored"], data)
+            if phase == "before" and via == "web":
+                with self.assertRaises(sup.hc.Failure):
+                    messages.submit(number, data)
+            self.assertEqual(view()[0]["questions"][0]["reason"], "group_changed")
+            self.assertFalse(directives.pending(owner))
+            self.assertFalse(directives.outstanding(items))
+            self.assertFalse(directives.carry_over(owner, "successor"))
+            with self.assertRaises(sup.hc.Failure) as error:
+                directives.question(view(), str(number), answered=bool(q["answer"]))
+            self.assertEqual(error.exception.data["cause"], "closed")
+            if phase in ("answered", "received"):
+                self.assertEqual(q["answer"]["via"], via)
+            else:
+                self.assertIsNone(q["answer"])
+
+    def test_combined_changes(self):
+        self.prepare_merge()
+        d = sup.directives
+        self.d["task"] = "shared"
+        peer = dict(self.d, id="peer", state="accepted", questions=[])
+        items = [self.d, peer]
+        group = d.merge_group(self.d, items, registering=True)
+        self.q["merge_group"] = group
+        for change in (dict(state="failed"), dict(task="different"), dict(root="other")):
+            self.assertNotEqual(group, d.merge_group(self.d, [self.d, dict(peer, **change)]))
+        for extra in (dict(task="different"), dict(kind="direct"), dict(root="other")):
+            unrelated = dict(peer, id="other", **extra)
+            self.correct(unrelated)
+            self.assertEqual(group, d.merge_group(self.d, items + [unrelated]))
+        peer["state"] = "question"
+        with self.assertRaises(sup.hc.Failure) as error:
+            d.merge_group(self.d, items, registering=True)
+        self.assertEqual(error.exception.data["cause"], "group_not_ready")
+        peer["state"] = "accepted"
+        d.correct(peer, None, dict(text="修正", quote="直して"))
+        with self.assertRaises(sup.hc.Failure) as error:
+            d.merge_group(self.d, items, registering=True)
+        self.assertEqual(error.exception.data["cause"], "corrections_waiting")
+        self.q["answer"] = dict(choice="c")
+        d.check_merge_group(self.d, items, True)
+        self.assertTrue(d.waiting(self.q))
+        self.q["answer"] = dict(choice="a")
+        d.check_merge_group(self.d, items, True)
+        self.assertFalse(d.waiting(self.q))
 
     def test_correction_restores_comment(self):
         self.q.update(scene="other")
@@ -260,16 +372,30 @@ class TestMessages(unittest.TestCase):
         messages.command(SimpleNamespace(action=None, number=None, file=None))
         reply = messages.FILES / "reply"
         reply.write_text("返事")
-        messages.command(SimpleNamespace(action="reply", number=1, file=reply))
+        messages.command(SimpleNamespace(action="reply", number=1, rev=1, file=reply))
         self.assertFalse(messages.waiting())
         self.assertEqual(messages.load(messages.path(1))["unread"], 2)
         self.assertIsNone(self.q["answer"])
+
+    def test_replace_before_reply(self):
+        messages.submit(1, dict(action="comment", text="質問", id="comment", revision=self.data["revision"]))
+        messages.command(sup.arguments(["web"], False))
+        self.q.update(rev=2)
+        reply = messages.FILES / "reply"
+        reply.write_text("返事")
+        args = ["web", "reply", "1", "--file", str(reply)]
+        with self.assertRaises(sup.hc.Failure) as error:
+            messages.command(sup.arguments(args, False))
+        self.assertEqual(error.exception.data["cause"], "question_changed")
+        self.assertEqual(messages.waiting(), [1])
+        messages.command(sup.arguments([*args, "--rev", "2"], False))
+        self.assertFalse(messages.waiting())
 
     def test_followup_during_reply(self):
         self.q["scene"] = "other"
         revision = messages.revision(self.d, self.q)
         read = SimpleNamespace(action=None, number=None, file=None)
-        reply = SimpleNamespace(action="reply", number=1, file=messages.FILES / "reply")
+        reply = SimpleNamespace(action="reply", number=1, rev=1, file=messages.FILES / "reply")
         reply.file.write_text("返事")
         messages.submit(1, dict(action="comment", text="最初", id="start", revision=revision))
         for attached in (False, True):
@@ -482,7 +608,7 @@ class TestDaily(unittest.TestCase):
         self.assertEqual(len(entry["messages"]), 1)
         reply = messages.FILES / "reply"
         reply.write_text("返事の文")
-        messages.command(SimpleNamespace(action="reply", number=1, file=reply))
+        messages.command(SimpleNamespace(action="reply", number=1, rev=1, file=reply))
         self.assertIn("返事の文", page())
         messages.submit(1, dict(action="reopen", revision=rev, id="again", base="check"))
         messages.submit(1, data)

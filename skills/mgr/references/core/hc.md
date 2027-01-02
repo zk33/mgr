@@ -123,10 +123,10 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 [対象の manager](manager.md#統括役からの依頼) 本人だけが自分の root で使う。本人確認できなければ止まる。以下の略記には `mgr-hc directive` を付ける。`list` の `directives` と `show <ID>` で状態を復元する。
 
 - `wait` は [背景の待機](#背景の待機) に従い1つ。`wait --answers` は新しい依頼を受けず、`ready` にせずに回答・訂正・PR の結果・質問に関する通知を待つ。戻ったら `event` と `id`、必要なら `question_id` を見て、`directive`（受領）、`answer`、`correction`、`pr`、`closed`、`recheck` は `show <ID>` で照合して処理する。`unattended` は[登録後の通知](manager.md#登録してから尋ねる)に従う。`stop` による `stopped` では受領処理をしない。
-- `event: unasked`（通常の受付で既定5分後、同じ停止につき1回、`id` は依頼 ID、`question_id` は `null`）や統括役からの定型の確認（`mgr-hc directive list` の促し）は回答でも承認でもない。`list` と `show <ID>` で依頼を確認し、ユーザーの答えや操作を待っているなら[未登録の分を登録する](manager.md#登録してから尋ねる)。それ以外は作業を続けるか、CI など待っているものを確認して受付を張り直す。
+- `event: unasked`（通常の受付で既定5分後、同じ停止につき1回、`id` は依頼 ID、`question_id` は `null`）や統括役の定型確認（`mgr-hc directive list` の促し）は回答でも承認でもない。`list` と `show <ID>` で進行中の全依頼を確認し、本人の答えや操作待ちなら[未登録の分を登録する](manager.md#登録してから尋ねる)。他は作業続行か、CI 等の待ちを確認して受付を張り直す。
 - `stop` が `stop_timeout`（終了コード3）なら受付は未停止として扱い、直接の作業も転生も始めない。通信中の `wait` は通信後に抜ける。バックグラウンドの `wait` の終了を確かめてから `stop` を再実行し、`stopped` を確認する。
 - `update <ID> --state accepted --task <タスク名>` か、受領を断るなら `declined --note <理由>`。以後は失敗時に `failed --note <理由> --decisions <JSON>`、完了時に `done --note <結果1行と証拠の場所> --decisions <JSON>`。対応する issue があれば accepted・pr・done・failed の更新に `--issue <URL>` を付ける。
-- `done`・`failed` への更新や `pr` から `accepted` への変更が `cause: answers_waiting` で拒否されたら、`question_ids` の各回答を[照合・記録して受け取る](#回答の受け取り)。実行前に前提が変わった場合は[回答後の取り下げ](#質問の見直し)もできる。保留中は解消を待つ。未受領分を解消してから更新し直し、閉じた PR や差し替え前の版への承認は使わない。
+- `done`・`failed` への更新や `pr` → `accepted` で `cause: answers_waiting` なら、`question_ids` の各回答を[照合・記録して受け取る](#回答の受け取り)。実行前に前提が変われば[回答後の取り下げ](#質問の見直し)もできる。保留中は解除を待ち、未受領分を解消後に再更新。閉じた PR や差し替え前の版への承認は使わない。
 - `cause: corrections_waiting` なら `correction_ids` を[受け取って](#訂正の受け取り)からやり直す。
 
 ### 質問の登録と回答のコマンド
@@ -135,28 +135,30 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 
 - `received` なら[起票と記録](manager.md#統括役からの依頼)を済ませ、`update <ID> --state accepted --task <タスク名>` の後に登録する。受けるかどうかが問題なら尋ねずに `update <ID> --state declined --note <理由>`。
 - 直接の仕事は `direct --task <タスク名> --file <経緯>` の `id` に登録する。マージ確認は `--task '<タスク名> PR<番号>'` の別記録に置く。作業が残らない記録は、ほかが回答・PR 待ちでも `done` にする。後の質問は同名で作り直す。
-- `accepted`・`question` ではそのまま `ask` を使う。未回答が残る間は `question`、回答・取り下げ・自動終了で全件解消すると `accepted` に戻る。
-- `pr` のマージ確認は登録済み。依頼の別の質問は `update <ID> --state accepted --task <タスク名>` で戻してから登録する。別の依頼が進行中で戻せない間は尋ねない。
-- ユーザーのマージ待ちは `update <ID> --state pr --title <題名> --pr <URL> --sha <head SHA> --decisions <JSON>` でマージ確認を置く。選択肢は自動で付く（`github_only` は作業）。`ask --scene merge_approval` と、旧形式の `question` にある同場面への回答は `use_pr` で拒否される。旧質問があれば `withdraw` で取り下げ、検査済みの版を上記の更新で登録する。本番 deploy が伴えば `--note` に明記する。`github_only: true` なら「マージして」と言われても回答登録やマージをせず、ユーザーに GitHub でのマージを案内する。manager が合格後そのままマージする場合は pr にしない。
+- `accepted`・`question` で `ask` を使う。未回答が残れば `question`、回答・取り下げ・自動終了で全件解消すれば `accepted`。
+- `pr` のマージ確認は登録済み。依頼の別の質問は `update <ID> --state accepted --task <タスク名>` で戻してから登録する。
+- 本人のマージ待ちは `update <ID> --state pr --title <題名> --pr <URL> --sha <head SHA> --decisions <JSON>` で登録。選択肢は自動（`github_only` は作業）。`ask --scene merge_approval` と旧 `question` の同場面への回答は `use_pr` で拒否。旧質問は `withdraw` し、検査済みの版を上記で登録。本番 deploy は `--note` に明記。`github_only: true` は依頼されても回答登録・マージ禁止。本人に GitHub でのマージを案内。合格後 manager がマージするなら pr にしない。
 - pr・done・failed は `--decisions` 必須。B の判断を JSON 配列（各件に `what`、`why`、`impact`、`revert`）かそのファイルのパスで渡す。判断がなければ `--decisions '[]'`。`missing` は補い再実行する。
 - マージ確認以外は[場面の表](autonomy.md#自動での判断)に従い `ask <ID> --scene <キー> --title <題名> [--option <文言> ...] --file <本文>`。操作承認は1件に絞り版や SHA まで指定する（`must_stop` は `--target` 必須）。
-- `cli_prompt` は確認端末ごとに1件、`--terminal <ref>` 必須。画面の文と選択肢はツールが付ける。本文に操作、対象（画面にないスクリプトの中身等も）、理由、許可の影響と復元可否、断った場合の進め方を書く。認証情報が映れば `--no-screen` を付け、値は書かない。
-- 題名は40字以内。判断は選択肢を2〜4個、作業はなし。`cli_prompt` に `--option` は付けない。`--title` と `--option` は各1行で番号や記号を付けない。
-- その件だけで分かるよう、場面、現状、各案の影響、推奨案と理由、全手順を書く。
-- 作業には時刻・期限を付けず、待機の要否を手順内で確かめられるようにし、遅れの影響は事実だけを書く。
-- 内部 ID は伏せ、登録結果の `number` を示す。内容・対象の修正は取り下げて新規採番。判断の期限は `--due <時差付きの ISO 8601 日時>` で指定し、[作業に応じた受付](manager.md#統括役からの依頼)で待つ。
-- `2a` は番号2の a（行順・内部 ID 末尾は不可）。`14 a、12 b` は空白区切りも可。`14a`・全角・大文字も同じ。先頭の Q は無視。番号なし・言葉だけでも対象と選択が一意なら受け、曖昧なら聞き直す。「全部OK」は不可。`quote_mismatch` は原文を変えず聞き直す。
-- `cli_prompt`・`github_only` を除き、このタブの回答は1件ずつ `answer <番号> --file <JSON>` で記録・受領し、先着を上書きしない。各 `quote` に同じ返答全文を原文で入れる。`choice` は選択肢の記号、`text` は補足。該当なしは `choice` を `other`、選択肢なしは `choice` を省き、両方とも `text` 必須。
+- `cli_prompt` は確認端末ごとに1件、`--terminal <ref>` 必須。画面の文と選択肢は自動。本文に操作、対象（画面にないスクリプトの中身等も）、理由、許可の影響と復元可否、断った場合の進め方を書く。認証情報が映れば `--no-screen` を付け、値は書かない。
+- `--title` は40字以内。`--option` は判断で2〜4個、作業・`cli_prompt` では省略。各1行、番号・記号なし。
+- その件だけで分かるよう場面、現状、各案の影響、推奨案と理由、全手順を書く。
+- 作業・`cli_prompt`・`github_only` の `pr` は `--account <サービスか機器と確認済みのアカウント名>` 必須。
+- 作業は時刻・期限なし。待機の要否を手順で確かめられるようにし、遅れの影響は事実だけを書く。
+- 内部 ID は伏せ、`number` と第2版から版も示す。マージ確認以外の未回答は全項目付きの `ask --replace <質問ID>` で修正（同番号）。判断期限は `--due <時差付きの ISO 8601 日時>`。[作業に応じた受付](manager.md#統括役からの依頼)で待つ。
+- 第N版の操作は `--rev N`（既定1、回答は見せた版）。`question_changed` は再確認し回答は聞き直す。
+- `2a` は番号2の a（行順・内部 ID 末尾は不可）。`14 a、12 b`（空白区切り・全角・大文字も可、先頭の Q は無視）。番号なし・言葉だけでも対象と選択が一意なら受け、曖昧なら聞き直す。「全部OK」は不可。`quote_mismatch` は原文を変えず聞き直す。
+- `cli_prompt`・`github_only` を除き、このタブの回答は1件ずつ `answer <番号> --file <JSON>` で記録・受領し、先着は上書き禁止。各 `quote` は同じ返答原文の全文。`choice` は記号、`text` は補足。該当なし（`choice` は `other`）と選択肢なし（`choice` 省略）は `text` 必須。
 
 ### 回答の受け取り
 
-受付結果に `answer` が出ただけでは受け取りにならない。中断後や `answers_waiting` が出たとき（引数なしの `mgr-hc` も含む）は `list` で質問 ID を依頼に対応付ける。
+受付の `answer` だけでは未受領。中断後や `answers_waiting` 時（引数なしの `mgr-hc` も）は `list` で質問 ID と依頼を照合。
 
 1. `show <依頼ID>` の `verified: true` を確認し、回答者、入口（`answer.via`。`web` は画面からの本人の回答）、質問、対象、版を照合する。質問に `closed` があれば実行しない。`pr_notice: unverified_close` なら[保留中の回答](#質問の見直し)として通知を待つ。
 2. 該当タスクの `chat.md` に回答者、回答の原文、対象、次の扱い（実行待ち、再確認など）を残す。
-3. 未受領（`received_at: null` または旧記録で未配送）なら現在の manager が `receive <質問ID>` を実行し、`received_at` と `received_by` を確認する。再実行でも受領は重複せず、依頼の状態は変わらない。
+3. 未受領（`received_at: null` または旧記録で未配送）なら現 manager が `receive <質問ID> --rev N`（N は照合済みの `rev`、既定1）。`received_at` と `received_by` を確認。再実行でも重複せず状態不変。
 
-受け取りと実行は分ける。マージを許すのは該当するマージ確認の a だけ（選択肢のない旧確認は原文で判断）。マージ確認の b・c・`other` と作業の返答は何も許可しない。範囲外、曖昧、対象変更なら進めず聞き直す。`list` で依頼に `carry_over: true` があれば、前任が対象付きの回答（承認とは限らない）を受け取った後に manager の `update` が成功していない。別の質問の登録・回答・取り下げ・自動終了では実行待ちは終わらない。旧記録で `received_at` がなく `delivered: true` なら受け取り不明。どちらも履歴・タスク記録・実際の PR 等と照合し、未実行と確かめた操作だけを続ける。実行直前に再び `show` で質問に `closed` がないことと未受領の訂正がないことを確かめ、マージ直前には PR の URL、head SHA、状態も照合する。
+受領と実行は分ける。マージを許すのは該当するマージ確認の a だけ（選択肢のない旧確認は原文で判断）。マージ確認の b・c・`other` と作業の返答は何も許可しない。範囲外、曖昧、対象変更なら進めず聞き直す。`list` で依頼に `carry_over: true` があれば、前任が対象付きの回答（承認とは限らない）を受け取った後に manager の `update` が成功していない。別の質問の登録・回答・取り下げ・自動終了では実行待ちは終わらない。旧記録で `received_at` がなく `delivered: true` なら受け取り不明。どちらも履歴・タスク記録・実際の PR 等と照合し、未実行と確かめた操作だけを続ける。マージ直前は PR の URL・head SHA・状態も照合。実行直前に再び `show` で質問の `closed` と未受領の訂正がないことを確認する（統合時はマージ確認の依頼を最後に）。
 
 ### 確認画面への答え
 
@@ -176,7 +178,7 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
 2. `chat.md` に原文、影響する作業、次の扱いを残し、`receive <訂正ID>` で受け取る。
 3. 影響を受ける作業だけを止めて直し、ほかは続ける。作業中の担当には送らず、停止後に直しを頼む。
 4. 訂正は依頼本文と統括役の前の回答より優先し、同じ点は新しい訂正を採る。答えが明らかなら聞き直さず、不要になった質問は取り下げる。分からない点だけを登録する。
-5. [承認には使わない](autonomy.md#自動での判断)。固定の場面の質問は残す。未実行の承認の対象に影響するなら、実行せず `withdraw <質問ID> --answered --reason <理由>` で取り下げる。その質問への本人の回答の `at` が訂正の `at` より後なら、訂正後の新しい回答として扱う。実行後なら結果と訂正の違いを知らせる。
+5. [承認には使わない](autonomy.md#自動での判断)。統合時の旧マージ承認は回答時刻を問わず失効する。それ以外は固定の質問を残す。本人の回答の `at` が訂正の `at` より後なら、統合確認を除き新しい回答と扱う。未実行の承認に影響するなら実行せず、未終了なら `withdraw <質問ID> --answered --reason <理由>` で取り下げる。実行後は結果との差を知らせる。
 
 ### 質問の見直し
 
@@ -195,4 +197,4 @@ ROLE は略称表の正式な役割名（例 `researcher`）、WORK は作業名
   - `pr`（`pr_state: merged` または `closed`）は[報告と終了](autonomy.md#報告と終了)に従う。依頼の別の質問を置く前に `update <ID> --state accepted --task <タスク名>` に戻す。
   - 未マージの close を再照会で確認できない間は、その通知と同じ依頼の未受領の回答を保留する。close が確定した場合も再開した場合も、その通知が回答より先に届く。後から届く `answer` や `show <ID>` の質問に `pr_closed_at` があれば、未マージで閉じる前の回答として扱う。close 時刻不明の旧記録では `pr_closed_time_unknown: true` が同じ意味を持つ。
   - 未マージで閉じても依頼が `pr` の間は監視が続く。再び開くたびに `recheck`（`reason: reopened`、`question_id: null`）が1回届く。`keep` は使わず、`show <ID>` と GitHub を照合する。同じ SHA でも旧質問には答えず、旧承認も使わない。マージ確認が必要なら `accepted` に戻し、現 head の検査後に `pr` に登録し直す。
-  - SHA が変わったら（`closed` の `reason: sha_changed` を含む）、旧承認は使わない。`accepted` に戻し、新しい SHA の検査後にその SHA で `pr` に更新して聞き直す。別の依頼が進行中で戻せなければ、それを終えてから `show <ID>` と実際の PR を照合して再開する。
+  - 統合分の訂正・質問追加・取り下げ・構成変更（`group_changed`）や SHA 変更（`sha_changed`）で旧承認は無効。`accepted` に戻し、全件の訂正と質疑を解決し（`group_not_ready`）、現 SHA を検査後、同じ SHA でも `pr` に再登録して聞き直す。
